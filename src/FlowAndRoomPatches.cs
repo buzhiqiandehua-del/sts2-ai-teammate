@@ -1,0 +1,15222 @@
+using Godot;
+using HarmonyLib;
+using MegaCrit.Sts2.Core.CardSelection;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Events;
+using MegaCrit.Sts2.Core.Nodes.Potions;
+using MegaCrit.Sts2.Core.Nodes.Rewards;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using AiTeammate.AlphaDefect;
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace AiTeammate
+{
+	public static class FlowActions
+	{
+		public static object Invoke(object target, string method, params object[] args)
+		{
+			if (target == null)
+			{
+				return null;
+			}
+			MethodInfo methodInfo = AccessTools.Method(target.GetType(), method);
+			if (methodInfo != null)
+			{
+				return methodInfo.Invoke(target, args);
+			}
+			return null;
+		}
+	}
+
+	public static class FlowCoordinator
+	{
+		public enum P2EventMachineState
+		{
+			Idle,
+			PendingInitial,
+			Submitted,
+			WaitingSubPage,
+			PendingNextChoice,
+			Completed,
+			FailedOpen
+		}
+
+		public enum CombatReviewMode
+		{
+			Off,
+			FirstRoundOnly,
+			EveryRound
+		}
+
+		public class P2ShopPlanItem
+		{
+			public string Kind;
+
+			public object Entry;
+
+			public string Id;
+
+			public string Name;
+
+			public int Price;
+
+			public double BaseScore;
+
+			public double NetScore;
+
+			public CardModel TargetRemovalCard;
+
+			public bool IsHighQualityCard;
+		}
+
+		private sealed class ReferenceEqualityComparer : IEqualityComparer<object>
+		{
+			public static readonly ReferenceEqualityComparer Instance = new ReferenceEqualityComparer();
+
+			public new bool Equals(object x, object y)
+			{
+				return object.ReferenceEquals(x, y);
+			}
+
+			public int GetHashCode(object obj)
+			{
+				return (obj != null) ? RuntimeHelpers.GetHashCode(obj) : 0;
+			}
+		}
+
+		private const int MaxP2EventChoices = 8;
+
+		private const double P2EventSubmitTimeoutSeconds = 2.0;
+
+		private const double P2EventSubChoiceTimeoutSeconds = 15.0;
+
+		private const double P1CardSelectionPendingSeconds = 12.0;
+
+		private static bool _rawAutoRouteFollowEnabled = true;
+
+		private static bool _rawAutoCardRewardEnabled = true;
+
+		private static bool _rawAutoEventEnabled = true;
+
+		private static bool _rawAutoRestSiteEnabled = true;
+
+		private static bool _rawAutoNeowEnabled = true;
+
+		private static bool _rawShopCardRemovalEnabled = true;
+
+		private static bool _rawAutoShopEnabled = true;
+
+		public static volatile bool IsExecutingP2AutoRemoval = false;
+
+		public static volatile bool IsExecutingP2AutoShop = false;
+
+		public static string LastShopRemovalTargetCardId = null;
+		public static readonly HashSet<string> RecordedRemovalFingerprints = new HashSet<string>();
+
+		private static readonly HashSet<string> ExecutedShopRemovals = new HashSet<string>();
+
+		private static readonly HashSet<string> HandledShopVisits = new HashSet<string>();
+
+		private static string LastShopEntryRoomId = null;
+
+		private static string LastShopRunGeneration = null;
+
+		public static string CurrentEventId = null;
+
+		public static int CurrentEventPage = 0;
+
+		public static bool LastChildCardChoiceCompleted = false;
+
+		public static P2EventMachineState P2EventState = P2EventMachineState.Idle;
+
+		public static bool P2EventManualTakeover = false;
+
+		public static bool EventStrategistMissing = false;
+
+		private static object P2EventRef = null;
+
+		private static string P2EventId = null;
+
+		private static string P2EventFingerprint = null;
+
+		private static string P2EventLastSubmittedFingerprint = null;
+
+		private static string P2EventLastOptionsFingerprint = null;
+
+		private static int P2EventLastOptionCount = 0;
+
+		private static int P2EventPageOrdinal = 0;
+
+		private static int P2EventSubmitCount = 0;
+
+		private static DateTime P2EventSubmitTime = DateTime.MinValue;
+
+		private static DateTime P2EventSubChoiceTime = DateTime.MinValue;
+
+		private static DateTime P2EventEmptySince = DateTime.MinValue;
+
+		private static Task P2EventPendingTask = null;
+
+		private static object P2EventChosenOption = null;
+
+		private static int P2EventChosenIndex = -1;
+
+		private static bool P2EventSubmitInProgress = false;
+
+		private static readonly HashSet<string> P2EventSubmittedFingerprints = new HashSet<string>();
+
+		private static readonly HashSet<string> P2EventConfirmedFingerprints = new HashSet<string>();
+
+		private static readonly HashSet<string> P2EventAbortedFingerprints = new HashSet<string>();
+
+		private static readonly HashSet<string> P2EventDedupLogged = new HashSet<string>();
+
+		private static readonly Dictionary<string, HashSet<int>> P2EventUsedIndicesByOptions = new Dictionary<string, HashSet<int>>();
+
+		private static readonly Dictionary<string, string> P2EventSignalLogKeys = new Dictionary<string, string>();
+
+		private static int P2EventMachineActIndex = -1;
+
+		public static DateTime LastFruitJuiceAutoDrinkUtc = DateTime.MinValue;
+
+		private static readonly MethodInfo RewardOnSelectMethod = AccessTools.Method(typeof(Reward), "OnSelect");
+
+		public static bool FloatingEndTurnEnabled = false;
+
+		public static bool ShowCombatSolverUi = false;
+
+		public static bool ShowLocalMultiControlUi = false;
+
+		public static bool ShowSearchTreeUi = false;
+
+		public static bool HighPerformanceCombatAi = true;
+
+		public static bool IsHighPerformanceCombatAiEffective()
+		{
+			try
+			{
+				string env = System.Environment.GetEnvironmentVariable("AITEAMMATE_HIGH_PERF_AI");
+				if (!string.IsNullOrEmpty(env))
+				{
+					string t = env.Trim();
+					if (t == "0" || t.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+					if (t == "1" || t.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+				}
+			}
+			catch { }
+			return HighPerformanceCombatAi;
+		}
+
+		public static CombatReviewMode CurrentReviewMode = CombatReviewMode.Off;
+
+		public static bool IsCombatReviewFrozen = false;
+
+		private static string _approvedReviewCombatKey = "";
+
+		private static string _approvedFullCombatKey = "";
+
+		private static string _approvedRoundKey = "";
+
+		private static string _previewComputedCombatKey = "";
+
+		private static string _activeReviewCombatKey = "";
+
+		private static int _activeReviewRoundNumber = 0;
+
+		private static string _lastObservedReviewCombatKey = "";
+
+		public static ulong ActiveCardRewardPlayerId = 0uL;
+
+		public static bool ActiveCardRewardCircuitOpen = false;
+
+		public static IReadOnlyList<CardCreationResult> PendingP2RewardOptions = null;
+
+		public static bool HasPurchasedShopRemovalThisRoom = false;
+
+		public static bool IsSubPageManualInteracting = false;
+
+		private static readonly object RewardGateSync = new object();
+
+		private static bool RewardGateActive = false;
+
+		private static bool RewardGateScreenCompleted = false;
+
+		private static bool RewardGateBackendCompleted = false;
+
+		private static bool RewardGateSetCompleted = false;
+
+		private static bool RewardGateCompletedSignal = false;
+
+		private static string RewardGateKey = null;
+
+		private static NRewardsScreen RewardGateScreen = null;
+
+		private static object RewardGateSet = null;
+
+		private static readonly Dictionary<string, int> RewardGateExpected = new Dictionary<string, int>();
+
+		private static readonly Dictionary<string, int> RewardGateConfirmed = new Dictionary<string, int>();
+
+		private static readonly Dictionary<object, byte> RewardGateRewardObjects = new Dictionary<object, byte>();
+
+		private static readonly Dictionary<object, string> RewardGateStableIds = new Dictionary<object, string>();
+
+		private static readonly Dictionary<object, TaskCompletionSource<bool>> RewardSelectionWaiters = new Dictionary<object, TaskCompletionSource<bool>>();
+
+		private static readonly Dictionary<object, byte> ConfirmedRewardObjects = new Dictionary<object, byte>();
+
+		private static readonly Dictionary<object, string> RewardTaskStates = new Dictionary<object, string>();
+
+		private static readonly Dictionary<string, byte> RouteRequests = new Dictionary<string, byte>();
+
+		private static readonly Dictionary<string, byte> MoveRequests = new Dictionary<string, byte>();
+
+		private static string RouteStateGeneration = null;
+
+		private static bool RewardGateExitReplay = false;
+
+		private static TaskCompletionSource<bool> RewardGateReadyWaiter = null;
+
+		private static TaskCompletionSource<AbstractRoom> RewardGateExitWaiter = null;
+
+		private static readonly Dictionary<object, byte> MoveReplayActions = new Dictionary<object, byte>();
+
+		private static readonly Dictionary<string, byte> DeferredMapVotes = new Dictionary<string, byte>();
+
+		private static bool RewardBatchActive = false;
+
+		private static string RewardTransactionGeneration = null;
+
+		private static readonly Dictionary<NRewardsScreen, TaskCompletionSource<bool>> RewardScreenWaiters = new Dictionary<NRewardsScreen, TaskCompletionSource<bool>>();
+
+		private static readonly Dictionary<NRewardsScreen, NRewardsScreen.CompletedEventHandler> RewardScreenHandlers = new Dictionary<NRewardsScreen, NRewardsScreen.CompletedEventHandler>();
+
+		private static readonly HashSet<object> DeferredMapMoveProducers = new HashSet<object>();
+
+		private static DateTime _p1CardSelectionAt = DateTime.MinValue;
+
+		private static readonly HashSet<object> _p1CardRewardRetried = new HashSet<object>();
+
+		public static DateTime LastPostCombatRecoveryUtc = DateTime.MinValue;
+
+		private static DateTime PostCombatStallSinceUtc = DateTime.MinValue;
+
+		private static DateTime LastPostCombatCheckUtc = DateTime.MinValue;
+
+		private static bool PostCombatStage1Done = false;
+
+		private static bool PostCombatStage2Done = false;
+
+		public static bool SpireStrategistAvailable = false;
+
+		public static Assembly SpireStrategistAssembly = null;
+
+		private static bool _spireStrategistNotFoundCached = false;
+
+		public static int SpireStrategistProbeCount = 0;
+
+		public static bool HiddenReaderFailed = false;
+
+		public static Dictionary<string, int> OfferedCardSetCounts = new Dictionary<string, int>();
+
+		public static Dictionary<string, double> CardScores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+		public static Dictionary<string, List<string>> CardTags = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+		public static Player TestPlayer1Override = null;
+
+		private static string _cachedP2ShopKey = null;
+
+		private static MerchantInventory _cachedP2ShopInventory = null;
+
+		private static int _lastNativeShopRemoved = 0;
+
+		private static int _lastNativeShopRelics = 0;
+
+		private static int _lastNativeShopCards = 0;
+
+		private static int _lastNativeShopPotions = 0;
+
+		private static readonly Dictionary<string, MerchantInventory> _cachedBotShopInventories = new Dictionary<string, MerchantInventory>();
+
+		public static string LastResolvedRestSiteKey = null;
+
+		public static readonly HashSet<string> ResolvedRestSiteKeys = new HashSet<string>();
+
+		private static string _restProbeKey = null;
+
+		private static string _restSkipKey = null;
+
+		private static string _restResultKey = null;
+
+		public static Dictionary<string, DateTime> ResolvedEventStamps = new Dictionary<string, DateTime>();
+
+		private static readonly string[] SubPageKeywords = new string[19]
+		{
+			"enchant", "select", "choose", "upgrade", "transform", "purge", "remove", "card", "deck", "grid",
+			"读下封底", "附魔", "选择", "移除", "转化", "删除", "卡牌", "牌组", "牌"
+		};
+
+		private static bool ObserverBlocks
+		{
+			get
+			{
+				return ObserverMode.IsObserverOnlyActive();
+			}
+		}
+
+		public static bool AutoRouteFollowEnabled
+		{
+			get
+			{
+				return _rawAutoRouteFollowEnabled && !ObserverBlocks;
+			}
+			set
+			{
+				_rawAutoRouteFollowEnabled = value;
+			}
+		}
+
+		public static bool AutoCardRewardEnabled
+		{
+			get
+			{
+				return _rawAutoCardRewardEnabled && !ObserverBlocks;
+			}
+			set
+			{
+				_rawAutoCardRewardEnabled = value;
+			}
+		}
+
+		public static bool AutoEventEnabled
+		{
+			get
+			{
+				return _rawAutoEventEnabled && !ObserverBlocks;
+			}
+			set
+			{
+				_rawAutoEventEnabled = value;
+			}
+		}
+
+		public static bool AutoRestSiteEnabled
+		{
+			get
+			{
+				return _rawAutoRestSiteEnabled && !ObserverBlocks;
+			}
+			set
+			{
+				_rawAutoRestSiteEnabled = value;
+			}
+		}
+
+		public static bool AutoNeowEnabled
+		{
+			get
+			{
+				return _rawAutoNeowEnabled && !ObserverBlocks;
+			}
+			set
+			{
+				_rawAutoNeowEnabled = value;
+			}
+		}
+
+		public static bool ShopCardRemovalEnabled
+		{
+			get
+			{
+				return _rawShopCardRemovalEnabled && !ObserverBlocks && DreadModifierPolicy.ShouldAllowMerchantCardRemoval(DreadLiveBridge.CurrentRules());
+			}
+			set
+			{
+				_rawShopCardRemovalEnabled = value;
+			}
+		}
+
+		public static bool AutoShopEnabled
+		{
+			get
+			{
+				return _rawAutoShopEnabled && !ObserverBlocks;
+			}
+			set
+			{
+				_rawAutoShopEnabled = value;
+			}
+		}
+
+		public static bool CombatReviewPauseEnabled
+		{
+			get
+			{
+				return CurrentReviewMode != CombatReviewMode.Off;
+			}
+			set
+			{
+				CurrentReviewMode = (value ? CombatReviewMode.FirstRoundOnly : CombatReviewMode.Off);
+			}
+		}
+
+		public static NRewardsScreen CurrentRewardGateScreen
+		{
+			get
+			{
+				return RewardGateScreen;
+			}
+		}
+
+		public static bool ShouldResetP2EventMachineOnActChange(int machineActIndex, int currentActIndex)
+		{
+			return machineActIndex != currentActIndex;
+		}
+
+		private static void ResetP2EventMachineIfActChanged()
+		{
+			try
+			{
+				if (RunManager.Instance == null)
+				{
+					return;
+				}
+				RunState runState = RunManager.Instance.DebugOnlyGetState();
+				if (runState == null)
+				{
+					return;
+				}
+				int currentActIndex = runState.CurrentActIndex;
+				if (ShouldResetP2EventMachineOnActChange(P2EventMachineActIndex, currentActIndex))
+				{
+					bool flag = P2EventRef != null || P2EventState != 0 || P2EventManualTakeover || P2EventSubmittedFingerprints.Count > 0 || P2EventAbortedFingerprints.Count > 0;
+					P2EventMachineActIndex = currentActIndex;
+					if (flag)
+					{
+						GD.Print("[AiTeammate][Event] p2-event-state-reset reason=act-change act=" + currentActIndex);
+						ResetP2EventMachine();
+					}
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static void ResetP2EventMachine()
+		{
+			P2EventState = P2EventMachineState.Idle;
+			P2EventRef = null;
+			P2EventId = null;
+			P2EventFingerprint = null;
+			P2EventLastSubmittedFingerprint = null;
+			P2EventLastOptionsFingerprint = null;
+			P2EventLastOptionCount = 0;
+			P2EventPageOrdinal = 0;
+			P2EventSubmitCount = 0;
+			P2EventSubmitTime = DateTime.MinValue;
+			P2EventSubChoiceTime = DateTime.MinValue;
+			P2EventEmptySince = DateTime.MinValue;
+			P2EventPendingTask = null;
+			P2EventChosenOption = null;
+			P2EventChosenIndex = -1;
+			P2EventSubmitInProgress = false;
+			P2EventManualTakeover = false;
+			P2EventSubmittedFingerprints.Clear();
+			P2EventConfirmedFingerprints.Clear();
+			P2EventAbortedFingerprints.Clear();
+			P2EventDedupLogged.Clear();
+			P2EventUsedIndicesByOptions.Clear();
+			P2EventSignalLogKeys.Clear();
+			CurrentEventPage = 0;
+		}
+
+		private static void StartP2EventMachine(object ev, string eventId, string generation)
+		{
+			ResetP2EventMachine();
+			P2EventRef = ev;
+			P2EventId = eventId;
+			CurrentEventId = eventId;
+			CurrentEventPage = 0;
+		}
+
+		public static bool ShouldLogEventController(string signal, string detail)
+		{
+			string text = P2EventState.ToString() + "|" + P2EventPageOrdinal + "|" + (detail ?? "");
+			string key = signal ?? "signal";
+			string value;
+			if (P2EventSignalLogKeys.TryGetValue(key, out value) && string.Equals(value, text, StringComparison.Ordinal))
+			{
+				return false;
+			}
+			P2EventSignalLogKeys[key] = text;
+			return true;
+		}
+
+		private static void SetP2EventState(P2EventMachineState next, string fingerprint)
+		{
+			if (!string.IsNullOrEmpty(fingerprint))
+			{
+				P2EventFingerprint = fingerprint;
+			}
+			if (P2EventState != next)
+			{
+				P2EventState = next;
+				GD.Print(string.Format("[AiTeammate][Event] event-state owner=P2 state={0} fingerprint={1}", next.ToString(), string.IsNullOrEmpty(fingerprint) ? "none" : fingerprint));
+			}
+		}
+
+		public static void ResetInFlightEventState()
+		{
+			CurrentEventPage = 0;
+			CurrentEventId = null;
+			LastChildCardChoiceCompleted = false;
+			ResetP2EventMachine();
+		}
+
+		public static string ComputeOptionsFingerprint(IList options)
+		{
+			if (options == null || options.Count == 0)
+			{
+				return "empty";
+			}
+			List<string> list = new List<string>();
+			for (int i = 0; i < options.Count; i++)
+			{
+				object obj = options[i];
+				if (obj != null)
+				{
+					string text = GetOptionTitle(obj) ?? "";
+					bool optionIsLocked = GetOptionIsLocked(obj);
+					list.Add(i + ":" + text + ":" + (optionIsLocked ? "1" : "0"));
+				}
+			}
+			return string.Join(";", list.ToArray());
+		}
+
+		public static void OnRefreshShopRoom(ulong playerId)
+		{
+			OnMerchantRoomEnteredOrSettled("RefreshShopRoomForPlayer");
+		}
+
+		public static void OnMerchantRoomEnteredOrSettled(string trigger)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || (!AutoShopEnabled && !ShopCardRemovalEnabled) || IsExecutingP2AutoShop)
+				{
+					return;
+				}
+				object obj = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+				List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(obj as RunState);
+				if (managedBotPlayers.Count == 0)
+				{
+					Player player = GetPlayer2();
+					if (player != null)
+					{
+						managedBotPlayers.Add(player);
+					}
+				}
+				if (managedBotPlayers.Count == 0)
+				{
+					return;
+				}
+				MerchantRoom merchantRoom = null;
+				if (obj != null)
+				{
+					PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), "CurrentRoom");
+					merchantRoom = ((propertyInfo != null) ? (propertyInfo.GetValue(obj, null) as MerchantRoom) : null);
+				}
+				if (merchantRoom == null && NMerchantRoom.Instance != null)
+				{
+					PropertyInfo propertyInfo2 = AccessTools.Property(typeof(NMerchantRoom), "Room");
+					if (propertyInfo2 != null)
+					{
+						try
+						{
+							merchantRoom = propertyInfo2.GetValue(NMerchantRoom.Instance, null) as MerchantRoom;
+						}
+						catch
+						{
+						}
+					}
+				}
+				if (merchantRoom == null)
+				{
+					return;
+				}
+				string text = (merchantRoom.Id.HasValue ? merchantRoom.Id.Value.ToString() : RuntimeHelpers.GetHashCode(merchantRoom).ToString());
+				string text2 = CurrentRunGeneration();
+				if (!string.Equals(LastShopRunGeneration, text2, StringComparison.Ordinal))
+				{
+					LastShopRunGeneration = text2;
+					ExecutedShopRemovals.Clear();
+					HandledShopVisits.Clear();
+					LastShopEntryRoomId = null;
+					_cachedP2ShopKey = null;
+					_cachedP2ShopInventory = null;
+					_cachedBotShopInventories.Clear();
+				}
+				string item = text2 + "|room=" + text + "|entered";
+				if (!HandledShopVisits.Contains(item))
+				{
+					HandledShopVisits.Add(item);
+					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+					ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					string arg = ((player1NetId != 0 && num == player1NetId) ? "P1" : ((num == TurnCoordinator.GetPlayer2NetId()) ? "P2" : num.ToString()));
+					GD.Print(string.Format("[AiTeammate][Shop] shop-foreground-assert expected=P1 actual={0}", arg));
+					if (player1NetId != 0 && num != player1NetId)
+					{
+						TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:shop-room-enter", false);
+					}
+					ExecuteAllBotsShopVisitAsync(managedBotPlayers, merchantRoom, text);
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Shop] OnMerchantRoomEnteredOrSettled exception: " + ex);
+			}
+		}
+
+		private static async void ExecuteAllBotsShopVisitAsync(List<Player> bots, MerchantRoom room, string roomId)
+		{
+			if (bots == null || bots.Count == 0 || room == null)
+			{
+				return;
+			}
+			for (int bi = 0; bi < bots.Count; bi++)
+			{
+				Player bot = bots[bi];
+				if (bot != null && (bot.Creature == null || !bot.Creature.IsDead))
+				{
+					MerchantInventory botInv = GetOrCreateP2MerchantInventory(room, bot, roomId);
+					if (botInv == null)
+					{
+						GD.Print(string.Format("[AiTeammate][Shop] shop-skip owner=P{0} reason=null-bot-inventory", bot.NetId));
+						continue;
+					}
+					GD.Print(string.Format("[AiTeammate][Shop] shop-entry owner=P{0} trigger=merchant-room-enter room={1}", bot.NetId, roomId));
+					await ExecuteP2ShopVisitAsync(bot, botInv, roomId);
+				}
+			}
+		}
+
+		private static async Task ExecuteP2ShopVisitAsync(Player p2, MerchantInventory p2Inventory, string roomId)
+		{
+			IsExecutingP2AutoShop = true;
+			int initialGold = p2.Gold;
+			int removedCount = 0;
+			int relicsBought = 0;
+			int cardsBought = 0;
+			int potionsBought = 0;
+			List<string> rejectedCandidates = new List<string>();
+			try
+			{
+				List<MerchantCardEntry> availableCards = new List<MerchantCardEntry>();
+				if (p2Inventory.CardEntries != null)
+				{
+					foreach (MerchantCardEntry cardEntry in p2Inventory.CardEntries)
+					{
+						if (cardEntry != null)
+						{
+							availableCards.Add(cardEntry);
+						}
+					}
+				}
+				else
+				{
+					if (p2Inventory.CharacterCardEntries != null)
+					{
+						foreach (MerchantCardEntry characterCardEntry in p2Inventory.CharacterCardEntries)
+						{
+							if (characterCardEntry != null)
+							{
+								availableCards.Add(characterCardEntry);
+							}
+						}
+					}
+					if (p2Inventory.ColorlessCardEntries != null)
+					{
+						foreach (MerchantCardEntry colorlessCardEntry in p2Inventory.ColorlessCardEntries)
+						{
+							if (colorlessCardEntry != null)
+							{
+								availableCards.Add(colorlessCardEntry);
+							}
+						}
+					}
+				}
+				int relicCount = ((p2Inventory.RelicEntries != null) ? p2Inventory.RelicEntries.Count : 0);
+				int cardCount = availableCards.Count;
+				int potionCount = ((p2Inventory.PotionEntries != null) ? p2Inventory.PotionEntries.Count : 0);
+				int removalCost = ((p2Inventory.CardRemovalEntry != null) ? p2Inventory.CardRemovalEntry.Cost : (-1));
+				bool removalAvailable = p2Inventory.CardRemovalEntry != null && p2Inventory.CardRemovalEntry.IsStocked && !p2Inventory.CardRemovalEntry.Used;
+				GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-scan owner=P2 relics={0} cards={1} potions={2} removal_cost={3} removal_available={4}", relicCount, cardCount, potionCount, removalCost, removalAvailable));
+				if (p2Inventory.RelicEntries != null)
+				{
+					foreach (MerchantRelicEntry relicEntry in p2Inventory.RelicEntries)
+					{
+						if (relicEntry != null)
+						{
+							string arg = ((relicEntry.Model != null && relicEntry.Model.Id != null) ? relicEntry.Model.Id.ToString() : "unknown");
+							GD.Print(string.Format("[AiTeammate][Shop] shop-stock-item kind=relic id={0} cost={1} stocked={2}", arg, relicEntry.Cost, relicEntry.IsStocked));
+						}
+					}
+				}
+				foreach (MerchantCardEntry item in availableCards)
+				{
+					if (item != null)
+					{
+						string text = ((item.CreationResult != null && item.CreationResult.Card != null && item.CreationResult.Card.Id != null) ? item.CreationResult.Card.Id.ToString() : "unknown");
+						GD.Print(string.Format("[AiTeammate][Shop] shop-stock-item kind=card id={0} cost={1} stocked={2} sale={3}", text, item.Cost, item.IsStocked, item.IsOnSale));
+					}
+				}
+				if (p2Inventory.PotionEntries != null)
+				{
+					foreach (MerchantPotionEntry potionEntry in p2Inventory.PotionEntries)
+					{
+						if (potionEntry != null)
+						{
+							string arg2 = ((potionEntry.Model != null && potionEntry.Model.Id != null) ? potionEntry.Model.Id.ToString() : "unknown");
+							GD.Print(string.Format("[AiTeammate][Shop] shop-stock-item kind=potion id={0} cost={1} stocked={2}", arg2, potionEntry.Cost, potionEntry.IsStocked));
+						}
+					}
+				}
+				if (p2Inventory.CardRemovalEntry != null)
+				{
+					GD.Print(string.Format("[AiTeammate][Shop] shop-stock-item kind=removal id=card-removal cost={0} stocked={1}", p2Inventory.CardRemovalEntry.Cost, p2Inventory.CardRemovalEntry.IsStocked && !p2Inventory.CardRemovalEntry.Used));
+				}
+				_lastNativeShopRemoved = 0;
+				_lastNativeShopRelics = 0;
+				_lastNativeShopCards = 0;
+				_lastNativeShopPotions = 0;
+				try
+				{
+					TryAutoShopP2(p2, p2Inventory);
+					removedCount += _lastNativeShopRemoved;
+					relicsBought += _lastNativeShopRelics;
+					cardsBought += _lastNativeShopCards;
+					potionsBought += _lastNativeShopPotions;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] TryAutoShopP2 execution exception: " + ex);
+				}
+				if (!AutoShopEnabled || p2Inventory.PotionEntries == null)
+				{
+					return;
+				}
+				for (int potPass = 0; potPass < 2; potPass++)
+				{
+					if (!HasOpenPotionSlot(p2))
+					{
+						if (potPass != 0)
+						{
+							break;
+						}
+						{
+							foreach (MerchantPotionEntry potionEntry2 in p2Inventory.PotionEntries)
+							{
+								if (potionEntry2 != null && potionEntry2.Model != null)
+								{
+									string arg2 = potionEntry2.Model.Id.ToString();
+									rejectedCandidates.Add(string.Format("potion:{0} (no-open-potion-slot)", arg2));
+									GD.Print(string.Format("[AiTeammate][Shop] shop-item-skipped kind=potion id={0} cost={1} reason=no-open-potion-slot", arg2, potionEntry2.Cost));
+								}
+							}
+							break;
+						}
+					}
+					MerchantPotionEntry bestPotEntry = null;
+					double bestPotScore = -1.0;
+					foreach (MerchantPotionEntry potionEntry3 in p2Inventory.PotionEntries)
+					{
+						if (potionEntry3 == null || potionEntry3.Model == null)
+						{
+							if (potPass == 0)
+							{
+								rejectedCandidates.Add("potion:unknown (invalid-entry)");
+								GD.Print("[AiTeammate][Shop] shop-item-skipped kind=potion id=unknown cost=-1 reason=invalid-entry");
+							}
+							continue;
+						}
+						string arg2 = potionEntry3.Model.Id.ToString();
+						int cost2 = potionEntry3.Cost;
+						if (!potionEntry3.IsStocked)
+						{
+							if (potPass == 0)
+							{
+								rejectedCandidates.Add(string.Format("potion:{0} (already-purchased)", arg2));
+								GD.Print(string.Format("[AiTeammate][Shop] shop-item-skipped kind=potion id={0} cost={1} reason=already-purchased", arg2, cost2));
+							}
+							continue;
+						}
+						if (p2.Gold < cost2)
+						{
+							if (potPass == 0)
+							{
+								rejectedCandidates.Add(string.Format("potion:{0} (insufficient-gold:cost={1},gold={2})", arg2, cost2, p2.Gold));
+								GD.Print(string.Format("[AiTeammate][Shop] shop-item-skipped kind=potion id={0} cost={1} reason=insufficient-gold", arg2, cost2));
+							}
+							continue;
+						}
+						if (arg2.ToUpperInvariant().Contains("FOUL_POTION"))
+						{
+							if (potPass == 0)
+							{
+								rejectedCandidates.Add(string.Format("potion:{0} (unsafe-background-purchase)", arg2));
+								GD.Print(string.Format("[AiTeammate][Shop] shop-item-skipped kind=potion id={0} cost={1} reason=unsafe-background-purchase", arg2, cost2));
+							}
+							continue;
+						}
+						double num = EvaluateShopPotionScore(potionEntry3.Model);
+						if (num < 50.0)
+						{
+							if (potPass == 0)
+							{
+								rejectedCandidates.Add(string.Format(CultureInfo.InvariantCulture, "potion:{0} (below-score-threshold:score={1:F1})", arg2, num));
+								GD.Print(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Shop] shop-item-skipped kind=potion id={0} cost={1} reason=below-score-threshold", arg2, cost2));
+							}
+						}
+						else if (num > bestPotScore)
+						{
+							bestPotScore = num;
+							bestPotEntry = potionEntry3;
+						}
+					}
+					if (bestPotEntry == null)
+					{
+						break;
+					}
+					ModelId targetPotionId = bestPotEntry.Model.Id;
+					string pid = targetPotionId.ToString();
+					int cost = bestPotEntry.Cost;
+					GD.Print(string.Format("[AiTeammate][Shop] shop-offer kind=potion id={0} cost={1} gold_before={2}", pid, cost, p2.Gold));
+					bool ok = false;
+					try
+					{
+						ok = await TryPurchaseEntryAsync(bestPotEntry, p2Inventory, false);
+					}
+					catch (Exception ex2)
+					{
+						GD.PrintErr("[AiTeammate][Shop] potion purchase exception: " + ex2);
+					}
+					if (ok)
+					{
+						potionsBought++;
+						GD.Print(string.Format("[AiTeammate][Shop] shop-resolved kind=potion id={0} cost={1} gold_after={2}", pid, cost, p2.Gold));
+						try
+						{
+							MacroTraceRecorder.RecordDecision("P2", "shop_purchase", new string[1] { "potion:" + pid }, "potion:" + pid, "fallback");
+						}
+						catch
+						{
+						}
+						bool flag = false;
+						if (p2.Potions != null && targetPotionId != null)
+						{
+							foreach (PotionModel potion in p2.Potions)
+							{
+								if (potion != null && potion.Id != null && potion.Id.Equals(targetPotionId))
+								{
+									flag = true;
+									break;
+								}
+							}
+						}
+						GD.Print(string.Format("[AiTeammate][Shop] inventory-confirmed kind=potion id={0} confirmed={1}", pid, flag));
+						continue;
+					}
+					GD.Print(string.Format("[AiTeammate][Shop] shop-failed kind=potion id={0} reason=purchase-returned-false", pid));
+					break;
+				}
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Shop] ExecuteP2ShopVisitAsync exception: " + ex2);
+			}
+			finally
+			{
+				try
+				{
+					DeduplicatePlayerRelicReferences(GetRunState(), "ExecuteP2ShopVisitAsync");
+				}
+				catch
+				{
+				}
+				IsExecutingP2AutoRemoval = false;
+				IsExecutingP2AutoShop = false;
+				ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+				ulong num2 = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+				string arg3 = ((player1NetId != 0 && num2 == player1NetId) ? "P1" : ((num2 == TurnCoordinator.GetPlayer2NetId()) ? "P2" : num2.ToString()));
+				GD.Print(string.Format("[AiTeammate][Shop] shop-foreground-assert expected=P1 actual={0}", arg3));
+				if (player1NetId != 0 && num2 != player1NetId)
+				{
+					TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:shop-room-exit", false);
+				}
+				if (removedCount == 0 && relicsBought == 0 && cardsBought == 0 && potionsBought == 0)
+				{
+					string text2 = string.Join("; ", rejectedCandidates.ToArray());
+					if (text2.Length > 200)
+					{
+						text2 = text2.Substring(0, 200) + "...";
+					}
+					GD.Print(string.Format("[AiTeammate][Shop] shop-visit-no-qualified-offer owner=P2 rejected_count={0} reasons={1}", rejectedCandidates.Count, text2));
+				}
+				GD.Print(string.Format("[AiTeammate][Shop] shop-visit-summary owner=P2 room={0} gold_before={1} gold_after={2} removed={3} relics={4} cards={5} potions={6}", roomId, initialGold, p2.Gold, removedCount, relicsBought, cardsBought, potionsBought));
+			}
+		}
+
+		public static bool IsShopRelicSafeForBackgroundPurchase(RelicModel relic)
+		{
+			if (relic == null || relic.Id == null)
+			{
+				return false;
+			}
+			string text = relic.Id.ToString().ToUpperInvariant();
+			string[] array = new string[10] { "ORRERY", "CAULDRON", "DOLLYS_MIRROR", "BOTTLED_", "CALLING_BELL", "CURSED_PEARL", "MASSIVE_SCROLL", "PANDORAS_BOX", "ASTROLABE", "EMPTY_CAGE" };
+			for (int i = 0; i < array.Length; i++)
+			{
+				if (text.Contains(array[i]))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		public static double EvaluateShopRelicScore(Player p2, RelicModel relic)
+		{
+			if (relic == null)
+			{
+				return -1.0;
+			}
+			string text = relic.Id.ToString().ToUpperInvariant();
+			double num = 0.0;
+			try
+			{
+				Assembly assembly = FindLiveSpireStrategistAssembly();
+				if (assembly != null && p2 != null)
+				{
+					IRunState runState = GetRunState();
+					if (runState != null)
+					{
+						Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+						Type type2 = assembly.GetType("SpireStrategist.Core.RelicValue");
+						if (type != null && type2 != null)
+						{
+							MethodInfo methodInfo = null;
+							MethodInfo[] methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+							foreach (MethodInfo methodInfo2 in methods)
+							{
+								if (methodInfo2.Name == "Read" && methodInfo2.GetParameters().Length == 2)
+								{
+									methodInfo = methodInfo2;
+									break;
+								}
+							}
+							MethodInfo methodInfo3 = null;
+							methods = type2.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+							foreach (MethodInfo methodInfo2 in methods)
+							{
+								if (methodInfo2.Name == "Evaluate" && methodInfo2.GetParameters().Length >= 2)
+								{
+									methodInfo3 = methodInfo2;
+									break;
+								}
+							}
+							if (methodInfo != null && methodInfo3 != null)
+							{
+								object obj = methodInfo.Invoke(null, new object[2] { runState, p2 });
+								if (obj != null)
+								{
+									object[] parameters = ((methodInfo3.GetParameters().Length == 2) ? new object[2]
+									{
+										relic.Id.ToString(),
+										obj
+									} : new object[3]
+									{
+										relic.Id.ToString(),
+										obj,
+										false
+									});
+									object obj2 = methodInfo3.Invoke(null, parameters);
+									if (obj2 != null)
+									{
+										PropertyInfo propertyInfo = AccessTools.Property(obj2.GetType(), "Value");
+										if (propertyInfo != null)
+										{
+											num = Convert.ToDouble(propertyInfo.GetValue(obj2, null));
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			if (num <= 0.0)
+			{
+				IRunState runState2 = GetRunState();
+				double num2 = RelicSemanticRegistry.ScoreRelicForDraft(relic, p2, runState2, "shop");
+				num = 8.0 + num2 * 0.62;
+				RelicProfile relicProfile = RelicSemanticRegistry.Get((relic.Id != null) ? relic.Id.Entry : text);
+				if (relicProfile != null && relicProfile.Category == RelicCategory.TrapOrFake)
+				{
+					num = Math.Min(num, 9.0);
+				}
+				if (RelicSemanticRegistry.IsHarmfulForActor(relic, p2, runState2))
+				{
+					num = 0.0;
+				}
+			}
+			return num;
+		}
+
+		public static double EvaluateShopCardEntryScore(Player p2, MerchantCardEntry entry)
+		{
+			if (entry == null || !entry.IsStocked || entry.CreationResult == null || entry.CreationResult.Card == null)
+			{
+				return -9999.0;
+			}
+			CardModel card = entry.CreationResult.Card;
+			if (!TurnCoordinator.CheckIsPlayable(card) || card.Type == CardType.Curse || card.Type == CardType.Status || card.Type == CardType.Quest)
+			{
+				return -9999.0;
+			}
+			if (card.TargetType == TargetType.AnyPlayer || card.TargetType == TargetType.AnyAlly)
+			{
+				return -9999.0;
+			}
+			string text = card.Id.ToString();
+			double basePrior = ((CardScores.ContainsKey(text) || (text.StartsWith("CARD.") && CardScores.ContainsKey(text.Substring(5)))) ? GetCardScore(text) : (40.0 + CalculateCardDefaultScore(p2, card) * 0.5));
+			double num = basePrior;
+			try
+			{
+				if (p2 != null)
+				{
+					double dynVal = GetDynamicCardValue(card, p2);
+					num = basePrior * 0.30 + dynVal * 0.70;
+				}
+				else
+				{
+					num += LearnedValueStore.GetCardBonus(text) * 8.0;
+				}
+			}
+			catch
+			{
+			}
+			if (entry.IsOnSale)
+			{
+				num += 8.0;
+			}
+			int num2 = 0;
+			if (p2 != null && p2.Deck != null && p2.Deck.Cards != null)
+			{
+				foreach (CardModel card2 in p2.Deck.Cards)
+				{
+					if (card2 != null && string.Equals(card2.Id.ToString(), text, StringComparison.OrdinalIgnoreCase))
+					{
+						num2++;
+					}
+				}
+			}
+			if (num2 >= 2)
+			{
+				num -= 20.0;
+			}
+			else if (num2 == 1)
+			{
+				num -= 5.0;
+			}
+			if (p2 != null && p2.Deck != null && p2.Deck.Cards != null && p2.Deck.Cards.Count >= 28)
+			{
+				num -= 12.0;
+			}
+			try
+			{
+				double num3 = SpecialCardSemanticRegistry.ScoreDraftValue(SpecialCardSemanticRegistry.Get(card));
+				if (num3 != 0.0)
+				{
+					num += num3;
+				}
+			}
+			catch
+			{
+			}
+			return num;
+		}
+
+		public static double EvaluateShopPotionScore(PotionModel potion)
+		{
+			if (potion == null)
+			{
+				return -1.0;
+			}
+			string text = potion.Id.ToString().ToUpperInvariant();
+			double num = 50.0;
+			if (potion.Rarity == PotionRarity.Rare)
+			{
+				num = 80.0;
+			}
+			else if (potion.Rarity == PotionRarity.Uncommon)
+			{
+				num = 65.0;
+			}
+			else if (potion.Rarity == PotionRarity.Common)
+			{
+				num = 50.0;
+			}
+			string[] array = new string[15]
+			{
+				"FAIRY", "GHOST", "STRENGTH", "DEXTERITY", "CULTIST", "HEART_OF_IRON", "FRUIT", "BLOOD", "REGEN", "FIRE",
+				"EXPLOSIVE", "ENERGY", "SWIFT", "GAMBLERS", "LIQUID_MEMORIES"
+			};
+			for (int i = 0; i < array.Length; i++)
+			{
+				if (text.Contains(array[i]))
+				{
+					num += 10.0;
+					break;
+				}
+			}
+			string text2 = LearnedValueStore.NormalizePotionKey(text);
+			PotionEntry byId = PotionFullRegistry.GetById(text2);
+			if (byId != null)
+			{
+				num = (double)byId.KeepTier * 0.95 + (byId.SaveForBossOrElite ? 8.0 : 0.0);
+				PotionContext potionContext = new PotionContext();
+				potionContext.PotionId = text2;
+				potionContext.Phase = PotionPhase.Shop;
+				potionContext.IsMerchantRoom = true;
+				potionContext.Hp = 60;
+				potionContext.MaxHp = 80;
+				PotionDecision potionDecision = PotionTactics.Evaluate(potionContext);
+				if (!potionDecision.Veto)
+				{
+					num += Math.Max(-40.0, Math.Min(60.0, potionDecision.Score - 50.0));
+				}
+			}
+			else
+			{
+				num += LearnedValueStore.GetPotionBonus(text) * 4.0;
+			}
+			return num;
+		}
+
+		public static void EnsureP1PotionUiBound(string source)
+		{
+			if (ObserverMode.IsObserverOnlyActive())
+			{
+				return;
+			}
+			try
+			{
+				ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+				if (player1NetId == 0)
+				{
+					return;
+				}
+				Player player = GetPlayer1();
+				if (player == null)
+				{
+					return;
+				}
+				NRun instance = NRun.Instance;
+				if (instance == null || !GodotObject.IsInstanceValid(instance))
+				{
+					return;
+				}
+				NGlobalUi globalUi = instance.GlobalUi;
+				if (globalUi == null || !GodotObject.IsInstanceValid(globalUi))
+				{
+					return;
+				}
+				NTopBar topBar = globalUi.TopBar;
+				if (topBar == null || !GodotObject.IsInstanceValid(topBar))
+				{
+					return;
+				}
+				NPotionContainer potionContainer = topBar.PotionContainer;
+				if (potionContainer == null || !GodotObject.IsInstanceValid(potionContainer))
+				{
+					return;
+				}
+				FieldInfo fieldInfo = AccessTools.Field(typeof(NPotionContainer), "_player");
+				Player player2 = ((fieldInfo != null) ? (fieldInfo.GetValue(potionContainer) as Player) : null);
+				ulong num = ((player2 != null) ? player2.NetId : 0);
+				string text = ((player.PotionSlots != null) ? string.Join(",", from p in player.PotionSlots
+					where p != null
+					select (p.Id != null) ? p.Id.ToString() : "unknown") : "");
+				if (num != player1NetId)
+				{
+					try
+					{
+						potionContainer.Initialize(RunManager.Instance.DebugOnlyGetState());
+					}
+					catch
+					{
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] potion-ui-restored visibleOwner=P1 ids=[{0}] source={1}", text, source));
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] potion-ui-bind visibleOwner=P1 source={0} ids=[{1}]", source, text));
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] EnsureP1PotionUiBound error: " + ex.Message);
+			}
+		}
+
+		public static void TryAutoDrinkFreeSlotPotions(Player p, string source)
+		{
+			if (p == null || p.PotionSlots == null || (DateTime.UtcNow - LastFruitJuiceAutoDrinkUtc).TotalSeconds < 3.0)
+			{
+				return;
+			}
+			int hp = 60;
+			int maxHp = 80;
+			int num = 0;
+			try
+			{
+				if (p.Creature != null)
+				{
+					hp = p.Creature.CurrentHp;
+					maxHp = Math.Max(1, p.Creature.MaxHp);
+				}
+			}
+			catch
+			{
+			}
+			for (int i = 0; i < p.PotionSlots.Count; i++)
+			{
+				if (p.PotionSlots[i] == null)
+				{
+					num++;
+				}
+			}
+			for (int i = 0; i < p.PotionSlots.Count; i++)
+			{
+				PotionModel potionModel = p.PotionSlots[i];
+				if (potionModel == null || potionModel.Id == null)
+				{
+					continue;
+				}
+				string text = LearnedValueStore.NormalizePotionKey(potionModel.Id.ToString());
+				PotionContext potionContext = new PotionContext();
+				potionContext.PotionId = text;
+				potionContext.Phase = PotionPhase.OutOfCombat;
+				potionContext.Hp = hp;
+				potionContext.MaxHp = maxHp;
+				potionContext.EmptyPotionSlots = num;
+				PotionDecision potionDecision = PotionTactics.Evaluate(potionContext);
+				if (!potionDecision.ShouldDrink)
+				{
+					continue;
+				}
+				try
+				{
+					UsePotionAction action = new UsePotionAction(potionModel, p.Creature, true);
+					if (RunManager.Instance != null)
+					{
+						RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(action);
+						LastFruitJuiceAutoDrinkUtc = DateTime.UtcNow;
+						GD.Print(string.Format("[AiTeammate][Flow] potion-autodrink owner=P2 id={0} source={1} reason={2}", text, source, potionDecision.Reason));
+					}
+					break;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] potion-autodrink failed: " + ex.Message);
+					break;
+				}
+			}
+		}
+
+		public static async Task<bool> InvokeRewardOnSelect(Reward reward)
+		{
+			try
+			{
+				if (reward == null || RewardOnSelectMethod == null)
+				{
+					return false;
+				}
+				Task<bool> task = RewardOnSelectMethod.Invoke(reward, null) as Task<bool>;
+				if (task == null)
+				{
+					return false;
+				}
+				return await task;
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] InvokeRewardOnSelect error: " + ex.Message);
+				return false;
+			}
+		}
+
+		public static async Task<bool> TryExecuteP2PotionReplacement(PotionReward p2PotReward, NRewardButton button)
+		{
+			try
+			{
+				if (p2PotReward == null)
+				{
+					return false;
+				}
+				Player p2 = p2PotReward.Player;
+				if (p2 == null)
+				{
+					return false;
+				}
+				ulong p2NetId = TurnCoordinator.GetPlayer2NetId();
+				if (p2.NetId != p2NetId)
+				{
+					GD.PrintErr(string.Format("[AiTeammate][Flow] potion-reward-owner-mismatch-blocked rewardOwner={0} expected={1}", p2.NetId, p2NetId));
+					return false;
+				}
+				EnsureP1PotionUiBound("p2-potion-replacement-start");
+				int slotCount = p2.MaxPotionCount;
+				if (p2.PotionSlots != null)
+				{
+					slotCount = p2.PotionSlots.Count;
+				}
+				int occupiedCount = 0;
+				if (p2.PotionSlots != null)
+				{
+					for (int i = 0; i < p2.PotionSlots.Count; i++)
+					{
+						if (p2.PotionSlots[i] != null)
+						{
+							occupiedCount++;
+						}
+					}
+				}
+				else if (p2.Potions != null)
+				{
+					foreach (PotionModel potion in p2.Potions)
+					{
+						if (potion != null)
+						{
+							occupiedCount++;
+						}
+					}
+				}
+				int openSlot = Math.Max(0, slotCount - occupiedCount);
+				string occupiedIds = ((p2.PotionSlots != null) ? string.Join(",", from p in p2.PotionSlots
+					where p != null
+					select (p.Id != null) ? p.Id.ToString() : "unknown") : "");
+				string newPotId = ((p2PotReward.Potion != null && p2PotReward.Potion.Id != null) ? p2PotReward.Potion.Id.ToString() : "unknown");
+				GD.Print(string.Format("[AiTeammate][Flow] potion-reward-route owner=P2 rewardPotion={0} visiblePotionOwner=P1 p2PotionIds=[{1}] p2Open={2}", newPotId, occupiedIds, openSlot));
+				GD.Print(string.Format("[AiTeammate][Flow] potion-reward-inventory-check rewardOwner=P2 ids=[{0}] open={1} slot-count={2} newPotion={3}", occupiedIds, openSlot, slotCount, newPotId));
+				FormatP2PotionRewardButton(button);
+				if (openSlot > 0 && p2.HasOpenPotionSlots)
+				{
+					bool proc = await RewardBackendFlow.SelectP2PotionRewardBackend(p2PotReward, button, "open-slot");
+					bool inInv = p2.PotionSlots != null && p2.PotionSlots.Any((PotionModel p) => p != null && (p == p2PotReward.Potion || (p.Id != null && p2PotReward.Potion != null && p.Id.Equals(p2PotReward.Potion.Id))));
+					if (proc && inInv)
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] potion-reward-applied owner=P2 inventoryConfirmed=true potion={0}", newPotId));
+						TryAutoDrinkFreeSlotPotions(p2, "potion-reward");
+						MarkRewardBackendConfirmed(p2PotReward, "P2");
+						if (button != null && GodotObject.IsInstanceValid(button))
+						{
+							button.EmitSignal(NRewardButton.SignalName.RewardClaimed, button);
+						}
+						EnsureP1PotionUiBound("p2-potion-procure-open-slot");
+						return true;
+					}
+					GD.PrintErr(string.Format("[AiTeammate][Flow] potion-reward-failed reason=procure-failed owner=P2 potion={0}", newPotId));
+					RewardBackendFlow.SkipP2PotionRewardBackend(p2PotReward, button, "p2-potion-backend-timeout-or-skip");
+					if (button != null && GodotObject.IsInstanceValid(button))
+					{
+						button.EmitSignal(NRewardButton.SignalName.RewardSkipped, button);
+					}
+					MarkRewardBackendConfirmed(p2PotReward, "P2-skip");
+					GD.Print(string.Format("[AiTeammate][Flow] potion-reward-skipped reason=replacement-unavailable owner=P2 potion={0}", newPotId));
+					EnsureP1PotionUiBound("p2-potion-procure-failed");
+					return false;
+				}
+				double newScore = EvaluateShopPotionScore(p2PotReward.Potion);
+				int worstSlot = -1;
+				double worstScore = double.MaxValue;
+				PotionModel worstPotion = null;
+				if (p2.PotionSlots != null)
+				{
+					for (int i = 0; i < p2.PotionSlots.Count; i++)
+					{
+						PotionModel current = p2.PotionSlots[i];
+						if (current != null)
+						{
+							double num = EvaluateShopPotionScore(current);
+							if (num < worstScore)
+							{
+								worstScore = num;
+								worstSlot = i;
+								worstPotion = current;
+							}
+						}
+					}
+				}
+				if (worstSlot >= 0 && worstPotion != null && newScore > worstScore)
+				{
+					string oldPotId = ((worstPotion.Id != null) ? worstPotion.Id.ToString() : "unknown");
+					GD.Print(string.Format("[AiTeammate][Flow] potion-replacement-eval owner=P2 newPotion={0}(score={1:F1}) replacing={2}(score={3:F1}) slot={4}", newPotId, newScore, oldPotId, worstScore, worstSlot));
+					await PotionCmd.Discard(worstPotion);
+					bool slotFreed = false;
+					for (int w = 0; w < 10; w++)
+					{
+						if (p2.PotionSlots == null || worstSlot >= p2.PotionSlots.Count || p2.PotionSlots[worstSlot] == null || !p2.PotionSlots.Any((PotionModel p) => p == worstPotion))
+						{
+							slotFreed = true;
+							break;
+						}
+						await Task.Delay(50);
+					}
+					if (!slotFreed)
+					{
+						GD.PrintErr("[AiTeammate][Flow] potion-replacement-failed reason=slot-not-freed owner=P2");
+						RewardBackendFlow.SkipP2PotionRewardBackend(p2PotReward, button, "p2-potion-backend-timeout-or-skip");
+						if (button != null && GodotObject.IsInstanceValid(button))
+						{
+							button.EmitSignal(NRewardButton.SignalName.RewardSkipped, button);
+						}
+						MarkRewardBackendConfirmed(p2PotReward, "P2-skip");
+						GD.Print(string.Format("[AiTeammate][Flow] potion-reward-skipped reason=replacement-unavailable owner=P2 potion={0}", newPotId));
+						EnsureP1PotionUiBound("p2-potion-slot-not-freed");
+						return false;
+					}
+					bool selectSuccess = await RewardBackendFlow.SelectP2PotionRewardBackend(p2PotReward, button, "replacement");
+					bool confirmedInInventory = false;
+					for (int c = 0; c < 10; c++)
+					{
+						if (p2.PotionSlots != null && p2.PotionSlots.Any((PotionModel p) => p != null && (p == p2PotReward.Potion || (p.Id != null && p2PotReward.Potion != null && p.Id.Equals(p2PotReward.Potion.Id)))))
+						{
+							confirmedInInventory = true;
+							break;
+						}
+						await Task.Delay(50);
+					}
+					if (selectSuccess && confirmedInInventory)
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] potion-replacement-confirmed owner=P2 old-potion={0} new-potion={1} slot={2}", oldPotId, newPotId, worstSlot));
+						GD.Print("[AiTeammate][Flow] potion-replacement-confirmed owner=P2");
+						GD.Print(string.Format("[AiTeammate][Flow] potion-reward-applied owner=P2 inventoryConfirmed=true potion={0}", newPotId));
+						TryAutoDrinkFreeSlotPotions(p2, "potion-reward");
+						MarkRewardBackendConfirmed(p2PotReward, "P2");
+						if (button != null && GodotObject.IsInstanceValid(button))
+						{
+							button.EmitSignal(NRewardButton.SignalName.RewardClaimed, button);
+						}
+						EnsureP1PotionUiBound("p2-potion-replacement-success");
+						return true;
+					}
+					GD.PrintErr(string.Format("[AiTeammate][Flow] potion-replacement-failed reason=procure-after-discard-failed owner=P2 potion={0}", newPotId));
+					RewardBackendFlow.SkipP2PotionRewardBackend(p2PotReward, button, "p2-potion-backend-timeout-or-skip");
+					if (button != null && GodotObject.IsInstanceValid(button))
+					{
+						button.EmitSignal(NRewardButton.SignalName.RewardSkipped, button);
+					}
+					MarkRewardBackendConfirmed(p2PotReward, "P2-skip");
+					GD.Print(string.Format("[AiTeammate][Flow] potion-reward-skipped reason=replacement-unavailable owner=P2 potion={0}", newPotId));
+					EnsureP1PotionUiBound("p2-potion-procure-after-discard-failed");
+					return false;
+				}
+				GD.Print("[AiTeammate][Flow] potion-replacement-declined owner=P2");
+				GD.Print(string.Format("[AiTeammate][Flow] potion-reward-skipped reason=ai-declined-replacement owner=P2 potion={0}", newPotId));
+				GD.Print("[AiTeammate][Flow] potion-reward-skipped reason=ai-declined-replacement owner=P2");
+				GD.Print(string.Format("[AiTeammate][Flow] potion-reward-skipped reason=replacement-unavailable owner=P2 potion={0}", newPotId));
+				FormatP2PotionRewardButton(button, "declined");
+				GD.Print(string.Format("[AiTeammate][Flow] p2-potion-reward-ui-skipped potion={0} reason=ai-declined-replacement", newPotId));
+				if (button != null && GodotObject.IsInstanceValid(button))
+				{
+					button.Disable();
+				}
+				await Task.Delay(600);
+				try
+				{
+					RewardBackendFlow.SkipP2PotionRewardBackend(p2PotReward, button, "p2-potion-backend-timeout-or-skip");
+				}
+				catch
+				{
+				}
+				if (button != null && GodotObject.IsInstanceValid(button))
+				{
+					button.EmitSignal(NRewardButton.SignalName.RewardSkipped, button);
+					try
+					{
+						Node parent = button.GetParent();
+						while (parent != null && !(parent is NRewardsScreen))
+						{
+							parent = parent.GetParent();
+						}
+						NRewardsScreen nRewardsScreen = parent as NRewardsScreen;
+						if (nRewardsScreen != null)
+						{
+							MethodInfo methodInfo = AccessTools.Method(typeof(NRewardsScreen), "RewardSkippedFrom");
+							if (methodInfo != null)
+							{
+								methodInfo.Invoke(nRewardsScreen, new object[1] { button });
+							}
+						}
+					}
+					catch
+					{
+					}
+				}
+				MarkRewardBackendConfirmed(p2PotReward, "P2-skip");
+				object setState = RewardBackendFlow.FindSetStateForReward(p2PotReward);
+				if (setState != null)
+				{
+					try
+					{
+						RewardsSet rewardsSet = AccessTools.Field(setState.GetType(), "set").GetValue(setState) as RewardsSet;
+						if (rewardsSet != null)
+						{
+							bool flag = true;
+							if (rewardsSet.Rewards != null)
+							{
+								foreach (Reward reward in rewardsSet.Rewards)
+								{
+									if (reward != null && reward != p2PotReward && !RewardBackendFlow.ResolvedRewards.Contains(reward) && !RewardBackendFlow.Decided.Contains(reward))
+									{
+										flag = false;
+										break;
+									}
+								}
+							}
+							if (flag)
+							{
+								RewardBackendFlow.SkipP2RewardsSetBackend(rewardsSet, null, "p2-potion-declined");
+							}
+						}
+					}
+					catch
+					{
+					}
+				}
+				TryCompleteEventRewardGate("p2-potion-declined");
+				EnsureP1PotionUiBound("p2-potion-skip-unavailable");
+				return false;
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] TryExecuteP2PotionReplacement error: " + ex);
+				try
+				{
+					RewardBackendFlow.SkipP2PotionRewardBackend(p2PotReward, button, "p2-potion-backend-timeout-or-skip");
+					if (button != null && GodotObject.IsInstanceValid(button))
+					{
+						button.EmitSignal(NRewardButton.SignalName.RewardSkipped, button);
+					}
+					MarkRewardBackendConfirmed(p2PotReward, "P2-skip");
+					string arg = ((p2PotReward.Potion != null && p2PotReward.Potion.Id != null) ? p2PotReward.Potion.Id.ToString() : "unknown");
+					GD.Print(string.Format("[AiTeammate][Flow] potion-reward-skipped reason=replacement-unavailable owner=P2 potion={0}", arg));
+				}
+				catch
+				{
+				}
+				EnsureP1PotionUiBound("p2-potion-replacement-exception");
+				return false;
+			}
+		}
+
+		public static void FormatP2PotionRewardButton(NRewardButton button, string statusOverride = null)
+		{
+			if (button == null || !GodotObject.IsInstanceValid(button))
+			{
+				return;
+			}
+			try
+			{
+				Reward reward = button.Reward;
+				if (reward == null)
+				{
+					return;
+				}
+				PotionReward potionReward = reward as PotionReward;
+				if (potionReward == null)
+				{
+					return;
+				}
+				ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+				ulong num = ((potionReward.Player != null) ? potionReward.Player.NetId : 0);
+				if (num == 0 || player2NetId == 0 || num != player2NetId)
+				{
+					return;
+				}
+				FieldInfo fieldInfo = AccessTools.Field(typeof(NRewardButton), "_label");
+				if (fieldInfo == null)
+				{
+					return;
+				}
+				RichTextLabel richTextLabel = fieldInfo.GetValue(button) as RichTextLabel;
+				if (richTextLabel == null || !GodotObject.IsInstanceValid(richTextLabel))
+				{
+					return;
+				}
+				string text = null;
+				if (potionReward.Potion != null && potionReward.Potion.Title != null)
+				{
+					try
+					{
+						text = potionReward.Potion.Title.GetFormattedText();
+					}
+					catch
+					{
+					}
+				}
+				if (string.IsNullOrEmpty(text) && potionReward.Description != null)
+				{
+					try
+					{
+						text = potionReward.Description.GetFormattedText();
+					}
+					catch
+					{
+					}
+				}
+				if (string.IsNullOrEmpty(text))
+				{
+					text = ((potionReward.Potion != null && potionReward.Potion.Id != null) ? potionReward.Potion.Id.ToString() : "药水");
+				}
+				try
+				{
+					richTextLabel.BbcodeEnabled = true;
+				}
+				catch
+				{
+				}
+				Player player = potionReward.Player;
+				bool flag = !HasOpenPotionSlot(player);
+				if (statusOverride == "declined")
+				{
+					richTextLabel.Text = string.Format("[P2 的奖励] {0}\n[color=gray](P2 未替换，奖励已跳过)[/color]", text);
+					GD.Print(string.Format("[AiTeammate][Flow] p2-potion-reward-ui-rendered potion={0} status=declined-skipped", text));
+				}
+				else if (flag)
+				{
+					richTextLabel.Text = string.Format("[P2 的奖励] {0}\n[color=yellow](P2 药水栏已满)[/color]", text);
+					button.TooltipText = "P2 的奖励 (P2 药水栏已满)";
+					GD.Print(string.Format("[AiTeammate][Flow] p2-potion-reward-ui-rendered potion={0} full=true", text));
+				}
+				else
+				{
+					richTextLabel.Text = string.Format("[P2 的奖励] {0}", text);
+					button.TooltipText = "P2 的奖励";
+					GD.Print(string.Format("[AiTeammate][Flow] p2-potion-reward-ui-rendered potion={0} full=false", text));
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] FormatP2PotionRewardButton error: " + ex);
+			}
+		}
+
+		public static bool HasOpenPotionSlot(Player p2)
+		{
+			if (p2 == null)
+			{
+				return false;
+			}
+			try
+			{
+				PropertyInfo property = p2.GetType().GetProperty("HasOpenPotionSlots", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				if (property != null && property.PropertyType == typeof(bool))
+				{
+					return (bool)property.GetValue(p2, null);
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				IEnumerable enumerable = TurnCoordinator.GetMemberValue(p2, "PotionSlots") as IEnumerable;
+				if (enumerable != null)
+				{
+					foreach (object item in enumerable)
+					{
+						if (item == null)
+						{
+							return true;
+						}
+						object obj2 = TurnCoordinator.GetMemberValue(item, "Potion") ?? TurnCoordinator.GetMemberValue(item, "Model");
+						if (obj2 == null)
+						{
+							return true;
+						}
+					}
+					return false;
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				ICollection collection = TurnCoordinator.GetMemberValue(p2, "Potions") as ICollection;
+				object memberValue = TurnCoordinator.GetMemberValue(p2, "MaxPotionCount");
+				if (collection != null && memberValue != null)
+				{
+					return collection.Count < Convert.ToInt32(memberValue);
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		public static bool IsCardRemovable(CardModel card)
+		{
+			if (card == null)
+			{
+				return false;
+			}
+			if (card.Type == CardType.Quest)
+			{
+				return false;
+			}
+			string text = card.Id.ToString().ToUpperInvariant();
+			if (text.Contains("ASCENDERS_BANE") || text.Contains("NECRONOMICURSE") || text.Contains("CURSE_OF_THE_BELL"))
+			{
+				return false;
+			}
+			try
+			{
+				IEnumerable enumerable = TurnCoordinator.GetMemberValue(card, "Keywords") as IEnumerable;
+				if (enumerable != null)
+				{
+					foreach (object item in enumerable)
+					{
+						if (item != null && item.ToString().IndexOf("Eternal", StringComparison.OrdinalIgnoreCase) >= 0)
+						{
+							return false;
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				PropertyInfo property = card.GetType().GetProperty("IsRemovable", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				if (property != null && property.PropertyType == typeof(bool) && !(bool)property.GetValue(card, null))
+				{
+					return false;
+				}
+				PropertyInfo property2 = card.GetType().GetProperty("CanBeRemovedFromDeck", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				if (property2 != null && property2.PropertyType == typeof(bool) && !(bool)property2.GetValue(card, null))
+				{
+					return false;
+				}
+				MethodInfo method = card.GetType().GetMethod("CanBeRemovedFromDeck", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+				if (method != null && method.ReturnType == typeof(bool) && !(bool)method.Invoke(card, null))
+				{
+					return false;
+				}
+			}
+			catch
+			{
+			}
+			return true;
+		}
+
+		public static double GetCardRemovalPriorityScore(CardModel card, IReadOnlyList<CardModel> pool = null)
+		{
+			RunState rs = GetRunState() as RunState;
+			return DeckSynergyEvaluator.ScoreCardForRemoval(card, GetPlayer2(), rs, pool);
+		}
+
+		public static string BuildCombatReviewKey(CombatState cs)
+		{
+			if (cs == null)
+			{
+				return "";
+			}
+			string text = "cs:" + RuntimeHelpers.GetHashCode(cs);
+			try
+			{
+				if (CombatManager.Instance != null && CombatManager.Instance.CurrentCombatId.HasValue)
+				{
+					text = "cid:" + CombatManager.Instance.CurrentCombatId.Value.ToString();
+				}
+			}
+			catch
+			{
+			}
+			int num = 0;
+			try
+			{
+				RunManager instance = RunManager.Instance;
+				RunState runState = ((instance != null) ? instance.DebugOnlyGetState() : null);
+				if (runState != null)
+				{
+					num = runState.TotalFloor;
+				}
+			}
+			catch
+			{
+			}
+			return text + "|f:" + num;
+		}
+
+		public static void RecomputeCombatReviewPreview(CombatState cs)
+		{
+			if (cs == null || cs.Players == null)
+			{
+				return;
+			}
+			try
+			{
+				for (int i = 0; i < cs.Players.Count; i++)
+				{
+					Player player = cs.Players[i];
+					if (player != null)
+					{
+						NativeTacticalRlEngine.PreviewLiveSnapshot(cs, player);
+					}
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static bool HasAnyAlivePlayerWithCards(CombatState cs)
+		{
+			if (cs == null || cs.Players == null)
+			{
+				return false;
+			}
+			for (int i = 0; i < cs.Players.Count; i++)
+			{
+				Player player = cs.Players[i];
+				if (player != null && player.Creature != null && player.Creature.IsAlive && player.Creature.CurrentHp > 0 && player.PlayerCombatState != null && player.PlayerCombatState.Hand != null && player.PlayerCombatState.Hand.Cards != null && player.PlayerCombatState.Hand.Cards.Count > 0)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		public static bool CheckCombatReviewPause(CombatState cs)
+		{
+			if (CurrentReviewMode == CombatReviewMode.Off)
+			{
+				IsCombatReviewFrozen = false;
+				return false;
+			}
+			if (cs == null)
+			{
+				return IsCombatReviewFrozen;
+			}
+			if (CurrentReviewMode == CombatReviewMode.FirstRoundOnly && cs.RoundNumber != 1)
+			{
+				IsCombatReviewFrozen = false;
+				return false;
+			}
+			string text = BuildCombatReviewKey(cs);
+			if (!string.IsNullOrEmpty(text) && !string.Equals(_lastObservedReviewCombatKey, text, StringComparison.Ordinal))
+			{
+				_lastObservedReviewCombatKey = text;
+				_approvedReviewCombatKey = "";
+				_approvedFullCombatKey = "";
+				_approvedRoundKey = "";
+				_previewComputedCombatKey = "";
+			}
+			_activeReviewCombatKey = text;
+			_activeReviewRoundNumber = cs.RoundNumber;
+			if (!string.IsNullOrEmpty(text) && string.Equals(_approvedFullCombatKey, text, StringComparison.Ordinal))
+			{
+				IsCombatReviewFrozen = false;
+				return false;
+			}
+			if (CurrentReviewMode == CombatReviewMode.FirstRoundOnly)
+			{
+				if (!string.IsNullOrEmpty(text) && string.Equals(_approvedReviewCombatKey, text, StringComparison.Ordinal))
+				{
+					IsCombatReviewFrozen = false;
+					return false;
+				}
+				IsCombatReviewFrozen = true;
+				if (!string.Equals(_previewComputedCombatKey, text, StringComparison.Ordinal) && HasAnyAlivePlayerWithCards(cs))
+				{
+					_previewComputedCombatKey = text;
+					RecomputeCombatReviewPreview(cs);
+				}
+				return true;
+			}
+			string text2 = text + "|r:" + cs.RoundNumber;
+			if (!string.IsNullOrEmpty(text) && string.Equals(_approvedRoundKey, text2, StringComparison.Ordinal))
+			{
+				IsCombatReviewFrozen = false;
+				return false;
+			}
+			IsCombatReviewFrozen = true;
+			if (!string.Equals(_previewComputedCombatKey, text2, StringComparison.Ordinal) && HasAnyAlivePlayerWithCards(cs))
+			{
+				_previewComputedCombatKey = text2;
+				RecomputeCombatReviewPreview(cs);
+			}
+			return true;
+		}
+
+		public static void ApproveCurrentCombatReview(CombatState cs, string source)
+		{
+			CombatState combatState = cs;
+			if (combatState == null)
+			{
+				try
+				{
+					CombatManager instance = CombatManager.Instance;
+					if (instance != null)
+					{
+						combatState = instance.DebugOnlyGetState();
+					}
+				}
+				catch
+				{
+				}
+			}
+			string text = ((combatState != null) ? BuildCombatReviewKey(combatState) : _activeReviewCombatKey);
+			int num = ((combatState != null) ? combatState.RoundNumber : _activeReviewRoundNumber);
+			_approvedReviewCombatKey = text ?? "";
+			_lastObservedReviewCombatKey = _approvedReviewCombatKey;
+			if (CurrentReviewMode == CombatReviewMode.EveryRound)
+			{
+				_approvedRoundKey = _approvedReviewCombatKey + "|r:" + num;
+			}
+			else
+			{
+				_approvedFullCombatKey = _approvedReviewCombatKey;
+			}
+			IsCombatReviewFrozen = false;
+			TurnCoordinator.ResetWatchdogTimersOnReviewApprove();
+			AiTeammateUiToggleOverlay.MarkSearchTreeDirty();
+			try
+			{
+				string text2 = ((Assembly.GetEntryAssembly() != null) ? Assembly.GetEntryAssembly().GetName().Name : "");
+				if (text2.IndexOf("test_", StringComparison.OrdinalIgnoreCase) < 0)
+				{
+					GD.Print(string.Format("[AiTeammate][ReviewPause] Approved combat review mode={0} key={1} round={2} source={3}", CurrentReviewMode, _approvedReviewCombatKey, num, source ?? "unknown"));
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static void ApproveEntireCombatReview(CombatState cs, string source)
+		{
+			CombatState combatState = cs;
+			if (combatState == null)
+			{
+				try
+				{
+					CombatManager instance = CombatManager.Instance;
+					if (instance != null)
+					{
+						combatState = instance.DebugOnlyGetState();
+					}
+				}
+				catch
+				{
+				}
+			}
+			string text = ((combatState != null) ? BuildCombatReviewKey(combatState) : _activeReviewCombatKey);
+			_approvedReviewCombatKey = text ?? "";
+			_approvedFullCombatKey = _approvedReviewCombatKey;
+			_lastObservedReviewCombatKey = _approvedReviewCombatKey;
+			IsCombatReviewFrozen = false;
+			TurnCoordinator.ResetWatchdogTimersOnReviewApprove();
+			AiTeammateUiToggleOverlay.MarkSearchTreeDirty();
+			try
+			{
+				string text2 = ((Assembly.GetEntryAssembly() != null) ? Assembly.GetEntryAssembly().GetName().Name : "");
+				if (text2.IndexOf("test_", StringComparison.OrdinalIgnoreCase) < 0)
+				{
+					GD.Print(string.Format("[AiTeammate][ReviewPause] Approved entire combat key={0} source={1}", _approvedFullCombatKey, source ?? "unknown"));
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static void ResetCombatReviewState()
+		{
+			_approvedReviewCombatKey = "";
+			_approvedFullCombatKey = "";
+			_approvedRoundKey = "";
+			_previewComputedCombatKey = "";
+			_activeReviewCombatKey = "";
+			_activeReviewRoundNumber = 0;
+			_lastObservedReviewCombatKey = "";
+			IsCombatReviewFrozen = false;
+		}
+
+		public static void ApplyCombatSolverUiVisibility(string source)
+		{
+		}
+
+		public static void ApplyLocalMultiControlUiVisibility(string source)
+		{
+		}
+
+		public static void SaveSettings(string source)
+		{
+			if (HeadlessAutoFlags5_191.ForcedThisProcess)
+			{
+				GD.Print("[AiTeammate][Headless] SaveSettings suppressed (in-memory auto-flags, disk settings preserved) source=" + (source ?? "unknown"));
+				return;
+			}
+			try
+			{
+				string path = Path.Combine("mods", "AiTeammate", "aiteammate_settings.json");
+				if (!File.Exists(path))
+				{
+					string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+					string text = Path.Combine(baseDirectory ?? "", "mods", "AiTeammate", "aiteammate_settings.json");
+					if (File.Exists(text))
+					{
+						path = text;
+					}
+				}
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false");
+				File.WriteAllText(path, contents);
+				GD.Print(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][UI] SaveSettings failed: " + ex.Message);
+			}
+		}
+
+		public static void BeginRewardBatch()
+		{
+			lock (RewardGateSync)
+			{
+				ResetAbandonedRewardTransaction();
+				if (RewardBatchActive || (RewardGateActive && !RewardGateBackendCompleted))
+				{
+					throw new InvalidOperationException("Previous reward transaction incomplete");
+				}
+				RewardTransactionGeneration = CurrentRunGeneration();
+				RewardBatchActive = true;
+				RewardGateActive = false;
+				RewardGateBackendCompleted = false;
+				RewardGateReadyWaiter = new TaskCompletionSource<bool>();
+				RewardGateExitWaiter = null;
+				RewardScreenWaiters.Clear();
+				GD.Print("[AiTeammate][Flow] reward-set-begin scope=per-owner-batch");
+			}
+		}
+
+		public static void TrackRewardScreen(NRewardsScreen screen)
+		{
+			if (RewardScreenWaiters.ContainsKey(screen))
+			{
+				return;
+			}
+			TaskCompletionSource<bool> screenCompletion = new TaskCompletionSource<bool>();
+			RewardScreenWaiters[screen] = screenCompletion;
+			NRewardsScreen.CompletedEventHandler value = delegate
+			{
+				if (RewardScreenWaiters.ContainsKey(screen))
+				{
+					RewardBackendFlow.LogScreen("Completed", screen, true);
+					MarkRewardScreenCompleted(screen, "native-Completed");
+					MarkRewardCompletedSignal(screen);
+					if (screen.IsComplete && IsRewardSetCompleteInBackend(AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet").GetValue(screen)))
+					{
+						screenCompletion.TrySetResult(true);
+					}
+					else
+					{
+						GD.PrintErr("[AiTeammate][Flow] reward-completed-rejected backend=false");
+					}
+				}
+			};
+			RewardScreenHandlers[screen] = value;
+			screen.Completed += value;
+		}
+
+		public static void CancelRewardBatch(string reason)
+		{
+			lock (RewardGateSync)
+			{
+				RewardBatchActive = false;
+				RewardGateActive = false;
+				RewardGateBackendCompleted = false;
+				RewardGateScreen = null;
+				RewardGateSet = null;
+				RewardGateExitReplay = false;
+				if (RewardGateReadyWaiter != null)
+				{
+					RewardGateReadyWaiter.TrySetCanceled();
+				}
+				if (RewardGateExitWaiter != null)
+				{
+					RewardGateExitWaiter.TrySetCanceled();
+				}
+				foreach (KeyValuePair<NRewardsScreen, NRewardsScreen.CompletedEventHandler> rewardScreenHandler in RewardScreenHandlers)
+				{
+					if (GodotObject.IsInstanceValid(rewardScreenHandler.Key))
+					{
+						rewardScreenHandler.Key.Completed -= rewardScreenHandler.Value;
+					}
+				}
+				RewardScreenHandlers.Clear();
+				foreach (TaskCompletionSource<bool> value in RewardScreenWaiters.Values)
+				{
+					value.TrySetCanceled();
+				}
+				foreach (TaskCompletionSource<bool> value2 in RewardSelectionWaiters.Values)
+				{
+					value2.TrySetCanceled();
+				}
+				RewardScreenWaiters.Clear();
+				RewardSelectionWaiters.Clear();
+				RewardGateExpected.Clear();
+				RewardGateConfirmed.Clear();
+				RewardGateStableIds.Clear();
+				RewardGateRewardObjects.Clear();
+				ConfirmedRewardObjects.Clear();
+				DeferredMapVotes.Clear();
+				DeferredMapMoveProducers.Clear();
+				GD.Print("[AiTeammate][Flow] reward-waiters-cancelled reason=" + reason);
+			}
+		}
+
+		public static Task WaitForRewardScreen(NRewardsScreen screen)
+		{
+			return RewardScreenWaiters[screen].Task;
+		}
+
+		private static void ResetAbandonedRewardTransaction()
+		{
+			if (RewardTransactionGeneration == null || RewardTransactionGeneration == CurrentRunGeneration())
+			{
+				return;
+			}
+			RewardBatchActive = false;
+			RewardGateActive = false;
+			RewardGateBackendCompleted = false;
+			RewardGateScreen = null;
+			RewardGateSet = null;
+			RewardGateExitReplay = false;
+			if (RewardGateReadyWaiter != null)
+			{
+				RewardGateReadyWaiter.TrySetCanceled();
+			}
+			if (RewardGateExitWaiter != null)
+			{
+				RewardGateExitWaiter.TrySetCanceled();
+			}
+			foreach (TaskCompletionSource<bool> value in RewardScreenWaiters.Values)
+			{
+				value.TrySetCanceled();
+			}
+			GD.Print("[AiTeammate][Flow] reward-set-abandoned reason=run-generation-changed");
+			RewardTransactionGeneration = CurrentRunGeneration();
+		}
+
+		public static void CompleteRewardBatch()
+		{
+			lock (RewardGateSync)
+			{
+				RewardGateBackendCompleted = true;
+				RewardBatchActive = false;
+				GD.Print("[AiTeammate][Flow] reward-set-complete scope=per-owner-batch");
+				GD.Print("[AiTeammate][Flow] room-exit-gate-release source=per-owner-backend-complete");
+				RewardGateReadyWaiter.TrySetResult(true);
+				Callable.From(ReplayBlockedRoomExit).CallDeferred();
+			}
+		}
+
+		public static async void DeferMapMoveProducer(object synchronizer)
+		{
+			if (!DeferredMapMoveProducers.Add(synchronizer))
+			{
+				return;
+			}
+			string generation = CurrentRunGeneration();
+			GD.Print("[AiTeammate][Flow] room-exit-gate-wait source=MapSelectionSynchronizer.MoveToMapCoord");
+			try
+			{
+				await WaitForRewardGate();
+				Callable.From(delegate
+				{
+					try
+					{
+						if (generation == CurrentRunGeneration())
+						{
+							AccessTools.Method(synchronizer.GetType(), "MoveToMapCoord").Invoke(synchronizer, null);
+						}
+					}
+					catch (Exception ex2)
+					{
+						GD.PrintErr("[AiTeammate][Flow] route-follow-rejected reason=producer-replay exception=" + ex2);
+					}
+					finally
+					{
+						DeferredMapMoveProducers.Remove(synchronizer);
+					}
+				}).CallDeferred();
+			}
+			catch (Exception ex)
+			{
+				DeferredMapMoveProducers.Remove(synchronizer);
+				GD.PrintErr("[AiTeammate][Flow] route-follow-rejected exception=" + ex);
+			}
+		}
+
+		public static void BeginRewardGate(NRewardsScreen screen)
+		{
+			lock (RewardGateSync)
+			{
+				if (RewardGateActive && !RewardGateBackendCompleted && RewardGateScreen != null && !object.ReferenceEquals(RewardGateScreen, screen))
+				{
+					object rewardGateSet = RewardGateSet;
+					if (rewardGateSet == null || !IsRewardSetCompleteInBackend(rewardGateSet))
+					{
+						GD.PrintErr("[AiTeammate][Flow] reward-set-begin-rejected reason=previous-gate-incomplete key=" + (RewardGateKey ?? "unknown"));
+						return;
+					}
+					GD.Print("[AiTeammate][Flow] reward-gate-reconciled previous-native-state=Completed key=" + (RewardGateKey ?? "unknown"));
+					RewardGateBackendCompleted = true;
+					RewardGateSetCompleted = true;
+					RewardGateScreenCompleted = true;
+					RewardGateCompletedSignal = true;
+					RewardGateActive = false;
+					RewardGateScreen = null;
+					RewardGateSet = null;
+				}
+				RewardGateActive = true;
+				RewardTransactionGeneration = CurrentRunGeneration();
+				RewardGateScreenCompleted = false;
+				RewardGateBackendCompleted = false;
+				RewardGateSetCompleted = false;
+				RewardGateCompletedSignal = false;
+				RewardGateConfirmed.Clear();
+				RewardGateRewardObjects.Clear();
+				RewardGateExpected.Clear();
+				RewardGateStableIds.Clear();
+				RewardSelectionWaiters.Clear();
+				ConfirmedRewardObjects.Clear();
+				RewardTaskStates.Clear();
+				if (!RewardBatchActive)
+				{
+					RewardGateReadyWaiter = new TaskCompletionSource<bool>();
+				}
+				if (!RewardBatchActive)
+				{
+					RewardGateExitWaiter = null;
+				}
+				RewardGateExitReplay = false;
+				RewardGateScreen = screen;
+				RewardGateSet = null;
+				string text = "unknown";
+				try
+				{
+					FieldInfo fieldInfo = AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet");
+					RewardGateSet = ((fieldInfo != null) ? fieldInfo.GetValue(screen) : null);
+					RewardsSet rewardsSet = RewardGateSet as RewardsSet;
+					if (rewardsSet != null)
+					{
+						foreach (Reward reward in rewardsSet.Rewards)
+						{
+							if (reward != null)
+							{
+								RewardGateRewardObjects[reward] = 0;
+								string text2 = "reward=" + RuntimeHelpers.GetHashCode(reward);
+								RewardGateStableIds[reward] = text2;
+								int value;
+								RewardGateExpected.TryGetValue(text2, out value);
+								RewardGateExpected[text2] = value + 1;
+								RewardTaskStates[reward] = "pending";
+								string rewardOwnerString = GetRewardOwnerString(reward, "unknown");
+								GD.Print("[AiTeammate][Flow] reward-task-state owner=" + rewardOwnerString + " fingerprint=" + text2 + " state=pending reason=reward-set-begin");
+							}
+						}
+					}
+					text = "set=" + ((RewardGateSet != null) ? RuntimeHelpers.GetHashCode(RewardGateSet).ToString() : "unknown") + " rewards=" + RewardGateExpected.Count;
+				}
+				catch
+				{
+				}
+				RewardGateKey = text;
+				GD.Print("[AiTeammate][Flow] reward-set-begin key=" + text);
+			}
+		}
+
+		public static string GetRewardOwnerString(object reward, string fallback)
+		{
+			try
+			{
+				Player player = GetMember(reward, "Player") as Player;
+				if (player != null)
+				{
+					return LocalSquadManager5_209.IsAiBot(player) ? ("P" + player.NetId) : "P1";
+				}
+			}
+			catch
+			{
+			}
+			return fallback ?? "unknown";
+		}
+
+		public static void MarkRewardBackendConfirmed(object reward, string source)
+		{
+			lock (RewardGateSync)
+			{
+				if (!RewardGateActive)
+				{
+					return;
+				}
+				string value;
+				if (reward == null || !RewardGateRewardObjects.ContainsKey(reward))
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-selection-backend-confirmation-ignored reason=reward-not-in-active-set source=" + (source ?? "unknown"));
+				}
+				else if (ConfirmedRewardObjects.ContainsKey(reward))
+				{
+					GD.Print("[AiTeammate][Flow] reward-selection-backend-confirmed-deduped source=" + (source ?? "unknown") + " fingerprint=" + RewardFingerprint(reward));
+				}
+				else if (RewardGateStableIds.TryGetValue(reward, out value))
+				{
+					int value2;
+					RewardGateExpected.TryGetValue(value, out value2);
+					int value3;
+					RewardGateConfirmed.TryGetValue(value, out value3);
+					if (value3 < value2)
+					{
+						RewardGateConfirmed[value] = value3 + 1;
+					}
+					if (reward != null)
+					{
+						ConfirmedRewardObjects[reward] = 0;
+						RewardTaskStates[reward] = "claimed";
+					}
+					string rewardOwnerString = GetRewardOwnerString(reward, source);
+					GD.Print("[AiTeammate][Flow] reward-task-state owner=" + rewardOwnerString + " fingerprint=" + value + " state=claimed reason=" + (source ?? "backend-confirmed"));
+					GD.Print("[AiTeammate][Flow] reward-selection-backend-confirmed owner=" + rewardOwnerString + " fingerprint=" + value);
+					TaskCompletionSource<bool> value4;
+					if (reward != null && RewardSelectionWaiters.TryGetValue(reward, out value4))
+					{
+						RewardSelectionWaiters.Remove(reward);
+						value4.TrySetResult(true);
+					}
+					TryCompleteRewardGateLocked("backend-task");
+					TryCompleteEventRewardGate("backend-confirmed");
+				}
+			}
+		}
+
+		public static void MarkRewardBackendSkipped(object reward, string source)
+		{
+			lock (RewardGateSync)
+			{
+				if (!RewardGateActive)
+				{
+					return;
+				}
+				string value;
+				if (reward == null || !RewardGateRewardObjects.ContainsKey(reward))
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-selection-backend-skip-ignored reason=reward-not-in-active-set source=" + (source ?? "unknown"));
+				}
+				else if (ConfirmedRewardObjects.ContainsKey(reward))
+				{
+					GD.Print("[AiTeammate][Flow] reward-selection-backend-skip-deduped source=" + (source ?? "unknown") + " fingerprint=" + RewardFingerprint(reward));
+				}
+				else if (RewardGateStableIds.TryGetValue(reward, out value))
+				{
+					int value2;
+					RewardGateExpected.TryGetValue(value, out value2);
+					int value3;
+					RewardGateConfirmed.TryGetValue(value, out value3);
+					if (value3 < value2)
+					{
+						RewardGateConfirmed[value] = value3 + 1;
+					}
+					if (reward != null)
+					{
+						ConfirmedRewardObjects[reward] = 0;
+						RewardTaskStates[reward] = "skipped";
+					}
+					string rewardOwnerString = GetRewardOwnerString(reward, source);
+					GD.Print("[AiTeammate][Flow] reward-task-state owner=" + rewardOwnerString + " fingerprint=" + value + " state=skipped reason=" + (source ?? "backend-skipped"));
+					GD.Print("[AiTeammate][Flow] reward-selection-skipped owner=" + rewardOwnerString + " fingerprint=" + value + " reason=" + (source ?? "backend-skipped"));
+					TaskCompletionSource<bool> value4;
+					if (reward != null && RewardSelectionWaiters.TryGetValue(reward, out value4))
+					{
+						RewardSelectionWaiters.Remove(reward);
+						value4.TrySetResult(true);
+					}
+					TryCompleteRewardGateLocked("backend-skip");
+					TryCompleteEventRewardGate("backend-skipped");
+				}
+			}
+		}
+
+		public static void MarkRewardBackendFailed(object reward, string reason)
+		{
+			lock (RewardGateSync)
+			{
+				if (reward != null)
+				{
+					RewardTaskStates[reward] = "failed";
+					string text = RewardFingerprint(reward);
+					string rewardOwnerString = GetRewardOwnerString(reward, "unknown");
+					GD.Print("[AiTeammate][Flow] reward-task-state owner=" + rewardOwnerString + " fingerprint=" + text + " state=failed reason=" + (reason ?? "failed"));
+				}
+			}
+		}
+
+		public static void MarkRewardSetCompletedNative(object set, string reason, bool isSkipped)
+		{
+			lock (RewardGateSync)
+			{
+				if (!RewardGateActive)
+				{
+					return;
+				}
+				RewardsSet rewardsSet = (set ?? RewardGateSet) as RewardsSet;
+				if (rewardsSet != null && rewardsSet.Rewards != null)
+				{
+					foreach (Reward reward in rewardsSet.Rewards)
+					{
+						if (reward != null && !ConfirmedRewardObjects.ContainsKey(reward))
+						{
+							if (isSkipped)
+							{
+								MarkRewardBackendSkipped(reward, reason ?? "set-skipped");
+							}
+							else if (reward.SuccessfullySelected)
+							{
+								MarkRewardBackendConfirmed(reward, reason ?? "set-claimed");
+							}
+							else
+							{
+								MarkRewardBackendSkipped(reward, reason ?? "set-completed-unclaimed");
+							}
+						}
+					}
+				}
+				RewardGateSetCompleted = true;
+				TryCompleteRewardGateLocked(reason ?? "set-complete");
+				TryCompleteEventRewardGate(reason ?? "set-complete");
+			}
+		}
+
+		public static void NoteP1CardSelectionStarted()
+		{
+			_p1CardSelectionAt = DateTime.UtcNow;
+		}
+
+		public static void ClearP1CardSelectionPending()
+		{
+			_p1CardSelectionAt = DateTime.MinValue;
+		}
+
+		public static bool IsP1CardSelectionPending()
+		{
+			return _p1CardSelectionAt != DateTime.MinValue && (DateTime.UtcNow - _p1CardSelectionAt).TotalSeconds < 12.0;
+		}
+
+		public static void ObserveRewardSelectionStart(Reward reward)
+		{
+			if (reward == null)
+			{
+				return;
+			}
+			string text = "unknown";
+			try
+			{
+				Player player = GetMember(reward, "Player") as Player;
+				if (player != null)
+				{
+					text = (LocalSquadManager5_209.IsAiBot(player) ? ("P" + player.NetId) : "P1");
+				}
+			}
+			catch
+			{
+			}
+			if (text == "P1" && reward is CardReward)
+			{
+				NoteP1CardSelectionStarted();
+			}
+			GD.Print("[AiTeammate][Flow] reward-selection-start owner=" + text + " type=" + reward.GetType().Name + " fingerprint=" + RewardFingerprint(reward));
+		}
+
+		private static void ScheduleP1CardRewardRetry(CardReward reward)
+		{
+			if (reward == null)
+			{
+				return;
+			}
+			lock (RewardGateSync)
+			{
+				if (!_p1CardRewardRetried.Add(reward))
+				{
+					return;
+				}
+			}
+			GD.Print("[AiTeammate][Flow] p1-card-reward-retry-scheduled fingerprint=" + RewardFingerprint(reward));
+			Callable.From(delegate
+			{
+				try
+				{
+					ClearP1CardSelectionPending();
+					if (!reward.SuccessfullySelected)
+					{
+						MethodInfo methodInfo = AccessTools.Method(reward.GetType(), "OnSelect");
+						if (!(methodInfo == null))
+						{
+							GD.Print("[AiTeammate][Flow] p1-card-reward-retry-invoke fingerprint=" + RewardFingerprint(reward));
+							methodInfo.Invoke(reward, null);
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					Exception ex2 = ex;
+					while (ex2.InnerException != null)
+					{
+						ex2 = ex2.InnerException;
+					}
+					GD.PrintErr("[AiTeammate][Flow] p1-card-reward-retry-failed " + ex2.GetType().Name + ": " + ex2.Message);
+				}
+			}).CallDeferred();
+		}
+
+		public static void ObserveRewardSelectionTask(Reward reward, Task task)
+		{
+			if (reward == null || task == null)
+			{
+				return;
+			}
+			lock (RewardGateSync)
+			{
+				if (!RewardSelectionWaiters.ContainsKey(reward))
+				{
+					RewardSelectionWaiters[reward] = new TaskCompletionSource<bool>();
+				}
+			}
+			ObserveRewardSelectionStart(reward);
+			ObserveRewardSelectionTaskAsync(reward, task);
+		}
+
+		private static async void ObserveRewardSelectionTaskAsync(Reward reward, Task task)
+		{
+			string owner = "unknown";
+			object rewardGateSync = default(object);
+			TaskCompletionSource<bool> value;
+			try
+			{
+				await task;
+				Player player = GetMember(reward, "Player") as Player;
+				if (player != null)
+				{
+					owner = (LocalSquadManager5_209.IsAiBot(player) ? ("P" + player.NetId) : "P1");
+				}
+				if (owner == "P1" && !reward.SuccessfullySelected)
+				{
+					bool lockTaken = false;
+					try
+					{
+						Monitor.Enter(rewardGateSync = RewardGateSync, ref lockTaken);
+						if (RewardSelectionWaiters.TryGetValue(reward, out value))
+						{
+							RewardSelectionWaiters.Remove(reward);
+							if (value != null)
+							{
+								value.TrySetResult(false);
+							}
+						}
+					}
+					finally
+					{
+						if (lockTaken)
+						{
+							Monitor.Exit(rewardGateSync);
+						}
+					}
+					GD.Print("[AiTeammate][Flow] p1-unmanaged-reward-unclaimed-reset fingerprint=" + RewardFingerprint(reward));
+				}
+				else
+				{
+					Callable.From(delegate
+					{
+						MarkRewardBackendConfirmed(reward, owner);
+					}).CallDeferred();
+					if (owner == "P1")
+					{
+						ClearP1CardSelectionPending();
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] reward-selection-failed fingerprint=" + RewardFingerprint(reward) + " exception=" + ex);
+				if (owner == "P1")
+				{
+					ClearP1CardSelectionPending();
+				}
+				if (owner == "P1" && reward is CardReward && ex is TaskCanceledException)
+				{
+					ScheduleP1CardRewardRetry((CardReward)reward);
+				}
+				MarkRewardBackendFailed(reward, "task-exception: " + ex.Message);
+				bool lockTaken2 = false;
+				try
+				{
+					Monitor.Enter(rewardGateSync = RewardGateSync, ref lockTaken2);
+					if (RewardSelectionWaiters.TryGetValue(reward, out value))
+					{
+						RewardSelectionWaiters.Remove(reward);
+						value.TrySetResult(false);
+					}
+				}
+				finally
+				{
+					if (lockTaken2)
+					{
+						Monitor.Exit(rewardGateSync);
+					}
+				}
+			}
+		}
+
+		private static bool IsRewardSetCompleteInBackend(object set)
+		{
+			try
+			{
+				if (set == null || RunManager.Instance == null)
+				{
+					return false;
+				}
+				object rewardsSetSynchronizer = RunManager.Instance.RewardsSetSynchronizer;
+				if (rewardsSetSynchronizer == null)
+				{
+					return false;
+				}
+				MethodInfo[] methods = rewardsSetSynchronizer.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				foreach (MethodInfo methodInfo in methods)
+				{
+					if (!(methodInfo.Name != "IsRewardsSetCompleted") && !(methodInfo.ReturnType != typeof(bool)))
+					{
+						ParameterInfo[] parameters = methodInfo.GetParameters();
+						if (parameters.Length == 1 && parameters[0].ParameterType.IsInstanceOfType(set))
+						{
+							return (bool)methodInfo.Invoke(rewardsSetSynchronizer, new object[1] { set });
+						}
+					}
+				}
+				return false;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public static void MarkRewardSynchronizerCompleted(object set)
+		{
+			lock (RewardGateSync)
+			{
+				if (RewardGateActive && RewardGateSet != null && object.ReferenceEquals(set, RewardGateSet))
+				{
+					RewardGateSetCompleted = true;
+					TryCompleteRewardGateLocked("synchronizer");
+				}
+			}
+		}
+
+		public static void RecheckRewardGate(string source)
+		{
+			lock (RewardGateSync)
+			{
+				TryCompleteRewardGateLocked(source ?? "synchronizer-change");
+				TryCompleteEventRewardGate(source ?? "synchronizer-change");
+			}
+		}
+
+		public static void ResetPostCombatStallTracking(string reason)
+		{
+			if (PostCombatStallSinceUtc != DateTime.MinValue)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][Coord] post-combat-stall-cleared reason=" + (reason ?? "unknown") + " stuck=" + (DateTime.UtcNow - PostCombatStallSinceUtc).TotalSeconds.ToString("F1") + "s");
+			}
+			PostCombatStallSinceUtc = DateTime.MinValue;
+			PostCombatStage1Done = false;
+			PostCombatStage2Done = false;
+		}
+
+		private static bool ReadStaleCombatRoom(out string roomName)
+		{
+			roomName = "none";
+			try
+			{
+				RunState runState = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+				if (runState == null || runState.CurrentRoom == null)
+				{
+					return false;
+				}
+				roomName = runState.CurrentRoom.GetType().Name;
+				return roomName.IndexOf("Combat", StringComparison.OrdinalIgnoreCase) >= 0;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static bool ReadMapScreenVisible()
+		{
+			try
+			{
+				NMapScreen instance = NMapScreen.Instance;
+				if (instance == null || !GodotObject.IsInstanceValid(instance))
+				{
+					return false;
+				}
+				try
+				{
+					return instance.Visible;
+				}
+				catch
+				{
+					return true;
+				}
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public static void TryPostCombatRecovery(string reason)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				if (TurnCoordinator.IsCombatActuallyLive())
+				{
+					ResetPostCombatStallTracking("combat-live-again");
+					return;
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				if (LastPostCombatRecoveryUtc != DateTime.MinValue && !PostCombatStallPolicy5_190.CooldownElapsed((utcNow - LastPostCombatRecoveryUtc).TotalSeconds))
+				{
+					return;
+				}
+				LastPostCombatRecoveryUtc = utcNow;
+				try
+				{
+					ResolveOrClearP2ChoiceOverlays("post-combat-recovery:" + reason);
+				}
+				catch
+				{
+				}
+				string roomName;
+				bool flag = ReadStaleCombatRoom(out roomName);
+				bool flag2 = ReadMapScreenVisible();
+				BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] post-combat-recovery reason={0} room={1} map={2} stage1={3} stage2={4}", reason ?? "unknown", roomName, flag2, PostCombatStage1Done, PostCombatStage2Done));
+				if (!flag)
+				{
+					return;
+				}
+				try
+				{
+					NRewardsScreen rewardGateScreen = RewardGateScreen;
+					if (rewardGateScreen != null)
+					{
+						ForceCompleteRewardScreenFromProceed(rewardGateScreen, "post-combat-recovery:" + reason);
+					}
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrint("[AiTeammate][Coord] post-combat-recovery gate-release failed: " + ex.Message);
+				}
+				try
+				{
+					Callable.From(ReplayBlockedRoomExit).CallDeferred();
+				}
+				catch
+				{
+				}
+				PostCombatStage1Done = true;
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Coord] TryPostCombatRecovery exception: " + ex2.Message);
+			}
+		}
+
+		public static void CheckPostCombatStallRecovery(DateTime now)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || (now - LastPostCombatCheckUtc).TotalMilliseconds < 500.0)
+				{
+					return;
+				}
+				LastPostCombatCheckUtc = now;
+				if (TurnCoordinator.IsCombatActuallyLive())
+				{
+					ResetPostCombatStallTracking("live");
+					return;
+				}
+				string roomName;
+				if (!ReadStaleCombatRoom(out roomName))
+				{
+					ResetPostCombatStallTracking("room-advanced");
+					return;
+				}
+				if (PostCombatStallSinceUtc == DateTime.MinValue)
+				{
+					PostCombatStallSinceUtc = now;
+					BattleTraceRecorder.SafePrint("[AiTeammate][Coord] post-combat-stall-begin room=" + roomName + " inCombatFlag=" + TurnCoordinator.IsInCombat() + " map=" + ReadMapScreenVisible());
+					return;
+				}
+				double totalSeconds = (now - PostCombatStallSinceUtc).TotalSeconds;
+				bool isAutoClimbP1Active = LocalDuoHost.IsAutoClimbP1Active;
+				if (!isAutoClimbP1Active)
+				{
+					return;
+				}
+				bool flag = ReadMapScreenVisible();
+				if (!PostCombatStage1Done && (PostCombatStallPolicy5_190.ShouldRecoverStaleRoom(true, flag, false, totalSeconds, isAutoClimbP1Active) || PostCombatStallPolicy5_190.ShouldReleaseRewardGate(true, false, RewardGateActive, totalSeconds)))
+				{
+					BattleTraceRecorder.SafePrint("[AiTeammate][Coord] post-combat-stall-stage1 stuck=" + totalSeconds.ToString("F1") + "s room=" + roomName);
+					TryPostCombatRecovery("watchdog-stage1");
+				}
+				else
+				{
+					if (!PostCombatStage1Done || PostCombatStage2Done || !(totalSeconds >= 20.0) || !flag || RewardGateActive)
+					{
+						return;
+					}
+					PostCombatStage2Done = true;
+					BattleTraceRecorder.SafePrint("[AiTeammate][Coord] post-combat-stall-stage2 stuck=" + totalSeconds.ToString("F1") + "s room=" + roomName);
+					try
+					{
+						RunManager instance = RunManager.Instance;
+						MethodInfo methodInfo = ((instance != null) ? AccessTools.Method(instance.GetType(), "ExitCurrentRoom") : null);
+						if (methodInfo != null)
+						{
+							object obj = methodInfo.Invoke(instance, null);
+							GD.Print("[AiTeammate][Coord] post-combat-stall-stage2 exit-current-room invoked");
+						}
+						return;
+					}
+					catch (Exception ex)
+					{
+						BattleTraceRecorder.SafePrint("[AiTeammate][Coord] post-combat-stall-stage2 exit failed: " + ex.Message);
+						return;
+					}
+				}
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Coord] CheckPostCombatStallRecovery exception: " + ex2.Message);
+			}
+		}
+
+		public static void ForceCompleteRewardScreenFromProceed(NRewardsScreen screen, string reason)
+		{
+			lock (RewardGateSync)
+			{
+				if (screen != null)
+				{
+					try
+					{
+						FieldInfo fieldInfo = AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet");
+						RewardsSet rewardsSet = ((fieldInfo != null) ? fieldInfo.GetValue(screen) : null) as RewardsSet;
+						if (rewardsSet != null && rewardsSet.Rewards != null)
+						{
+							foreach (Reward reward in rewardsSet.Rewards)
+							{
+								if (reward != null)
+								{
+									MarkRewardBackendConfirmed(reward, reason ?? "P1-proceed");
+								}
+							}
+						}
+					}
+					catch
+					{
+					}
+				}
+				if (RewardGateActive && (RewardGateScreen == null || object.ReferenceEquals(screen, RewardGateScreen)))
+				{
+					RewardGateScreenCompleted = true;
+					RewardGateCompletedSignal = true;
+					RewardGateSetCompleted = true;
+					RewardGateBackendCompleted = true;
+					GD.Print("[AiTeammate][Flow] reward-screen-completed reason=" + (reason ?? "P1-proceed"));
+					TryCompleteRewardGateLocked(reason ?? "P1-proceed");
+				}
+				TaskCompletionSource<bool> value;
+				if (screen != null && RewardScreenWaiters.TryGetValue(screen, out value) && value != null && !value.Task.IsCompleted)
+				{
+					value.TrySetResult(true);
+				}
+			}
+		}
+
+		private static void TryCompleteRewardGateLocked(string reason)
+		{
+			if (!RewardGateActive || !RewardGateScreenCompleted || !RewardGateCompletedSignal)
+			{
+				return;
+			}
+			foreach (KeyValuePair<string, int> item in RewardGateExpected)
+			{
+				int value;
+				if (!RewardGateConfirmed.TryGetValue(item.Key, out value) || value < item.Value)
+				{
+					return;
+				}
+			}
+			RewardGateSetCompleted = IsRewardSetCompleteInBackend(RewardGateSet);
+			if (!RewardGateSetCompleted || RewardGateBackendCompleted)
+			{
+				return;
+			}
+			RewardGateBackendCompleted = true;
+			GD.Print("[AiTeammate][Flow] " + (RewardBatchActive ? "reward-owner-set-confirmed" : "reward-set-complete") + " key=" + (RewardGateKey ?? "unknown") + " reason=" + reason);
+			if (!RewardBatchActive)
+			{
+				if (RewardGateReadyWaiter != null)
+				{
+					RewardGateReadyWaiter.TrySetResult(true);
+				}
+				Callable.From(ReplayBlockedRoomExit).CallDeferred();
+			}
+		}
+
+		public static bool AreAllRewardButtonsResolved(NRewardsScreen screen)
+		{
+			try
+			{
+				FieldInfo fieldInfo = AccessTools.Field(typeof(NRewardsScreen), "_rewardButtons");
+				IList list = ((fieldInfo != null) ? (fieldInfo.GetValue(screen) as IList) : null);
+				if (list == null)
+				{
+					return false;
+				}
+				if (list.Count == 0)
+				{
+					return true;
+				}
+				for (int i = 0; i < list.Count; i++)
+				{
+					object obj = list[i];
+					if (obj == null)
+					{
+						continue;
+					}
+					bool flag = false;
+					string[] array = new string[6] { "IsResolved", "Resolved", "IsClaimed", "Claimed", "IsSkipped", "Skipped" };
+					foreach (string name in array)
+					{
+						PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), name);
+						if (propertyInfo != null && propertyInfo.PropertyType == typeof(bool) && (bool)propertyInfo.GetValue(obj, null))
+						{
+							flag = true;
+							break;
+						}
+					}
+					if (!flag)
+					{
+						return false;
+					}
+				}
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public static void MarkRewardScreenCompleted(NRewardsScreen screen, string reason)
+		{
+			lock (RewardGateSync)
+			{
+				if (RewardGateActive && object.ReferenceEquals(screen, RewardGateScreen) && AreAllRewardButtonsResolved(screen))
+				{
+					bool flag = false;
+					try
+					{
+						flag = screen.IsComplete;
+					}
+					catch
+					{
+					}
+					if (flag)
+					{
+						RewardGateScreenCompleted = true;
+						GD.Print("[AiTeammate][Flow] reward-screen-completed reason=" + (reason ?? "unknown"));
+						TryCompleteRewardGateLocked(reason ?? "screen");
+					}
+				}
+			}
+		}
+
+		public static void MarkRewardCompletedSignal(NRewardsScreen screen)
+		{
+			lock (RewardGateSync)
+			{
+				if (RewardGateActive && object.ReferenceEquals(screen, RewardGateScreen))
+				{
+					RewardGateCompletedSignal = true;
+					TryCompleteRewardGateLocked("completed-signal");
+				}
+			}
+		}
+
+		private static bool IsScreenInOverlayStack(NRewardsScreen screen)
+		{
+			if (screen == null || NOverlayStack.Instance == null)
+			{
+				return false;
+			}
+			try
+			{
+				FieldInfo fieldInfo = AccessTools.Field(typeof(NOverlayStack), "_overlays");
+				IList list = ((fieldInfo != null) ? (fieldInfo.GetValue(NOverlayStack.Instance) as IList) : null);
+				if (list != null)
+				{
+					foreach (object item in list)
+					{
+						if (object.ReferenceEquals(item, screen))
+						{
+							return true;
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		private static bool ReconcileCompletedRewardGate(string trigger, object set, RewardsSet actualSet)
+		{
+			if (set == null || !IsRewardSetCompleteInBackend(set) || TurnCoordinator.P2PendingChoiceCount > 0)
+			{
+				return false;
+			}
+			bool flag = true;
+			if (actualSet != null && actualSet.Rewards != null)
+			{
+				foreach (Reward reward in actualSet.Rewards)
+				{
+					if (reward != null && !ConfirmedRewardObjects.ContainsKey(reward) && !RewardBackendFlow.ResolvedRewards.Contains(reward))
+					{
+						flag = false;
+						break;
+					}
+				}
+			}
+			if (!flag)
+			{
+				return false;
+			}
+			NRewardsScreen rewardGateScreen = RewardGateScreen;
+			bool flag2 = IsScreenInOverlayStack(rewardGateScreen);
+			string text = ((actualSet != null && actualSet.Player != null && actualSet.Player.NetId == TurnCoordinator.GetPlayer2NetId()) ? "P2" : "P1");
+			GD.Print("[AiTeammate][Flow] reward-gate-reconcile-scan screen=" + ((rewardGateScreen == null) ? "null" : RuntimeHelpers.GetHashCode(rewardGateScreen).ToString()) + " owner=" + text + " isComplete=" + (rewardGateScreen != null && rewardGateScreen.IsComplete) + " overlayPresent=" + flag2 + " nativeState=Completed/Skipped");
+			if (text == "P2" && rewardGateScreen != null)
+			{
+				bool flag3 = false;
+				try
+				{
+					flag3 = rewardGateScreen.IsComplete;
+				}
+				catch
+				{
+				}
+				if (!flag3)
+				{
+					ForceCompleteRewardScreenFromProceed(rewardGateScreen, "reconcile-p2-complete");
+				}
+				if (IsScreenInOverlayStack(rewardGateScreen))
+				{
+					NOverlayStack instance = NOverlayStack.Instance;
+					if (instance != null)
+					{
+						instance.Remove(rewardGateScreen);
+						GD.Print("[AiTeammate][Flow] reward-gate-reconcile-overlay-removed owner=P2 reason=" + (trigger ?? "native-complete"));
+					}
+				}
+			}
+			if (rewardGateScreen != null && GodotObject.IsInstanceValid(rewardGateScreen) && IsScreenInOverlayStack(rewardGateScreen) && !RewardBackendFlow.IsManagedScreen(rewardGateScreen) && RewardBackendFlow.CountRemainingButtons(rewardGateScreen) == 0 && !RewardBackendFlow.HasActiveCardSelectionOverlay() && TurnCoordinator.P2PendingChoiceCount == 0)
+			{
+				ForceCompleteRewardScreenFromProceed(rewardGateScreen, "unmanaged-empty-reconcile");
+				NOverlayStack instance2 = NOverlayStack.Instance;
+				if (instance2 != null)
+				{
+					instance2.Remove(rewardGateScreen);
+				}
+				GD.Print("[AiTeammate][Flow] reward-gate-reconcile-unmanaged-closed reason=unmanaged-empty-reconcile owner=" + text);
+			}
+			string text2 = RewardGateKey ?? "unknown";
+			RewardGateScreenCompleted = true;
+			RewardGateCompletedSignal = true;
+			RewardGateSetCompleted = true;
+			RewardGateBackendCompleted = true;
+			if (RewardGateReadyWaiter != null && !RewardGateReadyWaiter.Task.IsCompleted)
+			{
+				RewardGateReadyWaiter.TrySetResult(true);
+			}
+			GD.Print("[AiTeammate][Flow] reward-gate-reconcile-complete key=" + text2 + " reason=" + (trigger ?? "native-complete"));
+			RewardGateActive = false;
+			RewardGateScreen = null;
+			RewardGateSet = null;
+			Callable.From(ReplayBlockedRoomExit).CallDeferred();
+			return true;
+		}
+
+		public static void TryCompleteEventRewardGate(string trigger)
+		{
+			lock (RewardGateSync)
+			{
+				if (!RewardGateActive || RewardGateBackendCompleted)
+				{
+					return;
+				}
+				bool flag = false;
+				if (RewardGateScreen != null)
+				{
+					flag = RewardBackendFlow.IsManagedScreen(RewardGateScreen);
+				}
+				else if (RewardBatchActive)
+				{
+					flag = true;
+				}
+				if (flag)
+				{
+					return;
+				}
+				bool flag2 = false;
+				object obj = RewardGateSet;
+				if (obj == null && RewardGateScreen != null)
+				{
+					try
+					{
+						FieldInfo fieldInfo = AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet");
+						obj = ((fieldInfo != null) ? fieldInfo.GetValue(RewardGateScreen) : null);
+					}
+					catch
+					{
+					}
+				}
+				RewardsSet rewardsSet = obj as RewardsSet;
+				flag2 = obj == null || IsRewardSetCompleteInBackend(obj);
+				bool flag3 = true;
+				bool flag4 = true;
+				try
+				{
+					if (NOverlayStack.Instance != null)
+					{
+						FieldInfo fieldInfo2 = AccessTools.Field(typeof(NOverlayStack), "_overlays");
+						IList list = ((fieldInfo2 != null) ? (fieldInfo2.GetValue(NOverlayStack.Instance) as IList) : null);
+						if (list != null)
+						{
+							for (int i = 0; i < list.Count; i++)
+							{
+								object obj3 = list[i];
+								if (obj3 is NCardRewardSelectionScreen)
+								{
+									flag3 = false;
+								}
+								if (obj3 is NRewardsScreen)
+								{
+									NRewardsScreen nRewardsScreen = (NRewardsScreen)obj3;
+									if (!nRewardsScreen.IsComplete)
+									{
+										flag4 = false;
+									}
+								}
+							}
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] check overlay stack exception: " + ex);
+				}
+				if (!flag3)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] event-reward-gate-waiting trigger={0} missing=card-selection-screen-open", trigger ?? "unknown"));
+					return;
+				}
+				if (!flag4)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] event-reward-gate-waiting trigger={0} missing=rewards-screen-incomplete", trigger ?? "unknown"));
+					if (!ReconcileCompletedRewardGate(trigger, obj, rewardsSet))
+					{
+					}
+					return;
+				}
+				if (!flag2)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] event-reward-gate-waiting trigger={0} missing=rewards-set-incomplete", trigger ?? "unknown"));
+					return;
+				}
+				if (flag2 && flag4 && flag3 && rewardsSet != null && rewardsSet.Rewards != null)
+				{
+					foreach (Reward reward in rewardsSet.Rewards)
+					{
+						if (reward != null && !ConfirmedRewardObjects.ContainsKey(reward))
+						{
+							MarkRewardBackendSkipped(reward, "screen-closed-set-completed");
+						}
+					}
+				}
+				bool flag5 = true;
+				foreach (KeyValuePair<string, int> item in RewardGateExpected)
+				{
+					int value;
+					if (!RewardGateConfirmed.TryGetValue(item.Key, out value) || value < item.Value)
+					{
+						flag5 = false;
+						break;
+					}
+				}
+				if (flag5)
+				{
+					foreach (TaskCompletionSource<bool> value2 in RewardSelectionWaiters.Values)
+					{
+						if (value2 != null && !value2.Task.IsCompleted)
+						{
+							flag5 = false;
+							break;
+						}
+					}
+				}
+				if (!flag5)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] event-reward-gate-waiting trigger={0} missing=reward-tasks-unconfirmed", trigger ?? "unknown"));
+					return;
+				}
+				if (TurnCoordinator.P2PendingChoiceCount > 0)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] event-reward-gate-waiting trigger={0} missing=p2-pending-choices({1})", trigger ?? "unknown", TurnCoordinator.P2PendingChoiceCount));
+					return;
+				}
+				RewardGateScreenCompleted = true;
+				RewardGateCompletedSignal = true;
+				RewardGateSetCompleted = true;
+				RewardGateBackendCompleted = true;
+				string arg = RewardGateKey ?? "event-reward";
+				GD.Print(string.Format("[AiTeammate][Flow] event-reward-gate-complete owner=P1 key={0}", arg));
+				GD.Print(string.Format("[AiTeammate][Flow] reward-set-complete owner=P1 key={0} reason=event-card-overlay-removed", arg));
+				GD.Print("[AiTeammate][Flow] room-exit-gate-release source=event-card-reward");
+				if (RewardGateReadyWaiter != null && !RewardGateReadyWaiter.Task.IsCompleted)
+				{
+					RewardGateReadyWaiter.TrySetResult(true);
+				}
+				Callable.From(ReplayBlockedRoomExit).CallDeferred();
+			}
+		}
+
+		public static bool IsRewardGateReleased(string source)
+		{
+			lock (RewardGateSync)
+			{
+				TryCompleteRewardGateLocked(source ?? "gate-check");
+				if (!RewardBatchActive && (!RewardGateActive || RewardGateBackendCompleted))
+				{
+					return true;
+				}
+				GD.Print("[AiTeammate][Flow] room-exit-gate-wait source=" + (source ?? "unknown") + " expected=" + RewardGateExpected.Count + " screen=" + RewardGateScreenCompleted + " signal=" + RewardGateCompletedSignal + " sync=" + RewardGateSetCompleted);
+				return false;
+			}
+		}
+
+		public static void ReleaseRewardGate(string source)
+		{
+			lock (RewardGateSync)
+			{
+				if (!RewardBatchActive && RewardGateActive && RewardGateBackendCompleted)
+				{
+					RewardGateActive = false;
+					RewardGateScreen = null;
+					RewardGateSet = null;
+					GD.Print("[AiTeammate][Flow] room-exit-gate-release source=" + (source ?? "unknown"));
+				}
+			}
+		}
+
+		public static Task WaitForRewardGate()
+		{
+			lock (RewardGateSync)
+			{
+				if (!RewardBatchActive && (!RewardGateActive || RewardGateBackendCompleted))
+				{
+					return Task.CompletedTask;
+				}
+				if (RewardGateReadyWaiter == null)
+				{
+					RewardGateReadyWaiter = new TaskCompletionSource<bool>();
+				}
+				return RewardGateReadyWaiter.Task;
+			}
+		}
+
+		public static bool BeforeExitCurrentRoom(ref Task<AbstractRoom> result)
+		{
+			lock (RewardGateSync)
+			{
+				if (RewardGateExitReplay)
+				{
+					RewardGateExitReplay = false;
+					RewardGateActive = false;
+					RewardGateScreen = null;
+					RewardGateSet = null;
+					GD.Print("[AiTeammate][Flow] room-exit-gate-release source=exit-replay");
+					return true;
+				}
+				if (!RewardBatchActive && (!RewardGateActive || RewardGateBackendCompleted))
+				{
+					if (RewardGateActive && RewardGateBackendCompleted)
+					{
+						RewardGateActive = false;
+						RewardGateScreen = null;
+						RewardGateSet = null;
+						GD.Print("[AiTeammate][Flow] room-exit-gate-release source=backend-complete");
+					}
+					return true;
+				}
+				if (RewardGateExitWaiter == null)
+				{
+					RewardGateExitWaiter = new TaskCompletionSource<AbstractRoom>();
+				}
+				result = RewardGateExitWaiter.Task;
+				GD.Print("[AiTeammate][Flow] room-exit-gate-wait source=RunManager.ExitCurrentRoom key=" + (RewardGateKey ?? "unknown"));
+				return false;
+			}
+		}
+
+		public static Task<AbstractRoom> BlockRoomExitOnGateError(Exception exception)
+		{
+			return Task.FromException<AbstractRoom>(exception ?? new InvalidOperationException("Reward room-exit gate failed"));
+		}
+
+		private static async void ReplayBlockedRoomExit()
+		{
+			TaskCompletionSource<AbstractRoom> waiter;
+			lock (RewardGateSync)
+			{
+				waiter = RewardGateExitWaiter;
+				if (waiter == null || waiter.Task.IsCompleted || RewardGateExitReplay)
+				{
+					return;
+				}
+				RewardGateExitReplay = true;
+			}
+			try
+			{
+				RunManager manager = RunManager.Instance;
+				if (manager == null)
+				{
+					throw new InvalidOperationException("RunManager unavailable after reward completion");
+				}
+				MethodInfo exitMethod = AccessTools.Method(manager.GetType(), "ExitCurrentRoom");
+				if (exitMethod == null)
+				{
+					throw new MissingMethodException(manager.GetType().FullName, "ExitCurrentRoom");
+				}
+				Task replayTask = exitMethod.Invoke(manager, null) as Task;
+				if (replayTask == null)
+				{
+					throw new InvalidOperationException("ExitCurrentRoom did not return Task");
+				}
+				await replayTask;
+				AbstractRoom room = null;
+				PropertyInfo replayResult = replayTask.GetType().GetProperty("Result", BindingFlags.Instance | BindingFlags.Public);
+				if (replayResult != null)
+				{
+					room = replayResult.GetValue(replayTask, null) as AbstractRoom;
+				}
+				waiter.TrySetResult(room);
+				ReleaseRewardGate("exit-replay");
+			}
+			catch (Exception ex)
+			{
+				lock (RewardGateSync)
+				{
+					RewardGateExitReplay = false;
+				}
+				waiter.TrySetException(ex);
+				GD.PrintErr("[AiTeammate][Flow] room-exit-gate-replay-failed exception=" + ex);
+			}
+		}
+
+		public static async Task ReplayMoveAfterRewardGate(object action, MethodInfo executeMethod, string key)
+		{
+			string requestedGeneration = CurrentRunGeneration();
+			await WaitForRewardGate();
+			if (requestedGeneration != CurrentRunGeneration())
+			{
+				GD.Print("[AiTeammate][Flow] route-follow-replay-dropped key=" + key + " reason=stale-generation");
+				return;
+			}
+			bool reserved = false;
+			lock (RewardGateSync)
+			{
+				if (MoveRequests.ContainsKey(key))
+				{
+					GD.Print("[AiTeammate][Flow] route-follow-deduped action=MoveToMapCoordAction key=" + key);
+					return;
+				}
+				MoveRequests[key] = 0;
+				MoveReplayActions[action] = 0;
+				reserved = true;
+				string text = DestinationKey(action) ?? "unknown";
+				GD.Print("[AiTeammate][Flow] route-follow-replay owner=P1 destination=" + text + " key=" + key);
+				GD.Print("[AiTeammate][Flow] route-follow-request action=MoveToMapCoordAction key=" + key);
+			}
+			try
+			{
+				Task task = executeMethod.Invoke(action, null) as Task;
+				if (task != null)
+				{
+					await task;
+				}
+			}
+			finally
+			{
+				lock (RewardGateSync)
+				{
+					MoveReplayActions.Remove(action);
+					if (!reserved)
+					{
+						MoveRequests.Remove(key);
+					}
+				}
+			}
+		}
+
+		public static bool IsMoveReplay(object action)
+		{
+			lock (RewardGateSync)
+			{
+				return MoveReplayActions.ContainsKey(action);
+			}
+		}
+
+		public static string CurrentRunGeneration()
+		{
+			try
+			{
+				object obj = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+				return (obj != null) ? string.Concat(RuntimeHelpers.GetHashCode(obj).ToString(), ":act=", GetMember(obj, "CurrentActIndex"), ":reward-epoch=", RewardBackendFlow.RouteEpoch) : "no-run";
+			}
+			catch
+			{
+				return "unknown-run";
+			}
+		}
+
+		public static void ResetRewardRouteState()
+		{
+			lock (RewardGateSync)
+			{
+				ResetAbandonedRewardTransaction();
+				string text = CurrentRunGeneration();
+				if (!string.Equals(RouteStateGeneration, text, StringComparison.Ordinal))
+				{
+					RouteRequests.Clear();
+					MoveRequests.Clear();
+					MoveReplayActions.Clear();
+					DeferredMapVotes.Clear();
+					RouteStateGeneration = text;
+				}
+				if (!RewardBatchActive && RewardGateBackendCompleted)
+				{
+					RewardGateActive = false;
+					RewardGateScreen = null;
+					RewardGateSet = null;
+				}
+			}
+		}
+
+		public static bool TryReserveRoute(string generation, string destination)
+		{
+			lock (RewardGateSync)
+			{
+				if (!string.Equals(RouteStateGeneration, generation, StringComparison.Ordinal))
+				{
+					RouteRequests.Clear();
+					MoveRequests.Clear();
+					MoveReplayActions.Clear();
+					DeferredMapVotes.Clear();
+					RouteStateGeneration = generation;
+				}
+				if (RewardBatchActive || (RewardGateActive && !RewardGateBackendCompleted))
+				{
+					GD.Print("[AiTeammate][Flow] route-follow-rejected reason=reward-set-incomplete destination=" + (destination ?? "unknown"));
+					return false;
+				}
+				string text = (generation ?? "unknown") + "|" + (destination ?? "unknown");
+				if (RouteRequests.ContainsKey(text))
+				{
+					GD.Print("[AiTeammate][Flow] route-follow-deduped key=" + text);
+					return false;
+				}
+				RouteRequests[text] = 0;
+				GD.Print("[AiTeammate][Flow] route-follow-request key=" + text);
+				return true;
+			}
+		}
+
+		private static void SafeFlowLog(string msg)
+		{
+			try
+			{
+				Assembly entryAssembly = Assembly.GetEntryAssembly();
+				string text = ((entryAssembly != null) ? entryAssembly.GetName().Name : "");
+				if (text.IndexOf("test_", StringComparison.OrdinalIgnoreCase) < 0)
+				{
+					GD.Print(msg);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static bool TryReserveMove(string generation, string destination)
+		{
+			return TryReserveMove(generation, destination, 0uL);
+		}
+
+		public static bool TryReserveMove(string generation, string destination, ulong ownerId)
+		{
+			lock (RewardGateSync)
+			{
+				if (!string.Equals(RouteStateGeneration, generation, StringComparison.Ordinal))
+				{
+					RouteRequests.Clear();
+					MoveRequests.Clear();
+					MoveReplayActions.Clear();
+					DeferredMapVotes.Clear();
+					RouteStateGeneration = generation;
+				}
+				ulong num = 0uL;
+				try
+				{
+					num = TurnCoordinator.GetPlayer2NetId();
+				}
+				catch
+				{
+				}
+				bool flag = ownerId != 0 && ((num != 0 && ownerId == num) || (num == 0 && ownerId > 1));
+				if (!flag && (RewardBatchActive || (RewardGateActive && !RewardGateBackendCompleted)))
+				{
+					SafeFlowLog("[AiTeammate][Flow] route-follow-rejected action=MoveToMapCoordAction reason=reward-set-incomplete owner=" + ownerId + " destination=" + (destination ?? "unknown"));
+					return false;
+				}
+				string text = (generation ?? "unknown") + "|" + ownerId + "|" + (destination ?? "unknown");
+				if (MoveRequests.ContainsKey(text))
+				{
+					if (flag)
+					{
+						SafeFlowLog("[AiTeammate][Flow] MoveToMapCoordAction pass-through-repeat owner=P2 key=" + text);
+						return true;
+					}
+					SafeFlowLog("[AiTeammate][Flow] route-follow-deduped action=MoveToMapCoordAction key=" + text);
+					return false;
+				}
+				MoveRequests[text] = 0;
+				SafeFlowLog("[AiTeammate][Flow] MoveToMapCoordAction owner=" + ownerId + " key=" + text);
+				return true;
+			}
+		}
+
+		public static bool BeforeMoveToMapCoordAction(object action, ref Task result)
+		{
+			if (action == null)
+			{
+				return true;
+			}
+			if (IsMoveReplay(action))
+			{
+				GD.Print("[AiTeammate][Flow] MoveToMapCoordAction source=gate-replay");
+				return true;
+			}
+			TryCompleteEventRewardGate("before-move-action");
+			ulong num = 0uL;
+			try
+			{
+				GameAction gameAction = action as GameAction;
+				if (gameAction != null)
+				{
+					num = gameAction.OwnerId;
+				}
+			}
+			catch
+			{
+			}
+			ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+			bool flag = num != 0 && player2NetId != 0 && num == player2NetId;
+			string text = DestinationKey(action);
+			if (string.IsNullOrEmpty(text))
+			{
+				text = action.ToString();
+			}
+			string text2 = CurrentRunGeneration();
+			string key = text2 + "|" + num + "|" + text;
+			if (flag)
+			{
+				GD.Print(string.Format("[AiTeammate][Flow] MoveToMapCoordAction pass-through owner=P2 ({0}) dest={1} gate={2}", num, text, IsRewardGateActive()));
+				TryReserveMove(text2, text, num);
+				return true;
+			}
+			if (IsRewardGateActive())
+			{
+				GD.Print(string.Format("[AiTeammate][Flow] route-follow-rejected action=MoveToMapCoordAction reason=reward-set-incomplete owner={0} batch={1} gate={2} backendDone={3} destination={4}", num, RewardBatchActive, RewardGateActive, RewardGateBackendCompleted, text));
+				MethodInfo methodInfo = AccessTools.Method(action.GetType(), "ExecuteAction");
+				if (methodInfo == null)
+				{
+					GD.PrintErr("[AiTeammate][Flow] MoveToMapCoordAction blocked reason=execute-method-unavailable destination=" + text);
+					result = Task.CompletedTask;
+					return false;
+				}
+				result = ReplayMoveAfterRewardGate(action, methodInfo, key);
+				return false;
+			}
+			if (!TryReserveMove(text2, text, num))
+			{
+				result = Task.CompletedTask;
+				return false;
+			}
+			return true;
+		}
+
+		public static bool BeforeMapVote(object synchronizer, Player player, MapLocation source, object destination)
+		{
+			TryCompleteEventRewardGate("before-map-vote");
+			if (!IsRewardGateActive())
+			{
+				return true;
+			}
+			string text = DestinationKey(destination) ?? "unknown";
+			string text2 = CurrentRunGeneration() + "|" + ((player != null) ? player.NetId.ToString() : "unknown") + "|pending-vote";
+			lock (RewardGateSync)
+			{
+				if (DeferredMapVotes.ContainsKey(text2))
+				{
+					GD.Print("[AiTeammate][Flow] route-follow-deduped action=PlayerVotedForMapCoord key=" + text2);
+					return false;
+				}
+				DeferredMapVotes[text2] = 0;
+			}
+			GD.Print(string.Concat("[AiTeammate][Flow] route-follow-request state=pending action=PlayerVotedForMapCoord reason=reward-set-incomplete source=", source, " destination=", text));
+			ReplayMapVoteAfterRewardGate(synchronizer, player, source, destination, text2);
+			return false;
+		}
+
+		private static async void ReplayMapVoteAfterRewardGate(object synchronizer, Player player, MapLocation source, object destination, string key)
+		{
+			string generation = CurrentRunGeneration();
+			try
+			{
+				await WaitForRewardGate();
+			}
+			catch (OperationCanceledException)
+			{
+				lock (RewardGateSync)
+				{
+					DeferredMapVotes.Remove(key);
+					return;
+				}
+			}
+			Callable.From(delegate
+			{
+				try
+				{
+					if (generation != CurrentRunGeneration())
+					{
+						GD.Print("[AiTeammate][Flow] route-follow-rejected reason=stale-generation key=" + key);
+					}
+					else if (synchronizer != null && player != null)
+					{
+						MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "PlayerVotedForMapCoord");
+						if (methodInfo != null)
+						{
+							GD.Print("[AiTeammate][Flow] route-follow-replay owner=P1 destination=" + DestinationKey(destination) + " key=" + key);
+							methodInfo.Invoke(synchronizer, new object[3] { player, source, destination });
+							Player player2 = GetPlayer2();
+							if (player2 != null)
+							{
+								methodInfo.Invoke(synchronizer, new object[3] { player2, source, destination });
+								GD.Print("[AiTeammate][Flow] p2-route-follow owner=P2 destination=" + DestinationKey(destination) + " source=replay");
+							}
+						}
+					}
+				}
+				catch (Exception ex2)
+				{
+					GD.PrintErr("[AiTeammate][Flow] route-vote-replay-failed key=" + key + " exception=" + ex2);
+				}
+				finally
+				{
+					lock (RewardGateSync)
+					{
+						DeferredMapVotes.Remove(key);
+					}
+				}
+			}).CallDeferred();
+		}
+
+		public static string DestinationKey(object value)
+		{
+			if (value == null)
+			{
+				return null;
+			}
+			try
+			{
+				PropertyInfo property = value.GetType().GetProperty("HasValue");
+				if (property != null && property.PropertyType == typeof(bool) && !(bool)property.GetValue(value, null))
+				{
+					return null;
+				}
+				PropertyInfo property2 = value.GetType().GetProperty("Value");
+				if (property2 != null)
+				{
+					object value2 = property2.GetValue(value, null);
+					if (value2 != null)
+					{
+						value = value2;
+					}
+				}
+				object obj = GetMember(value, "Coord") ?? GetMember(value, "coord") ?? GetMember(value, "Destination") ?? GetMember(value, "destination") ?? GetMember(value, "_destination");
+				return (obj != null) ? obj.ToString() : value.ToString();
+			}
+			catch
+			{
+				return value.ToString();
+			}
+		}
+
+		public static bool IsRewardGateActive()
+		{
+			lock (RewardGateSync)
+			{
+				return RewardBatchActive || (RewardGateActive && !RewardGateBackendCompleted);
+			}
+		}
+
+		public static void BeginRewardSelectionFromButton(object button, Task task)
+		{
+			try
+			{
+				object obj = ((button != null) ? GetMember(button, "Reward") : null);
+				if (obj != null && task != null && !RewardBackendFlow.Owns(obj as Reward))
+				{
+					ObserveRewardSelectionTask(obj as Reward, task);
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] reward-selection-observer-failed exception=" + ex);
+			}
+		}
+
+		public static Task<bool> WaitForRewardSelection(object reward)
+		{
+			lock (RewardGateSync)
+			{
+				if (reward == null)
+				{
+					return Task.FromResult(false);
+				}
+				if (ConfirmedRewardObjects.ContainsKey(reward))
+				{
+					return Task.FromResult(true);
+				}
+				TaskCompletionSource<bool> value;
+				if (!RewardSelectionWaiters.TryGetValue(reward, out value))
+				{
+					value = new TaskCompletionSource<bool>();
+					RewardSelectionWaiters[reward] = value;
+				}
+				return value.Task;
+			}
+		}
+
+		public static object FindRestSiteSynchronizer()
+		{
+			try
+			{
+				RunManager instance = RunManager.Instance;
+				if (instance == null)
+				{
+					return null;
+				}
+				Type type = AccessTools.TypeByName("MegaCrit.Sts2.Core.Multiplayer.Game.RestSiteSynchronizer");
+				if (type == null)
+				{
+					return null;
+				}
+				PropertyInfo[] properties = instance.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				foreach (PropertyInfo propertyInfo in properties)
+				{
+					if (type.IsAssignableFrom(propertyInfo.PropertyType))
+					{
+						try
+						{
+							return propertyInfo.GetValue(instance, null);
+						}
+						catch
+						{
+						}
+					}
+				}
+				FieldInfo[] fields = instance.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				foreach (FieldInfo fieldInfo in fields)
+				{
+					if (type.IsAssignableFrom(fieldInfo.FieldType))
+					{
+						try
+						{
+							return fieldInfo.GetValue(instance);
+						}
+						catch
+						{
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static bool HasPendingP2Choice(Player p2)
+		{
+			try
+			{
+				if (p2 == null)
+				{
+					return false;
+				}
+				if (TurnCoordinator.P2PendingChoiceCount > 0)
+				{
+					return true;
+				}
+				object obj = FindRestSiteSynchronizer();
+				if (obj != null)
+				{
+					MethodInfo methodInfo = AccessTools.Method(obj.GetType(), "GetOptionsForPlayer", new Type[1] { typeof(Player) });
+					ICollection collection = ((methodInfo != null) ? (methodInfo.Invoke(obj, new object[1] { p2 }) as ICollection) : null);
+					if (collection != null && collection.Count > 0)
+					{
+						return true;
+					}
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		public static bool ResolveAllPendingP2Choices(string reason)
+		{
+			bool flag = false;
+			try
+			{
+				List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(GetRunState());
+				if (managedBotPlayers.Count == 0)
+				{
+					Player player = GetPlayer2();
+					if (player != null)
+					{
+						managedBotPlayers.Add(player);
+					}
+				}
+				if (RunManager.Instance != null && RunManager.Instance.EventSynchronizer != null)
+				{
+					flag = ResolveAllBotsPendingEvent(RunManager.Instance.EventSynchronizer) || flag;
+				}
+				flag = ResolvePendingP2RestSiteOnSettle(reason) || flag;
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] ResolveAllPendingP2Choices exception: " + ex);
+			}
+			return flag || TurnCoordinator.P2PendingChoiceCount == 0;
+		}
+
+		public static bool ResolvePendingP2RestSiteOnSettle(string reason)
+		{
+			try
+			{
+				if (!AutoRestSiteEnabled || ObserverMode.IsObserverOnlyActive())
+				{
+					return false;
+				}
+				object obj = FindRestSiteSynchronizer();
+				if (obj == null)
+				{
+					return false;
+				}
+				List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(GetRunState());
+				if (managedBotPlayers.Count == 0)
+				{
+					Player player = GetPlayer2();
+					if (player != null)
+					{
+						managedBotPlayers.Add(player);
+					}
+				}
+				bool result = false;
+				for (int i = 0; i < managedBotPlayers.Count; i++)
+				{
+					Player player2 = managedBotPlayers[i];
+					if (player2 != null && (player2.Creature == null || !player2.Creature.IsDead) && ResolveP2RestSite(obj, player2))
+					{
+						result = true;
+						GD.Print("[AiTeammate][Flow] rest-settle-probe resolved bot=P" + player2.NetId + " reason=" + (reason ?? "unknown"));
+					}
+				}
+				return result;
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] rest-settle-probe exception: " + ex);
+				return false;
+			}
+		}
+
+		public static void ResetSpireStrategistProbeCacheForTest()
+		{
+			_spireStrategistNotFoundCached = false;
+			SpireStrategistProbeCount = 0;
+			SpireStrategistAssembly = null;
+			SpireStrategistAvailable = false;
+		}
+
+		public static Assembly FindLiveSpireStrategistAssembly()
+		{
+			SpireStrategistAvailable = false;
+			SpireStrategistAssembly = null;
+			return null;
+		}
+
+		public static bool HasCardTag(string cardId, string tag)
+		{
+			if (string.IsNullOrEmpty(cardId) || string.IsNullOrEmpty(tag))
+			{
+				return false;
+			}
+			List<string> value;
+			if (CardTags.TryGetValue(cardId, out value) && value.Contains(tag))
+			{
+				return true;
+			}
+			if (cardId.StartsWith("CARD.") && CardTags.TryGetValue(cardId.Substring(5), out value) && value.Contains(tag))
+			{
+				return true;
+			}
+			if (!cardId.StartsWith("CARD.") && CardTags.TryGetValue("CARD." + cardId, out value) && value.Contains(tag))
+			{
+				return true;
+			}
+			return false;
+		}
+
+		public static List<string> GetCardTags(string cardId)
+		{
+			if (string.IsNullOrEmpty(cardId))
+			{
+				return new List<string>();
+			}
+			List<string> value;
+			if (CardTags.TryGetValue(cardId, out value))
+			{
+				return value;
+			}
+			if (cardId.StartsWith("CARD.") && CardTags.TryGetValue(cardId.Substring(5), out value))
+			{
+				return value;
+			}
+			if (!cardId.StartsWith("CARD.") && CardTags.TryGetValue("CARD." + cardId, out value))
+			{
+				return value;
+			}
+			return new List<string>();
+		}
+
+		public static void LoadCardScores()
+		{
+			try
+			{
+				string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+				string[] array = new string[4]
+				{
+					Path.Combine(baseDirectory ?? "", "mods", "AiTeammate", "card_scores.json"),
+					Path.Combine(Directory.GetCurrentDirectory(), "mods", "AiTeammate", "card_scores.json"),
+					Path.Combine("mods", "AiTeammate", "card_scores.json"),
+					Path.Combine("scratch", "card_scores.json")
+				};
+				string text = null;
+				for (int i = 0; i < array.Length; i++)
+				{
+					if (File.Exists(array[i]))
+					{
+						text = array[i];
+						break;
+					}
+				}
+				if (text == null)
+				{
+					return;
+				}
+				string text2 = File.ReadAllText(text);
+				int startIndex = 0;
+				while ((startIndex = text2.IndexOf("\"id\":", startIndex)) >= 0)
+				{
+					int num = text2.IndexOf('"', startIndex + 5);
+					if (num < 0)
+					{
+						break;
+					}
+					int num2 = text2.IndexOf('"', num + 1);
+					if (num2 < 0)
+					{
+						break;
+					}
+					string key = text2.Substring(num + 1, num2 - num - 1);
+					int num3 = text2.IndexOf("\"score\":", num2);
+					if (num3 < 0 || num3 - num2 > 500)
+					{
+						startIndex = num2;
+						continue;
+					}
+					int j;
+					for (j = num3 + 8; j < text2.Length && (text2[j] == ' ' || text2[j] == '\t'); j++)
+					{
+					}
+					int k;
+					for (k = j; k < text2.Length && (char.IsDigit(text2[k]) || text2[k] == '.' || text2[k] == '-'); k++)
+					{
+					}
+					string s = text2.Substring(j, k - j);
+					double result;
+					if (double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out result))
+					{
+						CardScores[key] = result;
+					}
+					int num4 = text2.IndexOf("\"tags\":", num2);
+					if (num4 >= 0 && num4 < num2 + 500)
+					{
+						int num5 = text2.IndexOf('[', num4);
+						int num6 = text2.IndexOf(']', num5);
+						if (num5 >= 0 && num6 > num5)
+						{
+							string text3 = text2.Substring(num5 + 1, num6 - num5 - 1);
+							string[] array2 = text3.Split(new char[5] { ',', ' ', '\r', '\n', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+							List<string> list = new List<string>();
+							for (int l = 0; l < array2.Length; l++)
+							{
+								string text4 = array2[l].Trim().Trim('"', '\'');
+								if (!string.IsNullOrEmpty(text4))
+								{
+									list.Add(text4);
+								}
+							}
+							CardTags[key] = list;
+						}
+					}
+					startIndex = k;
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] Loaded {0} card scores from {1}", CardScores.Count, text));
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] LoadCardScores exception: " + ex.Message);
+			}
+		}
+
+		public static double GetCardPriorRaw(string cardId, double defaultPrior)
+		{
+			if (string.IsNullOrEmpty(cardId))
+			{
+				return defaultPrior;
+			}
+			double value = defaultPrior;
+			if (CardScores.TryGetValue(cardId, out value))
+			{
+				return value;
+			}
+			if (cardId.StartsWith("CARD.") && CardScores.TryGetValue(cardId.Substring(5), out value))
+			{
+				return value;
+			}
+			if (!cardId.StartsWith("CARD.") && CardScores.TryGetValue("CARD." + cardId, out value))
+			{
+				return value;
+			}
+			return defaultPrior;
+		}
+
+		public static double GetCardScore(string cardId)
+		{
+			if (string.IsNullOrEmpty(cardId))
+			{
+				return 50.0;
+			}
+			double cardPriorRaw = GetCardPriorRaw(cardId, 60.0);
+			return cardPriorRaw + LearnedValueStore.GetCardBonus(cardId);
+		}
+
+		/// <summary>
+		/// Directive #5.236 Task 2: Dynamic card value fusing card_scores.json baseline
+		/// with RL EMA (LearnedValueStore.GetCardBonus) + DeepSets / Cross-Attn deck synergy.
+		/// </summary>
+		public static double GetDynamicCardValue(CardModel card, Player actor)
+		{
+			if (card == null || card.Id == null)
+			{
+				return 50.0;
+			}
+			string text = card.Id.ToString();
+			double baseline = GetCardScore(text);
+			if (actor == null)
+			{
+				return baseline;
+			}
+			try
+			{
+				MegaCrit.Sts2.Core.Runs.RunState runState = GetRunState() as MegaCrit.Sts2.Core.Runs.RunState;
+				double draft = DeckSynergyEvaluator.ScoreCardDraft(card, actor, runState);
+				if (!DeckDeepSetsEvaluator5_195.IsLegacyDraftMode())
+				{
+					return baseline * 0.30 + draft * 0.70;
+				}
+				double dsDelta = DeckDeepSetsEvaluator5_195.ScoreMarginalResidual(card, actor, runState);
+				return baseline * 0.30 + (draft + dsDelta * 0.5) * 0.70;
+			}
+			catch
+			{
+				return baseline;
+			}
+		}
+
+		/// <summary>
+		/// Directive #5.236 Task 2: Dynamic removal/transform priority score (higher = stronger candidate to remove).
+		/// Prioritizes Curses/Statuses and redundant basic STRIKE_*/DEFEND_* paired with MacroDeepSets5_198.
+		/// </summary>
+		public static double GetDynamicRemovalScore(CardModel card, Player actor, IEnumerable<CardModel> pool = null)
+		{
+			if (card == null)
+			{
+				return double.MinValue;
+			}
+			string idStr = (card.Id != null) ? card.Id.ToString() : "";
+			IEnumerable<CardModel> deckPool = pool ?? ((actor != null && actor.Deck != null) ? (IEnumerable<CardModel>)actor.Deck.Cards : null);
+			string className = DeckDietPolicy5_192.ClassNameOf(actor);
+			double urgency = DeckDietPolicy5_192.RemovalUrgency(card, deckPool, className);
+			bool isBasic = DeckDietPolicy5_192.IsBasicStrike(idStr) || DeckDietPolicy5_192.IsBasicDefend(idStr);
+			double dsRem = 0.0;
+			try
+			{
+				if (actor != null)
+				{
+					dsRem = MacroDeepSets5_198.ScoreRemovalMarginalResidual(card, actor, GetRunState() as MegaCrit.Sts2.Core.Runs.RunState);
+				}
+			}
+			catch
+			{
+			}
+			double keepVal = GetDynamicCardValue(card, actor);
+			double basicPriority = (urgency > 0.0) ? (220.0 + urgency * 0.25) : (isBasic ? 110.0 : 0.0);
+			return basicPriority + dsRem * 1.5 - keepVal;
+		}
+
+		public static IRunState GetRunState()
+		{
+			try
+			{
+				RunManager instance = RunManager.Instance;
+				if (instance != null)
+				{
+					return instance.DebugOnlyGetState();
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static Player GetPlayer1()
+		{
+			if (TestPlayer1Override != null)
+			{
+				return TestPlayer1Override;
+			}
+			try
+			{
+				IRunState runState = GetRunState();
+				if (runState != null && runState.Players != null && runState.Players.Count > 0)
+				{
+					return runState.Players[0];
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static Player GetPlayer2()
+		{
+			try
+			{
+				IRunState runState = GetRunState();
+				if (runState != null && runState.Players != null && runState.Players.Count > 1)
+				{
+					return runState.Players[1];
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static bool IsPlayer2Owner(ulong netId)
+		{
+			if (ObserverMode.IsObserverOnlyActive())
+			{
+				return false;
+			}
+			if (LocalDuoHost.IsLocalDuoHostActive)
+			{
+				return LocalSquadManager5_209.IsManagedBotNetId(netId, LocalSquadManager5_209.ResolveActivePartySize(), true, false);
+			}
+			Player player = GetPlayer2();
+			if (player != null && player.NetId == netId)
+			{
+				return true;
+			}
+			return false;
+		}
+
+		public static double CalculateCardDefaultScore(Player player, CardModel card)
+		{
+			if (card == null)
+			{
+				return -999.0;
+			}
+			double num = 0.0;
+			string text = card.Rarity.ToString().ToLowerInvariant();
+			if (text.Contains("rare"))
+			{
+				num += 65.0;
+			}
+			else if (text.Contains("uncommon"))
+			{
+				num += 45.0;
+			}
+			else if (text.Contains("common"))
+			{
+				num += 25.0;
+			}
+			else if (text.Contains("basic"))
+			{
+				num += 10.0;
+			}
+			else
+			{
+				if (text.Contains("curse") || text.Contains("status"))
+				{
+					return -50.0;
+				}
+				num += 20.0;
+			}
+			string text2 = card.Type.ToString().ToLowerInvariant();
+			if (text2.Contains("power"))
+			{
+				num += 15.0;
+			}
+			else if (text2.Contains("attack"))
+			{
+				int num2 = 0;
+				if (player != null && player.Deck != null && player.Deck.Cards != null)
+				{
+					foreach (CardModel card2 in player.Deck.Cards)
+					{
+						if (card2.Type.ToString().ToLowerInvariant().Contains("attack"))
+						{
+							num2++;
+						}
+					}
+				}
+				IRunState runState = GetRunState();
+				num = ((runState != null && runState.CurrentActIndex != 0 && num2 >= 6) ? (num + 5.0) : (num + 10.0));
+			}
+			else if (text2.Contains("skill"))
+			{
+				num += 5.0;
+			}
+			int num3 = ((card.EnergyCost == null) ? 1 : card.EnergyCost.Canonical);
+			if (num3 <= 1)
+			{
+				num += 5.0;
+			}
+			else if (num3 >= 3)
+			{
+				num -= 5.0;
+			}
+			if (player != null && player.Deck != null && player.Deck.Cards != null)
+			{
+				int count = player.Deck.Cards.Count;
+				if (count >= 25)
+				{
+					num -= 10.0;
+				}
+				int num4 = 0;
+				string text3 = card.Id.ToString();
+				foreach (CardModel card3 in player.Deck.Cards)
+				{
+					if (card3.Id.ToString() == text3)
+					{
+						num4++;
+					}
+				}
+				if (num4 >= 2)
+				{
+					num -= 15.0;
+				}
+			}
+			return num;
+		}
+
+		public static RelicModel EvaluateRelicSelection(Player p2, IReadOnlyList<RelicModel> relics, out string pickId, out string source)
+		{
+			int chosenIndex;
+			string coreError;
+			string scoresStr;
+			return EvaluateRelicSelection(p2, relics, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+		}
+
+		public static RelicModel EvaluateRelicSelection(Player p2, IReadOnlyList<RelicModel> relics, out string pickId, out string source, out int chosenIndex, out string coreError, out string scoresStr)
+		{
+			return EvaluateRelicSelection(p2, relics, null, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+		}
+
+		public static RelicModel EvaluateRelicSelection(Player p2, IReadOnlyList<RelicModel> relics, ICollection<int> takenIndices, out string pickId, out string source, out int chosenIndex, out string coreError, out string scoresStr)
+		{
+			pickId = "none";
+			source = "fallback";
+			chosenIndex = 0;
+			coreError = null;
+			scoresStr = "none";
+			if (relics == null || relics.Count == 0)
+			{
+				return null;
+			}
+			DateTime utcNow = DateTime.UtcNow;
+			RelicModel relicModel = null;
+			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+			{
+				try
+				{
+					RunState adRsRel = GetRunState() as RunState;
+					MacroDecisionResult adRel = AlphaDefectMacroEngine.EvaluateRelicChoice(p2, adRsRel, relics, takenIndices, false);
+					if (adRel.Success && adRel.ChosenIndex >= 0 && adRel.ChosenIndex < relics.Count && relics[adRel.ChosenIndex] != null)
+					{
+						relicModel = relics[adRel.ChosenIndex];
+						chosenIndex = adRel.ChosenIndex;
+						pickId = relicModel.Id != null ? relicModel.Id.ToString() : "unknown";
+						source = "alphadefect_onnx";
+						List<string> scoreParts = new List<string>();
+						List<string> traceCands = new List<string>();
+						for (int ri = 0; ri < relics.Count; ri++)
+						{
+							if (relics[ri] != null && relics[ri].Id != null)
+							{
+								traceCands.Add("relic:" + relics[ri].Id.Entry);
+								double lg = (adRel.AllLogits != null && ri < adRel.AllLogits.Length) ? adRel.AllLogits[ri] : 0.0;
+								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", relics[ri].Id.Entry, lg));
+							}
+						}
+						if (scoreParts.Count > 0) scoresStr = string.Join(",", scoreParts.ToArray());
+						Player p1Check = GetPlayer1();
+						if (p2 != null && (p1Check == null || !object.ReferenceEquals(p2, p1Check)))
+						{
+							string textEntry = relicModel.Id != null ? relicModel.Id.Entry : pickId;
+							string adAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adRel, p2);
+							MacroTraceRecorder.RecordDecision("P" + p2.NetId, "relic_choice", traceCands, "relic:" + textEntry, "alphadefect_onnx", adAttr);
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] relic-choice owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, textEntry, adRel.ChosenLogit, adRel.StateValue, adRel.FrameOovCount));
+						}
+						return relicModel;
+					}
+				}
+				catch (Exception exAdRel)
+				{
+					string msg = "[AiTeammate][AlphaDefect] relic evaluate fallback: " + exAdRel.GetType().Name + ": " + exAdRel.Message;
+					HeadlessClimbRuntime.Log(msg);
+					GD.PrintErr(msg);
+				}
+			}
+			try
+			{
+				Assembly assembly = FindLiveSpireStrategistAssembly();
+				if (assembly != null && p2 != null)
+				{
+					IRunState runState = GetRunState();
+					if (runState != null)
+					{
+						Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+						Type type2 = assembly.GetType("SpireStrategist.Core.RelicValue");
+						if (type != null && type2 != null)
+						{
+							MethodInfo methodInfo = null;
+							MethodInfo[] methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+							foreach (MethodInfo methodInfo2 in methods)
+							{
+								if (methodInfo2.Name == "Read" && methodInfo2.GetParameters().Length == 2)
+								{
+									methodInfo = methodInfo2;
+									break;
+								}
+							}
+							MethodInfo methodInfo3 = null;
+							methods = type2.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+							foreach (MethodInfo methodInfo2 in methods)
+							{
+								if (methodInfo2.Name == "Evaluate" && methodInfo2.GetParameters().Length >= 2)
+								{
+									methodInfo3 = methodInfo2;
+									break;
+								}
+							}
+							if (methodInfo != null && methodInfo3 != null)
+							{
+								object obj = methodInfo.Invoke(null, new object[2] { runState, p2 });
+								if (obj != null)
+								{
+									double[] coreScores = new double[relics.Count];
+									List<string> list = new List<string>();
+									for (int j = 0; j < relics.Count; j++)
+									{
+										coreScores[j] = double.MinValue;
+										RelicModel relicModel2 = relics[j];
+										if (relicModel2 != null)
+										{
+											string text = relicModel2.Id.ToString();
+											object[] parameters = ((methodInfo3.GetParameters().Length != 2) ? new object[3] { text, obj, false } : new object[2] { text, obj });
+											object obj2 = methodInfo3.Invoke(null, parameters);
+											double num3 = 0.0;
+											if (obj2 != null)
+											{
+												PropertyInfo propertyInfo = AccessTools.Property(obj2.GetType(), "Value");
+												num3 = ((propertyInfo != null) ? Convert.ToDouble(propertyInfo.GetValue(obj2, null)) : 0.0);
+											}
+											coreScores[j] = num3;
+											list.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F1}", text, num3));
+										}
+									}
+									if (list.Count > 0)
+									{
+										scoresStr = string.Join(",", list.ToArray());
+									}
+									int bestIdx = FlowPatches.TreasureVoteRetryPolicy5_237.PickPreferredRelicIndexExcludingTaken(coreScores, takenIndices);
+									if (bestIdx >= 0 && bestIdx < relics.Count && relics[bestIdx] != null)
+									{
+										relicModel = relics[bestIdx];
+										chosenIndex = bestIdx;
+										pickId = relicModel.Id.ToString();
+										source = "core";
+										return relicModel;
+									}
+								}
+								else
+								{
+									coreError = "snapshot-null";
+								}
+							}
+							else
+							{
+								coreError = "methods-missing";
+							}
+						}
+						else
+						{
+							coreError = "types-missing";
+						}
+					}
+					else
+					{
+						coreError = "run-null";
+					}
+				}
+				else
+				{
+					coreError = "assembly-missing";
+				}
+			}
+			catch (Exception ex)
+			{
+				coreError = ex.Message;
+				GD.PrintErr("[AiTeammate][Flow] SpireStrategist relic evaluate error: " + ex.Message);
+			}
+			source = "fallback";
+			IRunState runState2 = GetRunState();
+			double[] staticBases, centeredNn, rawDs, rawCa;
+			double[] fallbackScores = RelicSemanticRegistry.ScoreRelicScreenCandidates(
+				relics, p2, runState2, "treasure", false,
+				out staticBases, out centeredNn, out rawDs, out rawCa);
+			int num5 = FlowPatches.TreasureVoteRetryPolicy5_237.PickPreferredRelicIndexExcludingTaken(fallbackScores, takenIndices);
+			double num4 = (num5 >= 0 && num5 < fallbackScores.Length) ? fallbackScores[num5] : 0.0;
+			relicModel = (num5 >= 0 && num5 < relics.Count) ? relics[num5] : null;
+			chosenIndex = ((relicModel != null && num5 >= 0) ? num5 : 0);
+			pickId = ((relicModel != null) ? relicModel.Id.ToString() : ((relics.Count > 0 && relics[0] != null) ? relics[0].Id.ToString() : "fallback-0"));
+			try
+			{
+				if (num5 >= 0 && num5 < staticBases.Length)
+				{
+					RelicSemanticRegistry.SetLastRelicAttribution(
+						staticBases[num5], centeredNn[num5], rawDs[num5], rawCa[num5], num4);
+				}
+				List<string> list2 = new List<string>();
+				for (int j = 0; j < relics.Count; j++)
+				{
+					if (relics[j] != null && relics[j].Id != null)
+					{
+						list2.Add("relic:" + relics[j].Id.Entry);
+					}
+				}
+				string text2 = ((relicModel != null && relicModel.Id != null) ? relicModel.Id.Entry : pickId);
+				int deckSizeRel = (p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : 0;
+				string attrExtra = MacroTraceRecorder.BuildAttributionFieldsJson(
+					RelicSemanticRegistry.LastStaticRelicScore,
+					RelicSemanticRegistry.LastNnRelicScore,
+					RelicSemanticRegistry.LastDsRelicDelta,
+					RelicSemanticRegistry.LastCaRelicDelta,
+					deckSizeRel);
+				MacroTraceRecorder.RecordDecision("P2", "relic_choice", list2, "relic:" + text2, source, attrExtra);
+				BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Draft] relic-choice pick={0} score={1:F1} nn_centered={2:F2} ds_delta={3:F2} ca_delta={4:F2} source={5}", text2, num4, RelicSemanticRegistry.LastNnRelicScore, RelicSemanticRegistry.LastDsRelicDelta, RelicSemanticRegistry.LastCaRelicDelta, source));
+			}
+			catch
+			{
+			}
+			return (relicModel != null) ? relicModel : ((relics.Count > 0) ? relics[0] : null);
+		}
+
+		public static object CreatePolicyInstance(Type policyType)
+		{
+			if (policyType == null)
+			{
+				return null;
+			}
+			try
+			{
+				ConstructorInfo[] constructors = policyType.GetConstructors();
+				if (constructors.Length > 0)
+				{
+					ConstructorInfo constructorInfo = constructors[0];
+					ParameterInfo[] parameters = constructorInfo.GetParameters();
+					object[] array = new object[parameters.Length];
+					for (int i = 0; i < parameters.Length; i++)
+					{
+						Type parameterType = parameters[i].ParameterType;
+						if (parameterType == typeof(bool))
+						{
+							array[i] = false;
+							continue;
+						}
+						if (parameterType.IsValueType || parameterType.GetConstructor(Type.EmptyTypes) != null)
+						{
+							try
+							{
+								object obj = Activator.CreateInstance(parameterType);
+								MethodInfo method = parameterType.GetMethod("Validate", Type.EmptyTypes);
+								if (method != null)
+								{
+									method.Invoke(obj, null);
+								}
+								array[i] = obj;
+							}
+							catch
+							{
+								goto IL_00f4;
+							}
+							continue;
+						}
+						goto IL_00f4;
+						IL_00f4:
+						array[i] = null;
+					}
+					return constructorInfo.Invoke(array);
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static object TryGetStrategistPolicy(Assembly liveAsm = null)
+		{
+			try
+			{
+				if (liveAsm == null)
+				{
+					liveAsm = FindLiveSpireStrategistAssembly();
+				}
+				if (liveAsm == null)
+				{
+					return null;
+				}
+				Type type = liveAsm.GetType("SpireStrategist.Mod.AdvisorService");
+				if (type == null)
+				{
+					return null;
+				}
+				PropertyInfo propertyInfo = AccessTools.Property(type, "Current");
+				object obj = ((propertyInfo != null) ? propertyInfo.GetValue(null, null) : null);
+				if (obj == null)
+				{
+					return null;
+				}
+				FieldInfo fieldInfo = AccessTools.Field(obj.GetType(), "policy");
+				object obj2 = ((fieldInfo != null) ? fieldInfo.GetValue(obj) : null);
+				if (obj2 != null)
+				{
+					return obj2;
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static void EvaluateCardReward(Player p2, IReadOnlyList<CardCreationResult> options, out string chosenId, out CardModel chosenCard, out string source)
+		{
+			int chosenIndex;
+			string coreError;
+			string scoresStr;
+			EvaluateCardReward(p2, options, out chosenId, out chosenCard, out source, out chosenIndex, out coreError, out scoresStr);
+		}
+
+		public static void EvaluateCardReward(Player p2, IReadOnlyList<CardCreationResult> options, out string chosenId, out CardModel chosenCard, out string source, out int chosenIndex)
+		{
+			string coreError;
+			string scoresStr;
+			EvaluateCardReward(p2, options, out chosenId, out chosenCard, out source, out chosenIndex, out coreError, out scoresStr);
+		}
+
+		public static void EvaluateCardReward(Player p2, IReadOnlyList<CardCreationResult> options, out string chosenId, out CardModel chosenCard, out string source, out int chosenIndex, out string coreError)
+		{
+			string scoresStr;
+			EvaluateCardReward(p2, options, out chosenId, out chosenCard, out source, out chosenIndex, out coreError, out scoresStr);
+		}
+
+		public static void EvaluateCardReward(Player p2, IReadOnlyList<CardCreationResult> options, out string chosenId, out CardModel chosenCard, out string source, out int chosenIndex, out string coreError, out string scoresStr)
+		{
+			chosenId = "none";
+			chosenCard = null;
+			source = "fallback";
+			chosenIndex = 0;
+			coreError = null;
+			scoresStr = "none";
+			if (options == null || options.Count == 0)
+			{
+				return;
+			}
+			chosenCard = options[0].Card;
+			chosenId = ((chosenCard != null) ? chosenCard.Id.ToString() : "fallback-0");
+			List<string> list = new List<string>();
+			for (int i = 0; i < options.Count; i++)
+			{
+				if (options[i].Card != null)
+				{
+					list.Add(options[i].Card.Id.ToString());
+				}
+			}
+			string fingerprint = string.Join(",", list.ToArray());
+			RunState runState = GetRunState() as RunState;
+			double num = double.MinValue;
+			int bestIdx5245 = 0;
+			double skipThreshold = 0.0;
+			bool flag = false;
+			CardModel[] candCards5245 = new CardModel[options.Count];
+			for (int j = 0; j < options.Count; j++) candCards5245[j] = options[j].Card;
+			double[] cardStatics = null, cardCenteredNn = null, cardDs = null, cardCa = null, cardTotals = null;
+			try
+			{
+				cardTotals = DeckSynergyEvaluator.ScoreCardScreenCandidates(
+					candCards5245, p2, runState, true,
+					out cardStatics, out cardCenteredNn, out cardDs, out cardCa);
+				for (int j = 0; j < options.Count; j++)
+				{
+					if (candCards5245[j] != null && cardTotals[j] > num)
+					{
+						num = cardTotals[j];
+						bestIdx5245 = j;
+					}
+				}
+				if (candCards5245[bestIdx5245] != null && cardStatics != null && bestIdx5245 < cardStatics.Length)
+				{
+					DeckSynergyEvaluator.SetLastDraftAttribution(
+						cardStatics[bestIdx5245], cardCenteredNn[bestIdx5245], cardDs[bestIdx5245], cardCa[bestIdx5245], num);
+				}
+				flag = DeckSynergyEvaluator.ShouldSkipCardReward(p2, runState, num, out skipThreshold);
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][Flow] p2-card-skip-score-error: " + ex.Message);
+				flag = false;
+			}
+			bool flag2 = false;
+			if (AutopilotFuse.IsOpen("card-reward", fingerprint) || ActiveCardRewardCircuitOpen)
+			{
+				source = "circuit-open";
+				return;
+			}
+			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+			{
+				try
+				{
+					MacroDecisionResult adCard = AlphaDefectMacroEngine.EvaluateCardRewardOptions(p2, runState, options, true);
+					if (adCard.Success)
+					{
+						List<string> scoreParts = new List<string>();
+						for (int i = 0; i < options.Count; i++)
+						{
+							if (options[i].Card != null)
+							{
+								double lg = (adCard.AllLogits != null && i < adCard.AllLogits.Length) ? adCard.AllLogits[i] : 0.0;
+								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", options[i].Card.Id.Entry, lg));
+							}
+						}
+						if (adCard.AllLogits != null && adCard.AllLogits.Length > options.Count)
+						{
+							scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "SKIP:{0:F3}", adCard.AllLogits[options.Count]));
+						}
+						scoresStr = string.Join(",", scoreParts.ToArray());
+						source = "alphadefect_onnx";
+						if (adCard.IsSkip)
+						{
+							chosenCard = null;
+							chosenId = "SKIP";
+							chosenIndex = -1;
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-skip owner=P{0} logit={1:F4} val={2:F4} oov={3}", p2.NetId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
+						}
+						else
+						{
+							chosenIndex = (adCard.ChosenIndex >= 0 && adCard.ChosenIndex < options.Count) ? adCard.ChosenIndex : 0;
+							chosenCard = options[chosenIndex].Card;
+							chosenId = chosenCard != null ? chosenCard.Id.ToString() : ("fallback-" + chosenIndex);
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-pick owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, chosenId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
+						}
+						return;
+					}
+				}
+				catch (Exception exAdCard)
+				{
+					string msg = "[AiTeammate][AlphaDefect] card-reward evaluate fallback: " + exAdCard.GetType().Name + ": " + exAdCard.Message;
+					HeadlessClimbRuntime.Log(msg);
+					GD.PrintErr(msg);
+				}
+			}
+			DateTime utcNow = DateTime.UtcNow;
+			coreError = "strategist-retired";
+			int num3 = ((p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : (-1));
+			double coreBypass4794;
+			DeckSynergyEvaluator.ScaleSkipThresholdForDraftMode(0.0, !DeckDeepSetsEvaluator5_195.IsLegacyDraftMode(), out coreBypass4794);
+			if (!(num >= coreBypass4794) && (flag || flag2))
+			{
+				chosenCard = null;
+				chosenId = "SKIP";
+				chosenIndex = -1;
+				source = "skip";
+				BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Flow] p2-card-choice-skip owner=P2 deckSize={0} bestScore={1:F1} skipThreshold={2:F1} localSkip={3} coreSkip={4}", num3, num, skipThreshold, flag, flag2));
+			}
+			else
+			{
+				if (!(source != "core"))
+				{
+					return;
+				}
+				int num4 = bestIdx5245;
+				chosenIndex = ((num4 >= 0 && num4 < options.Count) ? num4 : 0);
+				chosenCard = options[chosenIndex].Card;
+				if (chosenCard != null && cardStatics != null && chosenIndex < cardStatics.Length)
+				{
+					DeckSynergyEvaluator.SetLastDraftAttribution(
+						cardStatics[chosenIndex], cardCenteredNn[chosenIndex], cardDs[chosenIndex], cardCa[chosenIndex],
+						(cardTotals != null && chosenIndex < cardTotals.Length) ? cardTotals[chosenIndex] : num);
+				}
+				chosenId = ((chosenCard != null) ? chosenCard.Id.ToString() : ("fallback-" + chosenIndex));
+				if (source != "core-error")
+				{
+					source = "fallback";
+				}
+			}
+		}
+
+		public static void EvaluateRestSite(Player p2, NRestSiteRoom room, out string pickAction, out string source)
+		{
+			pickAction = "heal";
+			source = "fallback";
+			if (p2 != null && room != null)
+			{
+				source = "fallback";
+				int num = ((p2.Creature == null) ? 1 : Math.Max(1, p2.Creature.MaxHp));
+				int num2 = ((p2.Creature != null) ? p2.Creature.CurrentHp : 0);
+				double num3 = (double)num2 / (double)num;
+				if (num3 < 0.6)
+				{
+					pickAction = "heal";
+				}
+				else
+				{
+					pickAction = "smith";
+				}
+			}
+		}
+
+		public static void EvaluateEventOption(Player p2, List<NEventOptionButton> buttons, out NEventOptionButton chosenButton, out string pickId, out string source)
+		{
+			chosenButton = null;
+			pickId = "leave";
+			source = "fallback";
+			if (buttons == null || buttons.Count == 0)
+			{
+				return;
+			}
+			DateTime utcNow = DateTime.UtcNow;
+			bool flag = false;
+			if (p2 != null)
+			{
+				object obj = null;
+				try
+				{
+					RunManager instance = RunManager.Instance;
+					if (instance != null && instance.EventSynchronizer != null)
+					{
+						PropertyInfo propertyInfo = AccessTools.Property(instance.EventSynchronizer.GetType(), "Events");
+						IEnumerable enumerable = ((propertyInfo != null) ? (propertyInfo.GetValue(instance.EventSynchronizer, null) as IEnumerable) : null);
+						if (enumerable != null)
+						{
+							foreach (object item in enumerable)
+							{
+								if (item != null)
+								{
+									PropertyInfo propertyInfo2 = AccessTools.Property(item.GetType(), "Owner");
+									Player player = ((propertyInfo2 != null) ? (propertyInfo2.GetValue(item, null) as Player) : null);
+									if (player != null && (player == p2 || player.NetId == p2.NetId || player.NetId == TurnCoordinator.GetPlayer2NetId()))
+									{
+										obj = item;
+										break;
+									}
+								}
+							}
+							if (obj == null)
+							{
+								foreach (object item2 in enumerable)
+								{
+									if (item2 != null)
+									{
+										obj = item2;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (obj == null)
+					{
+						IRunState runState = GetRunState();
+						if (runState != null)
+						{
+							PropertyInfo propertyInfo3 = AccessTools.Property(runState.GetType(), "CurrentRoom");
+							object obj2 = ((propertyInfo3 != null) ? propertyInfo3.GetValue(runState, null) : null);
+							if (obj2 != null)
+							{
+								PropertyInfo propertyInfo4 = AccessTools.Property(obj2.GetType(), "Event");
+								if (propertyInfo4 != null)
+								{
+									obj = propertyInfo4.GetValue(obj2, null);
+								}
+							}
+						}
+					}
+				}
+				catch
+				{
+				}
+				bool isAncient = obj != null && (obj.GetType().Name.Contains("Ancient") || obj is AncientEventModel);
+				List<object> list = new List<object>();
+				for (int i = 0; i < buttons.Count; i++)
+				{
+					list.Add((buttons[i] != null) ? buttons[i].Option : null);
+				}
+				if (AlphaDefectMacroEngine.IsActiveForPlayer(p2) && (isAncient || AlphaDefectSessionManager.IsEventCanaryEnabled()))
+				{
+					try
+					{
+						EventModel adEvModel = obj as EventModel;
+						List<EventOption> adOpts = new List<EventOption>(buttons.Count);
+						List<int> adValid = new List<int>();
+						for (int bi = 0; bi < buttons.Count; bi++)
+						{
+							EventOption eo = buttons[bi] != null ? buttons[bi].Option : null;
+							adOpts.Add(eo);
+							if (eo != null && !eo.IsLocked) adValid.Add(bi);
+						}
+						MacroDecisionResult adAnc = isAncient
+							? AlphaDefectMacroEngine.EvaluateAncientEventRelic(p2, GetRunState() as RunState, adEvModel, adOpts, adValid)
+							: AlphaDefectMacroEngine.EvaluateEvent(p2, GetRunState() as RunState, adEvModel, adOpts);
+						if (adAnc.Success && adAnc.ChosenIndex >= 0 && adAnc.ChosenIndex < buttons.Count && buttons[adAnc.ChosenIndex] != null
+							&& (adOpts[adAnc.ChosenIndex] == null || adOpts[adAnc.ChosenIndex].WillKillPlayer == null || !adOpts[adAnc.ChosenIndex].WillKillPlayer(p2)))
+						{
+							chosenButton = buttons[adAnc.ChosenIndex];
+							pickId = adAnc.ChosenLabel ?? ("opt-" + adAnc.ChosenIndex);
+							source = "alphadefect_onnx";
+							EventOption chosenEo = adOpts[adAnc.ChosenIndex];
+							if (isAncient && chosenEo != null && chosenEo.Relic != null && chosenEo.Relic.Id != null)
+							{
+								List<string> relCands = new List<string>();
+								for (int ri = 0; ri < adOpts.Count; ri++)
+								{
+									if (adOpts[ri] != null && adOpts[ri].Relic != null && adOpts[ri].Relic.Id != null)
+									{
+										relCands.Add("relic:" + adOpts[ri].Relic.Id.Entry);
+									}
+								}
+								MacroTraceRecorder.RecordDecision("P" + p2.NetId, "relic_choice", relCands, "relic:" + chosenEo.Relic.Id.Entry, "alphadefect_onnx", AlphaDefectMacroEngine.BuildAttributionFieldsJson(adAnc, p2));
+							}
+							else if (!isAncient)
+							{
+								List<string> evCands = new List<string>();
+								for (int ei = 0; ei < adOpts.Count; ei++)
+								{
+									if (adOpts[ei] != null) evCands.Add(adOpts[ei].TextKey ?? ("opt_" + ei));
+								}
+								MacroTraceRecorder.RecordDecision("P" + p2.NetId, "event_choice", evCands, pickId, "alphadefect_onnx", AlphaDefectMacroEngine.BuildAttributionFieldsJson(adAnc, p2));
+							}
+							return;
+						}
+						else if (!adAnc.Success && !string.IsNullOrEmpty(adAnc.FallbackReason))
+						{
+							HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-event fallback reason=" + adAnc.FallbackReason);
+						}
+					}
+					catch (Exception exAdAnc)
+					{
+						string msg = "[AiTeammate][AlphaDefect] event evaluate fallback: " + exAdAnc.GetType().Name + ": " + exAdAnc.Message;
+						HeadlessClimbRuntime.Log(msg);
+						GD.PrintErr(msg);
+					}
+				}
+				int chosenIdx;
+				string pickId2;
+				string source2;
+				string reason;
+				if (TryEvaluateEventViaStrategist(p2, obj, list, isAncient, out chosenIdx, out pickId2, out source2, out reason) && chosenIdx >= 0 && chosenIdx < buttons.Count && buttons[chosenIdx] != null)
+				{
+					chosenButton = buttons[chosenIdx];
+					pickId = pickId2;
+					source = source2;
+					flag = true;
+				}
+			}
+			if (flag)
+			{
+				return;
+			}
+			source = "fallback";
+			List<NEventOptionButton> list2 = new List<NEventOptionButton>();
+			for (int i = 0; i < buttons.Count; i++)
+			{
+				NEventOptionButton nEventOptionButton = buttons[i];
+				if (nEventOptionButton != null && nEventOptionButton.Option != null && !nEventOptionButton.Option.IsLocked && (nEventOptionButton.Option.WillKillPlayer == null || !nEventOptionButton.Option.WillKillPlayer(p2)))
+				{
+					list2.Add(nEventOptionButton);
+				}
+			}
+			if (list2.Count == 0)
+			{
+				return;
+			}
+			string[] array = new string[8] { "lose", "damage", "hp", "curse", "生命", "伤害", "失去", "诅咒" };
+			NEventOptionButton nEventOptionButton2 = null;
+			NEventOptionButton nEventOptionButton3 = null;
+			for (int i = 0; i < list2.Count; i++)
+			{
+				NEventOptionButton nEventOptionButton = list2[i];
+				string text = ((nEventOptionButton.Option.Title != null) ? nEventOptionButton.Option.Title.ToString() : "").ToLowerInvariant();
+				string text2 = ((nEventOptionButton.Option.Description != null) ? nEventOptionButton.Option.Description.ToString() : "").ToLowerInvariant();
+				string text3 = ((nEventOptionButton.Option.TextKey != null) ? nEventOptionButton.Option.TextKey : "").ToLowerInvariant();
+				bool flag2 = false;
+				for (int j = 0; j < array.Length; j++)
+				{
+					if (text2.Contains(array[j]))
+					{
+						flag2 = true;
+						break;
+					}
+				}
+				if ((nEventOptionButton.Option.IsProceed || text3.Contains("leave") || text3.Contains("skip") || text.Contains("离开")) && nEventOptionButton3 == null)
+				{
+					nEventOptionButton3 = nEventOptionButton;
+				}
+				if (!flag2 && nEventOptionButton2 == null)
+				{
+					nEventOptionButton2 = nEventOptionButton;
+				}
+			}
+			chosenButton = ((nEventOptionButton2 != null) ? nEventOptionButton2 : ((nEventOptionButton3 != null) ? nEventOptionButton3 : list2[list2.Count - 1]));
+			pickId = ((chosenButton.Option.TextKey != null) ? chosenButton.Option.TextKey : ((chosenButton.Option.Title != null) ? chosenButton.Option.Title.ToString() : "option"));
+		}
+
+		private static double ShopGoldCost(int price, int gold)
+		{
+			return (double)price / 40.0 * ((gold < 150) ? 1.5 : 1.0);
+		}
+
+		private static int CountDeckCopies(object snapshot, object cardSnap)
+		{
+			if (snapshot == null || cardSnap == null)
+			{
+				return 0;
+			}
+			try
+			{
+				PropertyInfo property = snapshot.GetType().GetProperty("Deck");
+				Array array = ((property != null) ? (property.GetValue(snapshot, null) as Array) : null);
+				if (array == null)
+				{
+					return 0;
+				}
+				PropertyInfo property2 = cardSnap.GetType().GetProperty("ClassName");
+				string text = ((property2 != null) ? (property2.GetValue(cardSnap, null) as string) : null);
+				if (string.IsNullOrEmpty(text))
+				{
+					return 0;
+				}
+				int num = 0;
+				foreach (object item in array)
+				{
+					if (item != null)
+					{
+						PropertyInfo property3 = item.GetType().GetProperty("ClassName");
+						string a = ((property3 != null) ? (property3.GetValue(item, null) as string) : null);
+						if (string.Equals(a, text, StringComparison.Ordinal))
+						{
+							num++;
+						}
+					}
+				}
+				return num;
+			}
+			catch
+			{
+				return 0;
+			}
+		}
+
+		private static double GetCardEngineValue(Type cardCatType, object cardSnap)
+		{
+			if (cardCatType == null || cardSnap == null)
+			{
+				return 0.0;
+			}
+			try
+			{
+				MethodInfo method = cardCatType.GetMethod("Find", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+				if (method == null)
+				{
+					return 0.0;
+				}
+				object obj = method.Invoke(null, new object[1] { cardSnap });
+				if (obj == null)
+				{
+					return 0.0;
+				}
+				PropertyInfo property = obj.GetType().GetProperty("Draw");
+				PropertyInfo property2 = obj.GetType().GetProperty("Energy");
+				double num = ((property != null) ? Convert.ToDouble(property.GetValue(obj, null)) : 0.0);
+				double num2 = ((property2 != null) ? Convert.ToDouble(property2.GetValue(obj, null)) : 0.0);
+				return num + num2;
+			}
+			catch
+			{
+				return 0.0;
+			}
+		}
+
+		private static double EvaluateShopCardScore(Assembly liveAsm, Type policyType, Type decisionOptType, object snapshot, CardModel cm, object cSnap)
+		{
+			try
+			{
+				object obj = TryGetStrategistPolicy(liveAsm);
+				if (obj == null)
+				{
+					obj = CreatePolicyInstance(policyType);
+				}
+				if (obj == null)
+				{
+					return -12.0;
+				}
+				MethodInfo methodInfo = null;
+				MethodInfo[] methods = policyType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				foreach (MethodInfo methodInfo2 in methods)
+				{
+					if (methodInfo2.Name == "Evaluate" && methodInfo2.GetParameters().Length == 2)
+					{
+						methodInfo = methodInfo2;
+						break;
+					}
+				}
+				if (methodInfo == null)
+				{
+					return -12.0;
+				}
+				Type type = typeof(List<>).MakeGenericType(decisionOptType);
+				IList list = Activator.CreateInstance(type) as IList;
+				string text = cm.Id.ToString();
+				object value = Activator.CreateInstance(decisionOptType, "card", text, "card", true, cSnap, 0.0, 1, null);
+				object value2 = Activator.CreateInstance(decisionOptType, "skip", "skip", "skip", true, null, 0.0, 1, null);
+				list.Add(value);
+				list.Add(value2);
+				object obj2 = methodInfo.Invoke(obj, new object[2] { snapshot, list });
+				if (obj2 == null)
+				{
+					return -12.0;
+				}
+				PropertyInfo property = obj2.GetType().GetProperty("Options");
+				IEnumerable enumerable = ((property != null) ? (property.GetValue(obj2, null) as IEnumerable) : null);
+				if (enumerable != null)
+				{
+					foreach (object item in enumerable)
+					{
+						if (item != null)
+						{
+							PropertyInfo property2 = item.GetType().GetProperty("Score");
+							object obj3 = ((property2 != null) ? property2.GetValue(item, null) : null);
+							if (obj3 is double)
+							{
+								return (double)obj3;
+							}
+							if (obj3 is float)
+							{
+								return (float)obj3;
+							}
+						}
+					}
+				}
+				return -12.0;
+			}
+			catch
+			{
+				return -12.0;
+			}
+		}
+
+		public static List<P2ShopPlanItem> ComputeP2ShopPlan(Player p2, object inv)
+		{
+			if (p2 == null || inv == null)
+			{
+				return null;
+			}
+			Assembly assembly = FindLiveSpireStrategistAssembly();
+			if (assembly == null)
+			{
+				throw new Exception("no-assembly");
+			}
+			Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+			Type type2 = assembly.GetType("SpireStrategist.Core.Policy");
+			Type type3 = assembly.GetType("SpireStrategist.Core.DecisionOption");
+			Type type4 = assembly.GetType("SpireStrategist.Core.StrategicValue");
+			Type type5 = assembly.GetType("SpireStrategist.Core.RelicValue");
+			Type type6 = assembly.GetType("SpireStrategist.Core.CardCatalog");
+			if (type == null || type2 == null || type3 == null || type4 == null || type5 == null)
+			{
+				throw new Exception("types-missing");
+			}
+			MethodInfo methodInfo = null;
+			MethodInfo methodInfo2 = null;
+			MethodInfo[] methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+			foreach (MethodInfo methodInfo3 in methods)
+			{
+				if (methodInfo3.Name == "Read" && methodInfo3.GetParameters().Length == 2)
+				{
+					methodInfo = methodInfo3;
+				}
+				else if (methodInfo3.Name == "ReadCard" && methodInfo3.GetParameters().Length == 1)
+				{
+					methodInfo2 = methodInfo3;
+				}
+			}
+			if (methodInfo == null || methodInfo2 == null)
+			{
+				throw new Exception("read-methods-missing");
+			}
+			IRunState runState = GetRunState();
+			if (runState == null)
+			{
+				throw new Exception("no-runstate");
+			}
+			object obj = methodInfo.Invoke(null, new object[2] { runState, p2 });
+			if (obj == null)
+			{
+				throw new Exception("no-snapshot");
+			}
+			FieldInfo fieldInfo = AccessTools.Field(obj.GetType(), "<PlayerCount>k__BackingField");
+			if (fieldInfo != null)
+			{
+				fieldInfo.SetValue(obj, 1);
+			}
+			ConstructorInfo constructorInfo = type4.GetConstructor(new Type[1] { obj.GetType() });
+			if (constructorInfo == null)
+			{
+				ConstructorInfo[] constructors = type4.GetConstructors();
+				foreach (ConstructorInfo constructorInfo2 in constructors)
+				{
+					if (constructorInfo2.GetParameters().Length == 1)
+					{
+						constructorInfo = constructorInfo2;
+						break;
+					}
+				}
+			}
+			MethodInfo method = type4.GetMethod("Remove", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			object obj2 = ((constructorInfo != null && method != null) ? constructorInfo.Invoke(new object[1] { obj }) : null);
+			MethodInfo methodInfo4 = null;
+			methods = type5.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+			foreach (MethodInfo methodInfo3 in methods)
+			{
+				if (methodInfo3.Name == "Evaluate" && methodInfo3.GetParameters().Length >= 2)
+				{
+					methodInfo4 = methodInfo3;
+					break;
+				}
+			}
+			List<P2ShopPlanItem> list = new List<P2ShopPlanItem>();
+			if (ShopCardRemovalEnabled && obj2 != null)
+			{
+				object member = GetMember(inv, "CardRemovalEntry");
+				if (member != null && ReadBool(member, "IsStocked", true) && !ReadBool(member, "Used", false))
+				{
+					int num = ReadInt(member, "Cost", int.MaxValue);
+					if (num <= p2.Gold && p2.Deck != null && p2.Deck.Cards != null)
+					{
+						CardModel cardModel = null;
+						double num2 = double.MinValue;
+						int count = p2.Deck.Cards.Count;
+						int basicCount = DeckDietPolicy5_192.CountBasicCards(p2.Deck.Cards);
+						string className = DeckDietPolicy5_192.ClassNameOf(p2);
+						foreach (CardModel card in p2.Deck.Cards)
+						{
+							if (card == null || !IsCardRemovable(card))
+							{
+								continue;
+							}
+							object obj3 = methodInfo2.Invoke(null, new object[1] { card });
+							if (obj3 != null)
+							{
+								double num3 = Convert.ToDouble(method.Invoke(obj2, new object[1] { obj3 }));
+								double num4 = DeckDietPolicy5_192.RemovalUrgency(card, p2.Deck.Cards, className);
+								double num5 = ((num4 > 0.0) ? MacroDeepSets5_198.ScoreRemovalMarginalResidual(card, p2, GetRunState() as RunState) : 0.0);
+								num3 += num4 * 0.05 + num5 * 0.15;
+								if (!double.IsNaN(num3) && num3 > num2)
+								{
+									num2 = num3;
+									cardModel = card;
+								}
+							}
+						}
+						if (cardModel != null && num2 > double.MinValue)
+						{
+							double num6 = DeckDietPolicy5_192.RemovalUrgency(cardModel, p2.Deck.Cards, className);
+							double num7 = ((num6 > 0.0) ? MacroDeepSets5_198.ScoreRemovalMarginalResidual(cardModel, p2, GetRunState() as RunState) : 0.0);
+							num2 += DeckDietPolicy5_192.PlanRemovalBoost(count, num6, basicCount) + num7;
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Draft] shop-removal-priority deck-size={0} basics={1} target={2} urgency={3:F1} ds_delta={4:F2}", count, basicCount, (cardModel.Id != null) ? cardModel.Id.ToString() : "unknown", num6, num7));
+							double netScore = num2 - ShopGoldCost(num, p2.Gold);
+							list.Add(new P2ShopPlanItem
+							{
+								Kind = "remove",
+								Entry = member,
+								Id = "card-removal",
+								Name = cardModel.Id.ToString(),
+								Price = num,
+								BaseScore = num2,
+								NetScore = netScore,
+								TargetRemovalCard = cardModel,
+								IsHighQualityCard = (num6 > 0.0)
+							});
+						}
+					}
+				}
+			}
+			if (AutoShopEnabled && methodInfo4 != null)
+			{
+				IEnumerable enumerable = GetMember(inv, "RelicEntries") as IEnumerable;
+				if (enumerable != null)
+				{
+					foreach (object item in enumerable)
+					{
+						if (item == null || !ReadBool(item, "IsStocked", true))
+						{
+							continue;
+						}
+						int num = ReadInt(item, "Cost", int.MaxValue);
+						if (num > p2.Gold)
+						{
+							continue;
+						}
+						object member2 = GetMember(item, "Model");
+						if (member2 == null || !IsShopRelicSafeForBackgroundPurchase(member2 as RelicModel))
+						{
+							continue;
+						}
+						object member3 = GetMember(member2, "Id");
+						string text = ((member3 != null) ? member3.ToString() : "unknown");
+						object[] parameters = ((methodInfo4.GetParameters().Length == 2) ? new object[2] { text, obj } : new object[3] { text, obj, false });
+						object obj4 = methodInfo4.Invoke(null, parameters);
+						double num8 = 0.0;
+						if (obj4 != null)
+						{
+							PropertyInfo propertyInfo = AccessTools.Property(obj4.GetType(), "Value");
+							if (propertyInfo != null)
+							{
+								num8 = Convert.ToDouble(propertyInfo.GetValue(obj4, null));
+							}
+						}
+						double netScore = num8 - ShopGoldCost(num, p2.Gold);
+						list.Add(new P2ShopPlanItem
+						{
+							Kind = "relic",
+							Entry = item,
+							Id = text,
+							Name = text,
+							Price = num,
+							BaseScore = num8,
+							NetScore = netScore,
+							TargetRemovalCard = null,
+							IsHighQualityCard = false
+						});
+					}
+				}
+			}
+			if (AutoShopEnabled)
+			{
+				List<object> list2 = new List<object>();
+				IEnumerable enumerable2 = GetMember(inv, "CardEntries") as IEnumerable;
+				if (enumerable2 != null)
+				{
+					foreach (object item2 in enumerable2)
+					{
+						if (item2 != null)
+						{
+							list2.Add(item2);
+						}
+					}
+				}
+				else
+				{
+					IEnumerable enumerable3 = GetMember(inv, "CharacterCardEntries") as IEnumerable;
+					if (enumerable3 != null)
+					{
+						foreach (object item3 in enumerable3)
+						{
+							if (item3 != null)
+							{
+								list2.Add(item3);
+							}
+						}
+					}
+					IEnumerable enumerable4 = GetMember(inv, "ColorlessCardEntries") as IEnumerable;
+					if (enumerable4 != null)
+					{
+						foreach (object item4 in enumerable4)
+						{
+							if (item4 != null)
+							{
+								list2.Add(item4);
+							}
+						}
+					}
+				}
+				foreach (object item5 in list2)
+				{
+					if (item5 == null || !ReadBool(item5, "IsStocked", true))
+					{
+						continue;
+					}
+					int num = ReadInt(item5, "Cost", int.MaxValue);
+					if (num > p2.Gold)
+					{
+						continue;
+					}
+					object member4 = GetMember(item5, "CreationResult");
+					CardModel cardModel2 = ((member4 != null) ? (GetMember(member4, "Card") as CardModel) : null);
+					if (cardModel2 != null)
+					{
+						object obj3 = methodInfo2.Invoke(null, new object[1] { cardModel2 });
+						if (obj3 != null)
+						{
+							string text2 = cardModel2.Id.ToString();
+							double num9 = EvaluateShopCardScore(assembly, type2, type3, obj, cardModel2, obj3);
+							try
+							{
+								double dsShop = DeckDeepSetsEvaluator5_195.ScoreMarginalResidual(cardModel2, p2, GetRunState() as RunState);
+								double rlShop = LearnedValueStore.GetCardBonus(text2);
+								num9 += dsShop * 0.25 + rlShop * 0.5;
+							}
+							catch
+							{
+							}
+							int num10 = CountDeckCopies(obj, obj3);
+							double cardEngineValue = GetCardEngineValue(type6, obj3);
+							double num11 = (double)num10 * ((cardEngineValue >= 1.5) ? 1.0 : 3.0);
+							double netScore = num9 - ShopGoldCost(num, p2.Gold) - 1.5 - num11;
+							bool isHighQualityCard = num9 >= 7.0 && num10 == 0;
+							list.Add(new P2ShopPlanItem
+							{
+								Kind = "card",
+								Entry = item5,
+								Id = text2,
+								Name = text2,
+								Price = num,
+								BaseScore = num9,
+								NetScore = netScore,
+								TargetRemovalCard = null,
+								IsHighQualityCard = isHighQualityCard
+							});
+						}
+					}
+				}
+			}
+			return list;
+		}
+
+		public static bool HasRelicById(Player player, string relicId)
+		{
+			if (player == null || string.IsNullOrEmpty(relicId))
+			{
+				return false;
+			}
+			try
+			{
+				IReadOnlyList<RelicModel> relics = player.Relics;
+				if (relics == null)
+				{
+					return false;
+				}
+				foreach (RelicModel item in relics)
+				{
+					if (item != null && item.Id != null && string.Equals(item.Id.ToString(), relicId, StringComparison.OrdinalIgnoreCase))
+					{
+						return true;
+					}
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		public static int DeduplicatePlayerRelicReferences(IRunState runState, string source)
+		{
+			if (runState == null)
+			{
+				return 0;
+			}
+			return DeduplicateRelicsInPlayerCollection(runState.Players, source);
+		}
+
+		public static int DeduplicateRelicsInPlayerCollection(IEnumerable players, string source)
+		{
+			if (players == null)
+			{
+				return 0;
+			}
+			int num = 0;
+			try
+			{
+				foreach (object player in players)
+				{
+					if (player == null)
+					{
+						continue;
+					}
+					IList list = null;
+					FieldInfo field = player.GetType().GetField("_relics", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+					if (field != null)
+					{
+						list = field.GetValue(player) as IList;
+					}
+					if (list == null)
+					{
+						PropertyInfo property = player.GetType().GetProperty("Relics", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+						if (property != null)
+						{
+							list = property.GetValue(player, null) as IList;
+						}
+					}
+					if (list == null || list.Count <= 1 || list.IsReadOnly)
+					{
+						continue;
+					}
+					HashSet<object> hashSet = new HashSet<object>(ReferenceEqualityComparer.Instance);
+					Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.Ordinal);
+					for (int i = 0; i < list.Count; i++)
+					{
+						object obj = list[i];
+						if (obj == null || hashSet.Add(obj))
+						{
+							continue;
+						}
+						string key = "unknown";
+						try
+						{
+							PropertyInfo property2 = obj.GetType().GetProperty("Id", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+							object obj2 = ((property2 != null) ? property2.GetValue(obj, null) : null);
+							if (obj2 != null)
+							{
+								key = obj2.ToString();
+							}
+						}
+						catch
+						{
+						}
+						list.RemoveAt(i);
+						i--;
+						num++;
+						int value;
+						dictionary.TryGetValue(key, out value);
+						dictionary[key] = value + 1;
+					}
+					if (dictionary.Count <= 0)
+					{
+						continue;
+					}
+					string text = "0";
+					try
+					{
+						if (player is Player)
+						{
+							text = ((Player)player).NetId.ToString();
+						}
+						else
+						{
+							object member = GetMember(player, "NetId");
+							if (member != null)
+							{
+								text = member.ToString();
+							}
+						}
+					}
+					catch
+					{
+					}
+					foreach (KeyValuePair<string, int> item in dictionary)
+					{
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Guard] deduped-duplicate-relic-instance player={0} relic={1} removed={2} source={3}", text, item.Key, item.Value, source ?? "unknown"));
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Guard] DeduplicateRelicsInPlayerCollection error: " + ex.Message);
+			}
+			return num;
+		}
+
+		public static void ExecuteShopPlanLoop(Player p1, Player p2, Func<int> getGold, object inv, List<P2ShopPlanItem> planItems, Func<object, object, bool, bool> purchaseFunc, Func<Player, string, bool> hasRelicFunc, string generation, string roomId, out int boughtCount, out int spentGold)
+		{
+			boughtCount = 0;
+			spentGold = 0;
+			int num = 0;
+			if (planItems == null)
+			{
+				return;
+			}
+			if (purchaseFunc == null)
+			{
+				purchaseFunc = InvokePurchase;
+			}
+			if (hasRelicFunc == null)
+			{
+				hasRelicFunc = HasRelicById;
+			}
+			while (true)
+			{
+				bool flag = true;
+				int num2 = ((getGold != null) ? getGold() : ((p2 != null) ? p2.Gold : 0));
+				int num3 = Math.Min(150, Math.Max(0, num2) * 35 / 100);
+				P2ShopPlanItem p2ShopPlanItem = null;
+				double num4 = 0.0;
+				foreach (P2ShopPlanItem planItem in planItems)
+				{
+					if (planItem != null && ReadBool(planItem.Entry, "IsStocked", true) && (!(planItem.Kind == "remove") || !ReadBool(planItem.Entry, "Used", false)) && (!(planItem.Kind == "remove") || !ExecutedShopRemovals.Contains(generation + "|" + roomId)) && planItem.Price <= num2 && (!(planItem.Kind == "card") || num < 2))
+					{
+						double num5 = ShopGoldCost(planItem.Price, num2);
+						double num6 = ((planItem.Kind == "remove") ? (planItem.BaseScore - num5) : ((!(planItem.Kind == "relic")) ? (planItem.BaseScore - num5 - 1.5) : (planItem.BaseScore - num5)));
+						if (!(num6 <= 0.0) && (num2 - planItem.Price >= num3 || ((planItem.Kind == "card" || planItem.Kind == "remove") && planItem.IsHighQualityCard)) && num6 > num4)
+						{
+							num4 = num6;
+							p2ShopPlanItem = planItem;
+							p2ShopPlanItem.NetScore = num6;
+						}
+					}
+				}
+				if (p2ShopPlanItem == null)
+				{
+					break;
+				}
+				if (p2ShopPlanItem.Kind == "relic" && (hasRelicFunc(p1, p2ShopPlanItem.Id) || hasRelicFunc(p2, p2ShopPlanItem.Id)))
+				{
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Shop] shop-relic-skipped-duplicate id={0} reason=already-owned-by-team", p2ShopPlanItem.Id ?? "unknown"));
+					planItems.Remove(p2ShopPlanItem);
+					continue;
+				}
+				bool flag2 = false;
+				if (p2ShopPlanItem.Kind == "remove")
+				{
+					IsExecutingP2AutoRemoval = true;
+					LastShopRemovalTargetCardId = ((p2ShopPlanItem.TargetRemovalCard != null) ? p2ShopPlanItem.TargetRemovalCard.Id.ToString() : null);
+					try
+					{
+						flag2 = purchaseFunc(p2ShopPlanItem.Entry, inv, true);
+					}
+					finally
+					{
+						IsExecutingP2AutoRemoval = false;
+					}
+				}
+				else
+				{
+					flag2 = purchaseFunc(p2ShopPlanItem.Entry, inv, true);
+				}
+				planItems.Remove(p2ShopPlanItem);
+				if (flag2)
+				{
+					boughtCount++;
+					spentGold += p2ShopPlanItem.Price;
+					if (p2ShopPlanItem.Kind == "card")
+					{
+						num++;
+					}
+					if (p2ShopPlanItem.Kind == "remove")
+					{
+						ExecutedShopRemovals.Add(generation + "|" + roomId);
+					}
+					BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Flow] shop-resolved kind={0} item={1} price={2} net={3:F1} reason=core source=spire-strategist", p2ShopPlanItem.Kind, p2ShopPlanItem.Name, p2ShopPlanItem.Price, p2ShopPlanItem.NetScore));
+					try
+					{
+						string text = p2ShopPlanItem.Kind + ":" + p2ShopPlanItem.Name;
+						MacroTraceRecorder.RecordDecision("P2", "shop_purchase", new string[1] { text }, text, "spire-strategist");
+					}
+					catch
+					{
+					}
+				}
+			}
+		}
+
+		public static MerchantInventory GetOrCreateP2MerchantInventory(object room, Player p2, string roomId)
+		{
+			if (room == null || p2 == null)
+			{
+				return null;
+			}
+			if (room is MerchantRoom)
+			{
+				string text = CurrentRunGeneration() + "|room=" + (roomId ?? "0") + "|p" + p2.NetId;
+				MerchantInventory value;
+				if (_cachedBotShopInventories.TryGetValue(text, out value) && value != null)
+				{
+					return value;
+				}
+				if (_cachedP2ShopInventory != null && string.Equals(_cachedP2ShopKey, text, StringComparison.Ordinal))
+				{
+					return _cachedP2ShopInventory;
+				}
+				try
+				{
+					MerchantInventory merchantInventory = MerchantInventory.CreateForNormalMerchant(p2);
+					if (merchantInventory != null)
+					{
+						_cachedBotShopInventories[text] = merchantInventory;
+						_cachedP2ShopKey = text;
+						_cachedP2ShopInventory = merchantInventory;
+						GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-created owner=P{0} room={1} method=CreateForNormalMerchant", p2.NetId, roomId ?? "0"));
+						return merchantInventory;
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] CreateForNormalMerchant failed: " + ex.Message);
+				}
+			}
+			return null;
+		}
+
+		private static bool ExecuteP2NativeShopLoop(Player p2, object invObj, string roomId)
+		{
+			MerchantInventory merchantInventory = invObj as MerchantInventory;
+			if (p2 == null || merchantInventory == null)
+			{
+				return false;
+			}
+			RunState runState = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+			int floor = ((runState != null) ? runState.TotalFloor : 0);
+			int num = 0;
+			int num2 = 0;
+
+			if (AlphaDefectSessionManager.IsShopCanaryEnabled() && AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+			{
+				try
+				{
+					bool adCompletedLoop = false;
+					for (int adStep = 0; adStep < 8; adStep++)
+					{
+						List<AlphaDefectMacroObs.ShopOfferItem> adOffers = AlphaDefectMacroEngine.CollectShopOffersFromInventory(merchantInventory, p2);
+						MacroDecisionResult adShop = AlphaDefectMacroEngine.EvaluateShop(p2, runState, adOffers);
+						if (!adShop.Success)
+						{
+							HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-shop fallback reason=" + adShop.FallbackReason);
+							break;
+						}
+						string adAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adShop, p2);
+						List<string> adCandLabels = AlphaDefectMacroEngine.BuildShopCandidateLabels(adOffers, p2);
+						if (adShop.IsSkip || adShop.ChosenIndex < 0 || adShop.ChosenIndex >= adOffers.Count)
+						{
+							MacroTraceRecorder.RecordDecision("P" + p2.NetId, "shop_purchase", adCandLabels, "LEAVE", "alphadefect_onnx", adAttr);
+							adCompletedLoop = true;
+							break;
+						}
+						AlphaDefectMacroObs.ShopOfferItem picked = adOffers[adShop.ChosenIndex];
+						if (picked == null || picked.EntryObject == null || !InvokePurchase(picked.EntryObject, merchantInventory))
+						{
+							adCompletedLoop = true;
+							break;
+						}
+						num++;
+						num2 += picked.Cost;
+						MacroTraceRecorder.RecordDecision("P" + p2.NetId, "shop_purchase", adCandLabels, picked.Label, "alphadefect_onnx", adAttr);
+						GD.Print(string.Format("[AiTeammate][Flow] shop-resolved owner=P{0} kind={1} source=alphadefect_onnx gold-after={2}", p2.NetId, picked.Label, p2.Gold));
+					}
+					if (adCompletedLoop)
+					{
+						return num > 0;
+					}
+				}
+				catch (Exception exAdP2Shop)
+				{
+					HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-shop evaluate fallback: " + exAdP2Shop.GetType().Name + ": " + exAdP2Shop.Message);
+				}
+			}
+			for (int i = 0; i < 8; i++)
+			{
+				int gold = p2.Gold;
+				int num3 = 0;
+				bool flag = false;
+				CardModel cardModel = null;
+				double num4 = 0.0;
+				string className = DeckDietPolicy5_192.ClassNameOf(p2);
+				int num5 = ((p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : 0);
+				int basicCount = ((p2.Deck != null && p2.Deck.Cards != null) ? DeckDietPolicy5_192.CountBasicCards(p2.Deck.Cards) : 0);
+				if (p2.Deck != null && p2.Deck.Cards != null)
+				{
+					foreach (CardModel card in p2.Deck.Cards)
+					{
+						if (card == null)
+						{
+							continue;
+						}
+						if (card.Type == CardType.Curse)
+						{
+							flag = true;
+							num3 += 4;
+							continue;
+						}
+						string text = ((card.Id != null) ? card.Id.Entry : "");
+						if (DeckDietPolicy5_192.IsBasicStrike(text) || DeckDietPolicy5_192.IsBasicDefend(text))
+						{
+							num3++;
+						}
+						double num6 = DeckDietPolicy5_192.RemovalUrgency(card, p2.Deck.Cards, className);
+						if (num6 > 0.0)
+						{
+							num6 += MacroDeepSets5_198.ScoreRemovalMarginalResidual(card, p2, runState) * 0.15;
+						}
+						if (num6 > num4)
+						{
+							num4 = num6;
+							cardModel = card;
+						}
+					}
+				}
+				object obj = null;
+				string text2 = "none";
+				double num7 = -1.0;
+				int num8 = 0;
+				string text3 = "none";
+				double num9 = -1.0;
+				MerchantCardRemovalEntry cardRemovalEntry = merchantInventory.CardRemovalEntry;
+				if (ShopCardRemovalEnabled && cardRemovalEntry != null && !cardRemovalEntry.Used && cardRemovalEntry.IsStocked && cardRemovalEntry.Cost <= gold)
+				{
+					num8++;
+					double num10 = ((cardModel != null && num4 > 0.0) ? MacroDeepSets5_198.ScoreRemovalMarginalResidual(cardModel, p2, runState) : 0.0);
+					double num11 = DeckDietPolicy5_192.NativeRemovalScore(num5, num4, basicCount) + LearnedValueStore.GetShopRemovalBonus(num5) * 2.0 + num10;
+					if (num11 > num9)
+					{
+						num9 = num11;
+						text3 = "remove_card";
+					}
+					if (cardModel != null && num4 > 0.0 && num11 >= 58.0 && num11 > num7)
+					{
+						num7 = num11;
+						obj = cardRemovalEntry;
+						text2 = "remove_card";
+					}
+				}
+				List<MerchantCardEntry> p2ShopCardEntries = new List<MerchantCardEntry>();
+				List<CardModel> p2ShopCardModels = new List<CardModel>();
+				IReadOnlyList<MerchantCardEntry>[] array = new IReadOnlyList<MerchantCardEntry>[2] { merchantInventory.CharacterCardEntries, merchantInventory.ColorlessCardEntries };
+				foreach (IReadOnlyList<MerchantCardEntry> readOnlyList in array)
+				{
+					if (readOnlyList == null)
+					{
+						continue;
+					}
+					for (int k = 0; k < readOnlyList.Count; k++)
+					{
+						MerchantCardEntry merchantCardEntry = readOnlyList[k];
+						if (merchantCardEntry == null || !merchantCardEntry.IsStocked || merchantCardEntry.Cost > gold)
+						{
+							continue;
+						}
+						CardModel cardModel2 = ((merchantCardEntry.CreationResult != null) ? merchantCardEntry.CreationResult.Card : null);
+						if (cardModel2 != null && !(cardModel2.Id == null))
+						{
+							p2ShopCardEntries.Add(merchantCardEntry);
+							p2ShopCardModels.Add(cardModel2);
+						}
+					}
+				}
+				double[] p2CardStatics, p2CardCentered, p2CardDs, p2CardCa;
+				double[] p2CardTotals = DeckSynergyEvaluator.ScoreCardScreenCandidates(
+					p2ShopCardModels, p2, runState, true,
+					out p2CardStatics, out p2CardCentered, out p2CardDs, out p2CardCa);
+				string chosenShopAttrExtra = null;
+				double p2ShopCardMin = DeckSynergyEvaluator.ShopCardMinThreshold();
+				for (int ci = 0; ci < p2ShopCardEntries.Count; ci++)
+				{
+					MerchantCardEntry merchantCardEntry = p2ShopCardEntries[ci];
+					CardModel cardModel2 = p2ShopCardModels[ci];
+					num8++;
+					string text4 = "card:" + cardModel2.Id.Entry;
+					double num12 = p2CardTotals[ci];
+					if (num12 > num9)
+					{
+						num9 = num12;
+						text3 = text4;
+					}
+					if (num12 >= p2ShopCardMin && num12 > num7)
+					{
+						num7 = num12;
+						obj = merchantCardEntry;
+						text2 = text4;
+						int p2DeckSzC = (p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : 0;
+						chosenShopAttrExtra = MacroTraceRecorder.BuildAttributionFieldsJson(
+							p2CardStatics[ci], p2CardCentered[ci], p2CardDs[ci], p2CardCa[ci], p2DeckSzC);
+					}
+				}
+				if (merchantInventory.RelicEntries != null)
+				{
+					List<MerchantRelicEntry> p2ShopRelEntries = new List<MerchantRelicEntry>();
+					List<RelicModel> p2ShopRelModels = new List<RelicModel>();
+					for (int l = 0; l < merchantInventory.RelicEntries.Count; l++)
+					{
+						MerchantRelicEntry merchantRelicEntry = merchantInventory.RelicEntries[l];
+						if (merchantRelicEntry == null || !merchantRelicEntry.IsStocked || merchantRelicEntry.Cost > gold)
+						{
+							continue;
+						}
+						RelicModel model = merchantRelicEntry.Model;
+						if (model == null || model.Id == null)
+						{
+							continue;
+						}
+						if (!IsShopRelicSafeForBackgroundPurchase(model))
+						{
+							GD.Print("[AiTeammate][Flow] shop-native-rl skip unsafe-shop-relic id=" + model.Id);
+							continue;
+						}
+						string entry = model.Id.Entry;
+						if (!HasRelicById(p2, entry))
+						{
+							p2ShopRelEntries.Add(merchantRelicEntry);
+							p2ShopRelModels.Add(model);
+						}
+					}
+					double[] p2RelStatics, p2RelCentered, p2RelDs, p2RelCa;
+					double[] p2RelDrafts = RelicSemanticRegistry.ScoreRelicScreenCandidates(
+						p2ShopRelModels, p2, GetRunState(), "shop", true,
+						out p2RelStatics, out p2RelCentered, out p2RelDs, out p2RelCa);
+					for (int ri = 0; ri < p2ShopRelEntries.Count; ri++)
+					{
+						MerchantRelicEntry merchantRelicEntry = p2ShopRelEntries[ri];
+						RelicModel model = p2ShopRelModels[ri];
+						num8++;
+						string text4 = "relic:" + model.Id.Entry;
+						double num12 = 40.0 + p2RelDrafts[ri] * 0.45;
+						if (num12 > num9)
+						{
+							num9 = num12;
+							text3 = text4;
+						}
+						if (num12 >= 60.0 && num12 > num7)
+						{
+							num7 = num12;
+							obj = merchantRelicEntry;
+							text2 = text4;
+							int p2DeckSzR = (p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : 0;
+							chosenShopAttrExtra = MacroTraceRecorder.BuildAttributionFieldsJson(
+								p2RelStatics[ri], p2RelCentered[ri], p2RelDs[ri], p2RelCa[ri], p2DeckSzR);
+						}
+					}
+				}
+				if (p2.HasOpenPotionSlots && merchantInventory.PotionEntries != null)
+				{
+					for (int m = 0; m < merchantInventory.PotionEntries.Count; m++)
+					{
+						MerchantPotionEntry merchantPotionEntry = merchantInventory.PotionEntries[m];
+						if (merchantPotionEntry == null || !merchantPotionEntry.IsStocked || merchantPotionEntry.Cost > gold)
+						{
+							continue;
+						}
+						PotionModel model2 = merchantPotionEntry.Model;
+						if (model2 == null || model2.Id == null)
+						{
+							continue;
+						}
+						string entry2 = model2.Id.Entry;
+						if (entry2.IndexOf("FOUL_POTION", StringComparison.OrdinalIgnoreCase) < 0)
+						{
+							num8++;
+							string text4 = "potion:" + entry2;
+							double num12 = EvaluateShopPotionScore(model2);
+							if (num12 > num9)
+							{
+								num9 = num12;
+								text3 = text4;
+							}
+							if (num12 >= 56.0 && num12 > num7)
+							{
+								num7 = num12;
+								obj = merchantPotionEntry;
+								text2 = text4;
+							}
+						}
+					}
+				}
+				GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-scan owner=P2 room={0} gold={1} candidates={2} best={3}({4:F1})", roomId ?? "0", gold, num8, text3, num9));
+				if (obj == null)
+				{
+					break;
+				}
+				int gold2 = p2.Gold;
+				if (text2 == "remove_card")
+				{
+					LastShopRemovalTargetCardId = ((cardModel != null && cardModel.Id != null) ? cardModel.Id.ToString() : null);
+					BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Draft] shop-removal-priority deck-size={0} target={1} urgency={2:F1} ds_delta={3:F2} source=native", num5, LastShopRemovalTargetCardId ?? "unknown", num4, MacroDeepSets5_198.LastRemovalDelta));
+				}
+				if (!InvokePurchase(obj, merchantInventory))
+				{
+					break;
+				}
+				num++;
+				num2 += Math.Max(0, gold2 - p2.Gold);
+				if (text2 == "remove_card")
+				{
+					_lastNativeShopRemoved++;
+				}
+				else if (text2.StartsWith("relic:", StringComparison.Ordinal))
+				{
+					_lastNativeShopRelics++;
+				}
+				else if (text2.StartsWith("card:", StringComparison.Ordinal))
+				{
+					_lastNativeShopCards++;
+				}
+				else if (text2.StartsWith("potion:", StringComparison.Ordinal))
+				{
+					_lastNativeShopPotions++;
+				}
+				string shopAttrExtra = chosenShopAttrExtra;
+				MacroTraceRecorder.RecordDecision("P2", "shop_purchase", new string[1] { text2 }, text2, "macro_rl", shopAttrExtra);
+				LearnedValueStore.RecordRunMacroDecision("shop", text2, floor);
+				GD.Print(string.Format("[AiTeammate][Shop] shop-resolved owner=P2 item={0} score={1:F1} gold-after={2} source=native_rl", text2, num7, p2.Gold));
+			}
+			return num > 0;
+		}
+
+		public static bool TryAutoShopP2(Player p2, object explicitInventory = null)
+		{
+			try
+			{
+				if (p2 == null || (!AutoShopEnabled && !ShopCardRemovalEnabled) || p2.Gold < 25)
+				{
+					return false;
+				}
+				object obj = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+				object obj2 = null;
+				if (obj != null)
+				{
+					PropertyInfo property = obj.GetType().GetProperty("CurrentRoom", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+					obj2 = ((property != null) ? property.GetValue(obj, null) : null);
+				}
+				if (explicitInventory == null && (obj2 == null || obj2.GetType().Name.IndexOf("MerchantRoom", StringComparison.OrdinalIgnoreCase) < 0))
+				{
+					return false;
+				}
+				string text = "";
+				try
+				{
+					if (obj2 != null)
+					{
+						PropertyInfo property2 = obj2.GetType().GetProperty("Id");
+						if (property2 != null)
+						{
+							object value = property2.GetValue(obj2, null);
+							if (value != null)
+							{
+								text = value.ToString();
+							}
+						}
+					}
+				}
+				catch
+				{
+				}
+				if (string.IsNullOrEmpty(text))
+				{
+					text = RuntimeHelpers.GetHashCode((obj2 != null) ? obj2 : p2).ToString();
+				}
+				object obj4 = explicitInventory;
+				if (obj4 == null && obj2 != null)
+				{
+					obj4 = GetOrCreateP2MerchantInventory(obj2, p2, text);
+				}
+				if (obj4 == null && obj2 != null)
+				{
+					PropertyInfo property3 = obj2.GetType().GetProperty("Inventories", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+					IEnumerable enumerable = ((property3 != null) ? (property3.GetValue(obj2, null) as IEnumerable) : null);
+					if (enumerable != null)
+					{
+						foreach (object item2 in enumerable)
+						{
+							object member = GetMember(item2, "Player");
+							if (member is Player && ((Player)member).NetId == p2.NetId)
+							{
+								obj4 = item2;
+								break;
+							}
+						}
+					}
+				}
+				if (obj4 == null)
+				{
+					return false;
+				}
+				string text2 = CurrentRunGeneration();
+				string item = text2 + "|room=" + text + "|p" + p2.NetId + "|tryautoshop";
+				if (HandledShopVisits.Contains(item))
+				{
+					return false;
+				}
+				HandledShopVisits.Add(item);
+				int gold = p2.Gold;
+				GD.Print(string.Format("[AiTeammate][Flow] shop-offer owner=P{0} gold-before={1}", p2.NetId, gold));
+				int num = Math.Min(150, Math.Max(0, gold) * 35 / 100);
+				List<P2ShopPlanItem> list = null;
+				string text3 = null;
+				if (TurnCoordinator.IsPureNativeMode())
+				{
+					text3 = "pure-native-mode";
+				}
+				else
+				{
+					try
+					{
+						list = ComputeP2ShopPlan(p2, obj4);
+					}
+					catch (Exception ex)
+					{
+						text3 = ex.Message;
+					}
+				}
+				if (list == null)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] shop-native-rl reason={0}", text3 ?? "no-plan"));
+					if (ExecuteP2NativeShopLoop(p2, obj4, text))
+					{
+						return true;
+					}
+				}
+				Player player;
+				if (list != null)
+				{
+					player = GetPlayer1();
+					int boughtCount;
+					int spentGold;
+					ExecuteShopPlanLoop(player, p2, null, obj4, list, InvokePurchase, HasRelicById, text2, text, out boughtCount, out spentGold);
+					if (boughtCount > 0)
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] shop-purchase-summary bought={0} spent={1} gold-after={2} reason=core", boughtCount, spentGold, p2.Gold));
+						return true;
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] shop-purchase-summary bought=0 reason=core-no-positive-net reserve={0}", num));
+					return false;
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] shop-core-fallback reason={0}", text3 ?? "no-plan"));
+				bool result = false;
+				int num2 = 0;
+				int num3 = 0;
+				player = GetPlayer1();
+				foreach (object item3 in EnumerateEntries(obj4))
+				{
+					string name = item3.GetType().Name;
+					int num4 = ReadInt(item3, "Cost", int.MaxValue);
+					if (name.IndexOf("Removal", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item3, "IsStocked", true) && !ReadBool(item3, "Used", false) && p2.Gold - num4 >= 25 && InvokePurchase(item3, obj4))
+					{
+						result = true;
+						num2++;
+						num3 += num4;
+						GD.Print("[AiTeammate][Flow] shop-resolved kind=shop-removal gold-after=" + p2.Gold);
+						break;
+					}
+				}
+				foreach (object item4 in EnumerateEntries(obj4))
+				{
+					string name = item4.GetType().Name;
+					int num4 = ReadInt(item4, "Cost", int.MaxValue);
+					if (name.IndexOf("Relic", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item4, "IsStocked", true) && p2.Gold - num4 >= 25)
+					{
+						object member2 = GetMember(item4, "Model");
+						if (member2 == null || !IsShopRelicSafeForBackgroundPurchase(member2 as RelicModel))
+						{
+							GD.Print("[AiTeammate][Flow] shop-core-fallback skip unsafe-shop-relic");
+							continue;
+						}
+						object obj5 = ((member2 != null) ? GetMember(member2, "Id") : null);
+						string text4 = ((obj5 != null) ? obj5.ToString() : null);
+						if ((string.IsNullOrEmpty(text4) || (!HasRelicById(player, text4) && !HasRelicById(p2, text4))) && InvokePurchase(item4, obj4))
+						{
+							result = true;
+							num2++;
+							num3 += num4;
+							GD.Print("[AiTeammate][Flow] shop-resolved kind=relic gold-after=" + p2.Gold);
+							break;
+						}
+					}
+				}
+				foreach (object item5 in EnumerateEntries(obj4))
+				{
+					string name = item5.GetType().Name;
+					int num4 = ReadInt(item5, "Cost", int.MaxValue);
+					if (name.IndexOf("CardEntry", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item5, "IsStocked", true) && p2.Gold - num4 >= 25 && InvokePurchase(item5, obj4))
+					{
+						result = true;
+						num2++;
+						num3 += num4;
+						GD.Print("[AiTeammate][Flow] shop-resolved kind=card gold-after=" + p2.Gold);
+						break;
+					}
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] shop-purchase-summary bought={0} spent={1} gold-after={2} reason=fallback", num2, num3, p2.Gold));
+				return result;
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Flow] shop fail-open: " + ex2);
+				return false;
+			}
+		}
+
+		public static object GetMember(object o, string n)
+		{
+			if (o == null)
+			{
+				return null;
+			}
+			PropertyInfo property = o.GetType().GetProperty(n, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			if (property != null)
+			{
+				try
+				{
+					return property.GetValue(o, null);
+				}
+				catch
+				{
+				}
+			}
+			FieldInfo field = o.GetType().GetField(n, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			if (field != null)
+			{
+				try
+				{
+					return field.GetValue(o);
+				}
+				catch
+				{
+				}
+			}
+			return null;
+		}
+
+		public static int ReadInt(object o, string n, int d)
+		{
+			try
+			{
+				return Convert.ToInt32(GetMember(o, n));
+			}
+			catch
+			{
+				return d;
+			}
+		}
+
+		public static bool ReadBool(object o, string n, bool d)
+		{
+			try
+			{
+				return Convert.ToBoolean(GetMember(o, n));
+			}
+			catch
+			{
+				return d;
+			}
+		}
+
+		public static IEnumerable<object> EnumerateEntries(object inv)
+		{
+			if (inv == null)
+			{
+				yield break;
+			}
+			PropertyInfo remProp = inv.GetType().GetProperty("CardRemovalEntry", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			if (remProp != null)
+			{
+				object rem = null;
+				try
+				{
+					rem = remProp.GetValue(inv, null);
+				}
+				catch
+				{
+				}
+				if (rem != null)
+				{
+					yield return rem;
+				}
+			}
+			try
+			{
+				PropertyInfo[] properties = inv.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				foreach (PropertyInfo p in properties)
+				{
+					if (!typeof(IEnumerable).IsAssignableFrom(p.PropertyType) || p.PropertyType == typeof(string))
+					{
+						continue;
+					}
+					IEnumerable e = null;
+					try
+					{
+						e = p.GetValue(inv, null) as IEnumerable;
+					}
+					catch
+					{
+					}
+					if (e == null)
+					{
+						continue;
+					}
+					foreach (object x in e)
+					{
+						if (x != null && x.GetType().Name.IndexOf("Merchant", StringComparison.OrdinalIgnoreCase) >= 0)
+						{
+							yield return x;
+						}
+					}
+				}
+			}
+			finally
+			{
+			}
+		}
+
+		private static MethodInfo FindPurchaseMethod(Type entryType, string methodName)
+		{
+			if (entryType == null || string.IsNullOrEmpty(methodName))
+			{
+				return null;
+			}
+			MethodInfo result = null;
+			int num = -1;
+			MethodInfo[] methods = entryType.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			foreach (MethodInfo methodInfo in methods)
+			{
+				if (string.Equals(methodInfo.Name, methodName, StringComparison.Ordinal))
+				{
+					int num2 = methodInfo.GetParameters().Length;
+					if (num2 > num)
+					{
+						num = num2;
+						result = methodInfo;
+					}
+				}
+			}
+			return result;
+		}
+
+		public static async Task<bool> TryPurchaseEntryAsync(MerchantEntry entry, MerchantInventory inventory, bool ignoreCost, bool cancelable = false)
+		{
+			if (entry == null || inventory == null)
+			{
+				return false;
+			}
+			try
+			{
+				MerchantCardRemovalEntry removal = entry as MerchantCardRemovalEntry;
+				if (removal != null && !cancelable)
+				{
+					try
+					{
+						removal.SetPurchaseUncancelable();
+					}
+					catch
+					{
+					}
+				}
+				MethodInfo i = FindPurchaseMethod(entry.GetType(), "OnTryPurchaseUnsynchronized") ?? FindPurchaseMethod(entry.GetType(), "OnTryPurchaseWrapper") ?? FindPurchaseMethod(entry.GetType(), "OnTryPurchaseInternal") ?? FindPurchaseMethod(entry.GetType(), "OnTryPurchase");
+				if (i != null)
+				{
+					ParameterInfo[] ps = i.GetParameters();
+					object[] args = new object[ps.Length];
+					int boolIdx = 0;
+					for (int j = 0; j < ps.Length; j++)
+					{
+						if (ps[j].ParameterType == typeof(bool))
+						{
+							args[j] = ((boolIdx == 0) ? ignoreCost : cancelable);
+							boolIdx++;
+						}
+						else if (ps[j].ParameterType.IsAssignableFrom(inventory.GetType()))
+						{
+							args[j] = inventory;
+						}
+						else
+						{
+							args[j] = null;
+						}
+					}
+					object res = i.Invoke(entry, args);
+					Task<bool> tb = res as Task<bool>;
+					if (tb != null)
+					{
+						return await tb;
+					}
+					Task t = res as Task;
+					if (t != null)
+					{
+						await t;
+						return true;
+					}
+					if (res is bool)
+					{
+						return (bool)res;
+					}
+					return false;
+				}
+				return await entry.OnTryPurchaseUnsynchronized(inventory, ignoreCost);
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] TryPurchaseEntryAsync exception: " + ex);
+				return false;
+			}
+		}
+
+		public static bool InvokePurchase(object e, object inv, bool wrapper = true)
+		{
+			try
+			{
+				if (e == null)
+				{
+					return false;
+				}
+				Type type = e.GetType();
+				MethodInfo methodInfo = FindPurchaseMethod(type, "OnTryPurchaseUnsynchronized");
+				if (methodInfo == null)
+				{
+					methodInfo = FindPurchaseMethod(type, "OnTryPurchaseWrapper");
+				}
+				if (methodInfo == null)
+				{
+					methodInfo = FindPurchaseMethod(type, "OnTryPurchaseInternal");
+				}
+				if (methodInfo == null)
+				{
+					methodInfo = FindPurchaseMethod(type, "OnTryPurchase");
+				}
+				if (methodInfo == null)
+				{
+					return false;
+				}
+				ParameterInfo[] parameters = methodInfo.GetParameters();
+				object[] array = new object[parameters.Length];
+				for (int i = 0; i < parameters.Length; i++)
+				{
+					if (parameters[i].ParameterType == typeof(bool))
+					{
+						array[i] = false;
+					}
+					else if (inv != null && parameters[i].ParameterType.IsAssignableFrom(inv.GetType()))
+					{
+						array[i] = inv;
+					}
+					else
+					{
+						array[i] = null;
+					}
+				}
+				object obj = methodInfo.Invoke(e, array);
+				Task<bool> task = obj as Task<bool>;
+				if (task != null)
+				{
+					return task.GetAwaiter().GetResult();
+				}
+				Task task2 = obj as Task;
+				if (task2 != null)
+				{
+					task2.GetAwaiter().GetResult();
+					return true;
+				}
+				return true;
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] shop purchase fail-open: " + ex.Message);
+				return false;
+			}
+		}
+
+		public static bool EvaluateShopRemoval(Player p2, out CardModel cardToRemove, out string source)
+		{
+			cardToRemove = null;
+			source = "fallback";
+			if (p2 == null || p2.Deck == null || p2.Deck.Cards == null)
+			{
+				return false;
+			}
+			if (!ShopCardRemovalEnabled)
+			{
+				return false;
+			}
+			if (p2.Gold < 150 || p2.Deck.Cards.Count < 20 || HasPurchasedShopRemovalThisRoom)
+			{
+				return false;
+			}
+			foreach (CardModel card in p2.Deck.Cards)
+			{
+				string text = card.Id.ToString().ToLowerInvariant();
+				if (text.Contains("strike"))
+				{
+					cardToRemove = card;
+					break;
+				}
+			}
+			if (cardToRemove != null)
+			{
+				source = "fallback";
+				return true;
+			}
+			return false;
+		}
+
+		public static async void TryAutoClaimP2Rewards(NRewardsScreen screen)
+		{
+			try
+			{
+				if (screen == null || !screen.IsInsideTree())
+				{
+					return;
+				}
+				if (!TurnCoordinator.CheckAndRecoverRunIdentity("TryAutoClaimP2Rewards"))
+				{
+					GD.Print("[AiTeammate][Flow] p2-reward-claim-blocked reason=identity-drift-recovering-to-p1");
+					return;
+				}
+				Player p2 = GetPlayer2();
+				if (p2 == null)
+				{
+					return;
+				}
+				FieldInfo btnField = AccessTools.Field(typeof(NRewardsScreen), "_rewardButtons");
+				IList buttons = ((btnField != null) ? (btnField.GetValue(screen) as IList) : null);
+				if (buttons == null || buttons.Count == 0)
+				{
+					return;
+				}
+				List<object> p2Buttons = new List<object>();
+				List<string> p2Fingerprints = new List<string>();
+				for (int j = 0; j < buttons.Count; j++)
+				{
+					object obj = buttons[j];
+					if (obj == null)
+					{
+						continue;
+					}
+					PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), "Reward");
+					object obj2 = ((propertyInfo != null) ? propertyInfo.GetValue(obj, null) : null);
+					if (obj2 == null)
+					{
+						continue;
+					}
+					CardReward cardReward = obj2 as CardReward;
+					if (cardReward != null)
+					{
+						RewardBackendFlow.EnqueuePendingCardReward(cardReward);
+						if (!AutoCardRewardEnabled)
+						{
+							continue;
+						}
+					}
+					PropertyInfo propertyInfo2 = AccessTools.Property(obj2.GetType(), "Player");
+					Player player = ((propertyInfo2 != null) ? (propertyInfo2.GetValue(obj2, null) as Player) : null);
+					if (player != null && player.NetId == p2.NetId)
+					{
+						p2Buttons.Add(obj);
+						NRewardButton nRewardButton = obj as NRewardButton;
+						if (nRewardButton != null && obj2 is PotionReward)
+						{
+							FormatP2PotionRewardButton(nRewardButton);
+						}
+						p2Fingerprints.Add(RewardFingerprint(obj2) + " instance=" + RuntimeHelpers.GetHashCode(obj2));
+					}
+				}
+				if (p2Buttons.Count <= 0)
+				{
+					return;
+				}
+				int potionButtonCount = 0;
+				for (int j = 0; j < p2Buttons.Count; j++)
+				{
+					if (GetMember(p2Buttons[j], "Reward") is PotionReward)
+					{
+						potionButtonCount++;
+					}
+				}
+				if (potionButtonCount > 0 && potionButtonCount < p2Buttons.Count)
+				{
+					List<object> list = new List<object>(p2Buttons.Count);
+					List<string> list2 = new List<string>(p2Fingerprints.Count);
+					for (int j = 0; j < p2Buttons.Count; j++)
+					{
+						if (!(GetMember(p2Buttons[j], "Reward") is PotionReward))
+						{
+							list.Add(p2Buttons[j]);
+							list2.Add(p2Fingerprints[j]);
+						}
+					}
+					for (int j = 0; j < p2Buttons.Count; j++)
+					{
+						if (GetMember(p2Buttons[j], "Reward") is PotionReward)
+						{
+							list.Add(p2Buttons[j]);
+							list2.Add(p2Fingerprints[j]);
+						}
+					}
+					p2Buttons = list;
+					p2Fingerprints = list2;
+					GD.Print(string.Format("[AiTeammate][Flow] reward-claim-order potions-last reordered=True total={0} potions={1}", p2Buttons.Count, potionButtonCount));
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] Auto-claiming {0} P2 rewards serially (native backend)...", p2Buttons.Count));
+				for (int i = 0; i < p2Buttons.Count; i++)
+				{
+					object b = p2Buttons[i];
+					if (!AutopilotFuse.TryBeginOffer("reward-claim", p2Fingerprints[i]))
+					{
+						GD.Print("[AiTeammate][Flow] TryAutoClaimP2Rewards blocked by fuse: " + p2Fingerprints[i]);
+						continue;
+					}
+					object reward = GetMember(b, "Reward");
+					MethodInfo onRelease = AccessTools.Method(b.GetType(), "OnRelease");
+					if (onRelease == null)
+					{
+						GD.PrintErr("[AiTeammate][Flow] reward-claim-paused reason=OnRelease-unavailable fingerprint=" + p2Fingerprints[i]);
+						continue;
+					}
+					PotionReward p2PotReward = reward as PotionReward;
+					if (p2PotReward != null)
+					{
+						ulong p2NetId = TurnCoordinator.GetPlayer2NetId();
+						ulong rewardOwner = ((p2PotReward.Player != null) ? p2PotReward.Player.NetId : 0);
+						if (p2PotReward.Player == null || rewardOwner != p2NetId)
+						{
+							GD.PrintErr(string.Format("[AiTeammate][Flow] potion-reward-owner-mismatch-blocked rewardOwner={0} expected={1}", rewardOwner, p2NetId));
+							continue;
+						}
+						EnsureP1PotionUiBound("before-p2-potion-claim");
+						int slotCount = p2.MaxPotionCount;
+						int occupiedCount = 0;
+						if (p2.PotionSlots != null)
+						{
+							slotCount = p2.PotionSlots.Count;
+							for (int k = 0; k < p2.PotionSlots.Count; k++)
+							{
+								if (p2.PotionSlots[k] != null)
+								{
+									occupiedCount++;
+								}
+							}
+						}
+						else if (p2.Potions != null)
+						{
+							foreach (PotionModel potion in p2.Potions)
+							{
+								if (potion != null)
+								{
+									occupiedCount++;
+								}
+							}
+						}
+						int openSlot = Math.Max(0, slotCount - occupiedCount);
+						string occupiedIds = ((p2.PotionSlots != null) ? string.Join(",", from p in p2.PotionSlots
+							where p != null
+							select (p.Id != null) ? p.Id.ToString() : "unknown") : "");
+						string potId = ((p2PotReward.Potion != null && p2PotReward.Potion.Id != null) ? p2PotReward.Potion.Id.ToString() : "unknown");
+						GD.Print(string.Format("[AiTeammate][Flow] potion-slots owner=P2 slot-count={0} occupied-count={1} open-slot={2}", slotCount, occupiedCount, openSlot));
+						GD.Print(string.Format("[AiTeammate][Flow] potion-reward-offer owner=P2 potion={0} open-slot={1}", potId, openSlot));
+						GD.Print(string.Format("[AiTeammate][Flow] potion-reward-inventory-check rewardOwner=P2 ids=[{0}] open={1} slot-count={2} newPotion={3}", occupiedIds, openSlot, slotCount, potId));
+						GD.Print(string.Format("[AiTeammate][Flow] potion-reward-route owner=P2 rewardPotion={0} visiblePotionOwner=P1 p2PotionIds=[{1}] p2Open={2}", potId, occupiedIds, openSlot));
+						await TryExecuteP2PotionReplacement(p2PotReward, b as NRewardButton);
+						EnsureP1PotionUiBound("after-p2-potion-replacement");
+						AutopilotFuse.MarkResolved("reward-claim", p2Fingerprints[i]);
+						lock (RewardGateSync)
+						{
+							if (reward != null)
+							{
+								RewardSelectionWaiters.Remove(reward);
+							}
+						}
+						continue;
+					}
+					CardReward p2CardReward = reward as CardReward;
+					if (p2CardReward != null)
+					{
+						if (!AutoCardRewardEnabled)
+						{
+							GD.Print("[AiTeammate][Flow] p2-card-reward-auto-disabled native-manual=true");
+							continue;
+						}
+						string rSrc = RewardBackendFlow.DetermineRewardSource(p2CardReward);
+						bool claimedCard = await RewardBackendFlow.ClaimP2CardRewardBackend(p2CardReward, b as NRewardButton, rSrc);
+						AutopilotFuse.MarkResolved("reward-claim", p2Fingerprints[i]);
+						lock (RewardGateSync)
+						{
+							if (reward != null)
+							{
+								RewardSelectionWaiters.Remove(reward);
+							}
+						}
+						if (!claimedCard)
+						{
+							GD.PrintErr("[AiTeammate][Flow] reward-claim-paused reason=card-backend-claim-failed fingerprint=" + p2Fingerprints[i]);
+							break;
+						}
+						continue;
+					}
+					try
+					{
+						Task<bool> completed = WaitForRewardSelection(reward);
+						GD.Print("[AiTeammate][Flow] reward-selection-start owner=P2 type=" + ((reward != null) ? reward.GetType().Name : "unknown") + " fingerprint=" + p2Fingerprints[i]);
+						onRelease.Invoke(b, null);
+						if (!(await completed))
+						{
+							if (p2PotReward != null)
+							{
+								string arg = ((p2PotReward.Potion != null && p2PotReward.Potion.Id != null) ? p2PotReward.Potion.Id.ToString() : "unknown");
+								GD.PrintErr(string.Format("[AiTeammate][Flow] potion-reward-failed reason=procure-rejected owner=P2 potion={0}", arg));
+							}
+							GD.PrintErr("[AiTeammate][Flow] reward-claim-paused reason=backend-not-confirmed fingerprint=" + p2Fingerprints[i]);
+							break;
+						}
+						if (p2PotReward != null)
+						{
+							bool flag = p2.PotionSlots != null && p2.PotionSlots.Any((PotionModel p) => p != null && (p == p2PotReward.Potion || (p.Id != null && p2PotReward.Potion != null && p.Id.Equals(p2PotReward.Potion.Id))));
+							string arg = ((p2PotReward.Potion != null && p2PotReward.Potion.Id != null) ? p2PotReward.Potion.Id.ToString() : "unknown");
+							if (flag)
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] potion-reward-applied owner=P2 inventoryConfirmed=true potion={0}", arg));
+								TryAutoDrinkFreeSlotPotions(p2, "potion-reward-claim");
+								GD.Print(string.Format("[AiTeammate][Flow] p2-potion-claim-terminal owner=P2 potion={0} state=claimed inventoryConfirmed=true", arg));
+							}
+							EnsureP1PotionUiBound("after-p2-potion-claim");
+						}
+						AutopilotFuse.MarkResolved("reward-claim", p2Fingerprints[i]);
+					}
+					catch (Exception ex)
+					{
+						GD.PrintErr("[AiTeammate][Flow] reward button invoke/wait failed: " + ex);
+						break;
+					}
+				}
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Flow] TryAutoClaimP2Rewards exception: " + ex2);
+			}
+			finally
+			{
+				try
+				{
+					if (TurnCoordinator.IsInEventRoom() || !TurnCoordinator.IsInCombat())
+					{
+						ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+						ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+						if (player1NetId != 0 && num != player1NetId)
+						{
+							TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:event-rewards-claimed", false);
+							GD.Print("[AiTeammate][Flow] Restored control to P1 after claiming P2 rewards (source=event-rewards-claimed)");
+						}
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static string RewardFingerprint(object reward)
+		{
+			try
+			{
+				string name = reward.GetType().Name;
+				CardReward cardReward = reward as CardReward;
+				if (cardReward != null && cardReward.Cards != null)
+				{
+					List<string> list = new List<string>();
+					foreach (CardModel card in cardReward.Cards)
+					{
+						if (card != null)
+						{
+							list.Add(card.Id.ToString());
+						}
+					}
+					return name + ":" + string.Join(",", list.ToArray());
+				}
+				string[] array = new string[6] { "Amount", "Gold", "GoldAmount", "Potion", "PotionId", "Relic" };
+				for (int i = 0; i < array.Length; i++)
+				{
+					PropertyInfo propertyInfo = AccessTools.Property(reward.GetType(), array[i]);
+					if (propertyInfo != null)
+					{
+						object value = propertyInfo.GetValue(reward, null);
+						if (value != null)
+						{
+							return name + ":" + value;
+						}
+					}
+				}
+				return name;
+			}
+			catch
+			{
+				return (reward != null) ? reward.GetType().Name : "unknown";
+			}
+		}
+
+		private static Node FindSceneNodeRecursive(Node root, Type targetType)
+		{
+			if (root == null)
+			{
+				return null;
+			}
+			if (targetType.IsInstanceOfType(root))
+			{
+				return root;
+			}
+			int childCount = root.GetChildCount();
+			for (int i = 0; i < childCount; i++)
+			{
+				Node child = root.GetChild(i);
+				Node node = FindSceneNodeRecursive(child, targetType);
+				if (node != null)
+				{
+					return node;
+				}
+			}
+			return null;
+		}
+
+		public static Node FindSceneNodeOfType(Type targetType)
+		{
+			try
+			{
+				SceneTree sceneTree = Engine.GetMainLoop() as SceneTree;
+				if (sceneTree == null || sceneTree.Root == null)
+				{
+					return null;
+				}
+				return FindSceneNodeRecursive(sceneTree.Root, targetType);
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		public static void ResolveOrClearP2ChoiceOverlays(string source)
+		{
+			try
+			{
+				Player player = GetPlayer2();
+				if (player == null)
+				{
+					return;
+				}
+				int num = 0;
+				Node node = FindSceneNodeOfType(typeof(NRewardsScreen));
+				NRewardsScreen nRewardsScreen = node as NRewardsScreen;
+				if (nRewardsScreen != null && nRewardsScreen.IsInsideTree())
+				{
+					FieldInfo fieldInfo = AccessTools.Field(typeof(NRewardsScreen), "_rewardButtons");
+					IList list = ((fieldInfo != null) ? (fieldInfo.GetValue(nRewardsScreen) as IList) : null);
+					if (list != null)
+					{
+						MethodInfo methodInfo = AccessTools.Method(typeof(NRewardsScreen), "RewardSkippedFrom");
+						for (int i = 0; i < list.Count; i++)
+						{
+							object obj = list[i];
+							if (obj == null)
+							{
+								continue;
+							}
+							PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), "Reward");
+							object obj2 = ((propertyInfo != null) ? propertyInfo.GetValue(obj, null) : null);
+							if (obj2 == null)
+							{
+								continue;
+							}
+							PropertyInfo propertyInfo2 = AccessTools.Property(obj2.GetType(), "Player");
+							Player player2 = ((propertyInfo2 != null) ? (propertyInfo2.GetValue(obj2, null) as Player) : null);
+							if (player2 == null || player2.NetId != player.NetId)
+							{
+								continue;
+							}
+							Control control = obj as Control;
+							if (methodInfo != null && control != null)
+							{
+								try
+								{
+									methodInfo.Invoke(nRewardsScreen, new object[1] { control });
+									num++;
+									GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip source=" + source + " action=reward-skip");
+								}
+								catch (Exception ex)
+								{
+									GD.PrintErr("[AiTeammate][Flow] reward-skip invoke failed: " + ex.Message);
+								}
+							}
+						}
+					}
+				}
+				if (ActiveCardRewardPlayerId != 0)
+				{
+					ActiveCardRewardPlayerId = 0uL;
+					num++;
+				}
+				if (PendingP2RewardOptions != null)
+				{
+					PendingP2RewardOptions = null;
+					num++;
+				}
+				ActiveCardRewardCircuitOpen = false;
+				if (num > 0)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-overlay-cleared source={0} actions={1}", source, num));
+				}
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Flow] ResolveOrClearP2ChoiceOverlays exception: " + ex2);
+			}
+		}
+
+		public static string GetRestOptionSemantic(object opt)
+		{
+			if (opt == null)
+			{
+				return "unknown";
+			}
+			return GetRestOptionSemanticByName(opt.GetType().Name, SafeOptionId(opt));
+		}
+
+		public static string GetRestOptionSemanticByName(string typeName, string optionId)
+		{
+			string text = "unknown";
+			if (!string.IsNullOrEmpty(typeName))
+			{
+				text = RestSiteDecisionEvaluator.NormalizeKind(typeName);
+				if (text == "unknown")
+				{
+					if (typeName.IndexOf("TokeRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "toke";
+					}
+					else if (typeName.IndexOf("RecallRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "recall";
+					}
+					else if (typeName.IndexOf("DigRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "dig";
+					}
+					else if (typeName.IndexOf("LiftRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "lift";
+					}
+					else if (typeName.IndexOf("CookRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "cook";
+					}
+					else if (typeName.IndexOf("HatchRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "hatch";
+					}
+					else if (typeName.IndexOf("EvolveRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "evolve";
+					}
+					else if (typeName.IndexOf("KindleRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "kindle";
+					}
+					else if (typeName.IndexOf("CloneRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "clone";
+					}
+					else if (typeName.IndexOf("RestoreRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "restore";
+					}
+					else if (typeName.IndexOf("MendRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "mend";
+					}
+					else if (typeName.IndexOf("SmithRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "smith";
+					}
+					else if (typeName.IndexOf("HealRestSiteOption", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						text = "heal";
+					}
+				}
+			}
+			if (text != "unknown")
+			{
+				return text;
+			}
+			if (!string.IsNullOrEmpty(optionId))
+			{
+				string text2 = RestSiteDecisionEvaluator.NormalizeKindFromOptionId(optionId);
+				if (text2 != "unknown")
+				{
+					return text2;
+				}
+			}
+			return "unknown";
+		}
+
+		private static string SafeOptionId(object opt)
+		{
+			try
+			{
+				if (opt == null)
+				{
+					return null;
+				}
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "OptionId");
+				if (propertyInfo == null)
+				{
+					return null;
+				}
+				object value = propertyInfo.GetValue(opt, null);
+				return (value == null) ? null : value.ToString();
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		private static bool SafeStrategistAvailable()
+		{
+			try
+			{
+				return FindLiveSpireStrategistAssembly() != null;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static void RestProbe(string siteKey, bool available, int nativeOptions, string semantic)
+		{
+			try
+			{
+				if (!(_restProbeKey == siteKey))
+				{
+					_restProbeKey = siteKey;
+					GD.Print("[AiTeammate][Flow] rest-strategist-probe siteKey=" + siteKey + " available=" + available + " nativeOptions=" + nativeOptions + " semantic=" + semantic);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static void RestProbeSkipped(string siteKey, string reason)
+		{
+			try
+			{
+				if (!(_restSkipKey == siteKey))
+				{
+					_restSkipKey = siteKey;
+					GD.Print("[AiTeammate][Flow] rest-strategist-skipped siteKey=" + siteKey + " reason=" + reason);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static void RestProbeResult(string siteKey, string decision, string reason)
+		{
+			try
+			{
+				if (!(_restResultKey == siteKey))
+				{
+					_restResultKey = siteKey;
+					GD.Print("[AiTeammate][Flow] rest-strategist-result siteKey=" + siteKey + " decision=" + decision + " reason=" + reason);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static object FindRestSiteForOption(object synchronizer, object option)
+		{
+			try
+			{
+				if (synchronizer == null || option == null)
+				{
+					return null;
+				}
+				FieldInfo fieldInfo = AccessTools.Field(synchronizer.GetType(), "_restSites");
+				IList list = ((fieldInfo != null) ? (fieldInfo.GetValue(synchronizer) as IList) : null);
+				if (list == null)
+				{
+					return null;
+				}
+				foreach (object item in list)
+				{
+					if (item != null)
+					{
+						FieldInfo fieldInfo2 = AccessTools.Field(item.GetType(), "options");
+						IList list2 = ((fieldInfo2 != null) ? (fieldInfo2.GetValue(item) as IList) : null);
+						if (list2 != null && list2.Contains(option))
+						{
+							return item;
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		private static object ReadRestSiteCompletionSource(object restSite)
+		{
+			try
+			{
+				if (restSite == null)
+				{
+					return null;
+				}
+				FieldInfo fieldInfo = AccessTools.Field(restSite.GetType(), "completionTaskSource");
+				return (fieldInfo != null) ? fieldInfo.GetValue(restSite) : null;
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		private static bool RestSiteCompletionDone(object completionSource)
+		{
+			try
+			{
+				Task task = completionSource as Task;
+				return task != null && task.IsCompleted;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static void ForceCompleteRestSite(object restSite, string reason)
+		{
+			try
+			{
+				object obj = ReadRestSiteCompletionSource(restSite);
+				if (obj == null || RestSiteCompletionDone(obj))
+				{
+					return;
+				}
+				MethodInfo method = obj.GetType().GetMethod("TrySetResult", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+				if (method != null)
+				{
+					method.Invoke(obj, null);
+				}
+				else
+				{
+					MethodInfo method2 = obj.GetType().GetMethod("SetResult", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+					if (method2 != null)
+					{
+						method2.Invoke(obj, null);
+					}
+				}
+				GD.PrintErr("[AiTeammate][Flow] rest-completion-rescued reason=" + reason + " (forced PlayerRestSite.completionTaskSource; P1 map transition unblocked)");
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] rest-completion-rescue-failed reason=" + reason + " ex=" + ex.Message);
+			}
+		}
+
+		private static async Task ObserveRestSiteChoiceAsync(Task task, object restSite, string siteKey, bool aiDriven)
+		{
+			if (task == null)
+			{
+				return;
+			}
+			try
+			{
+				await task.ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] rest-choice-task-faulted siteKey=" + siteKey + " ex=" + ex);
+				if (RestSiteCompletionSafety.ShouldForceComplete(RestSiteCompletionDone(ReadRestSiteCompletionSource(restSite)), aiDriven, true, false))
+				{
+					ForceCompleteRestSite(restSite, "choose-option-fault");
+				}
+			}
+		}
+
+		private static async Task RescueRestSiteChoiceAsync(Task task, object restSite, string siteKey, bool aiDriven, int timeoutMs)
+		{
+			if (task == null || task.IsCompleted)
+			{
+				return;
+			}
+			try
+			{
+				if (!object.ReferenceEquals(await Task.WhenAny(task, Task.Delay(timeoutMs)).ConfigureAwait(false), task))
+				{
+					GD.PrintErr("[AiTeammate][Flow] rest-choice-task-timeout siteKey=" + siteKey + " ms=" + timeoutMs);
+					if (RestSiteCompletionSafety.ShouldForceComplete(RestSiteCompletionDone(ReadRestSiteCompletionSource(restSite)), aiDriven, false, true))
+					{
+						ForceCompleteRestSite(restSite, "choose-option-timeout");
+					}
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static bool ResolveP2RestSite(object synchronizer, Player p2)
+		{
+			try
+			{
+				if (synchronizer == null || p2 == null)
+				{
+					return false;
+				}
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return false;
+				}
+				IRunState runState = GetRunState();
+				int num = ((runState != null) ? runState.TotalFloor : 0);
+				string text = CurrentRunGeneration();
+				string text2 = text + "|floor=" + num + "|p" + p2.NetId;
+				if (ResolvedRestSiteKeys.Contains(text2))
+				{
+					RestProbeSkipped(text2, "already-resolved");
+					return true;
+				}
+				MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "GetOptionsForPlayer", new Type[1] { typeof(Player) });
+				try
+				{
+					FieldInfo fieldInfo = AccessTools.Field(synchronizer.GetType(), "_restSites");
+					IList list = ((fieldInfo != null) ? (fieldInfo.GetValue(synchronizer) as IList) : null);
+					if (list == null || list.Count == 0)
+					{
+						return false;
+					}
+					int num2 = -1;
+					PropertyInfo propertyInfo = AccessTools.Property(typeof(Player), "Index") ?? AccessTools.Property(typeof(Player), "PlayerIndex");
+					if (propertyInfo != null)
+					{
+						object value = propertyInfo.GetValue(p2, null);
+						if (value is int)
+						{
+							num2 = (int)value;
+						}
+					}
+					if (num2 >= 0 && num2 >= list.Count)
+					{
+						return false;
+					}
+				}
+				catch
+				{
+				}
+				IList list2 = null;
+				try
+				{
+					list2 = ((methodInfo != null) ? (methodInfo.Invoke(synchronizer, new object[1] { p2 }) as IList) : null);
+				}
+				catch (TargetInvocationException ex)
+				{
+					if (ex.InnerException is ArgumentOutOfRangeException || ex.InnerException is IndexOutOfRangeException)
+					{
+						return false;
+					}
+					return false;
+				}
+				catch (Exception)
+				{
+					return false;
+				}
+				if (list2 == null || list2.Count == 0)
+				{
+					return false;
+				}
+				int num3 = ((p2.Creature == null) ? 1 : Math.Max(1, p2.Creature.MaxHp));
+				int num4 = ((p2.Creature != null) ? p2.Creature.CurrentHp : 0);
+				double num5 = (double)num4 / (double)num3;
+				bool flag = num5 <= 0.42;
+				bool flag2 = false;
+				if (p2.Deck != null && p2.Deck.Cards != null)
+				{
+					for (int i = 0; i < p2.Deck.Cards.Count; i++)
+					{
+						CardModel cardModel = p2.Deck.Cards[i];
+						if (cardModel != null && cardModel.IsUpgradable)
+						{
+							flag2 = true;
+							break;
+						}
+					}
+				}
+				string text3 = (flag ? "heal" : (flag2 ? "smith" : "heal"));
+				if (!flag && !flag2)
+				{
+					GD.Print("[AiTeammate][Flow] rest-fallback: no upgradable cards in deck, changing smith to heal");
+				}
+				string fingerprint = string.Format("rest:{0}:{1}:{2}:{3}", num, p2.NetId, num4, text3);
+				if (!AutopilotFuse.TryBeginOffer("rest", fingerprint))
+				{
+					GD.Print("[AiTeammate][Flow] rest circuit-open: fail-open to manual selection");
+					return false;
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=rest owner=P{0} hp={1}/{2} ratio={3:F2} action={4} options={5}", p2.NetId, num4, num3, num5, text3, list2.Count));
+				int num6 = -1;
+				int num7 = -1;
+				int num8 = -1;
+				int num9 = -1;
+				List<RestSiteOptionCandidate> list3 = new List<RestSiteOptionCandidate>();
+				Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+				for (int i = 0; i < list2.Count; i++)
+				{
+					object obj2 = list2[i];
+					if (obj2 == null)
+					{
+						continue;
+					}
+					PropertyInfo propertyInfo2 = AccessTools.Property(obj2.GetType(), "IsEnabled");
+					bool flag3 = !(propertyInfo2 != null) || (bool)propertyInfo2.GetValue(obj2, null);
+					if (flag3)
+					{
+						string restOptionSemantic = GetRestOptionSemantic(obj2);
+						if (!dictionary.ContainsKey(restOptionSemantic))
+						{
+							dictionary[restOptionSemantic] = i;
+						}
+						RestSiteOptionCandidate restSiteOptionCandidate = new RestSiteOptionCandidate(i, restOptionSemantic, flag3);
+						restSiteOptionCandidate.RawKind = restOptionSemantic;
+						restSiteOptionCandidate.OptionId = SafeOptionId(obj2);
+						list3.Add(restSiteOptionCandidate);
+						switch (restOptionSemantic)
+						{
+						case "heal":
+							num6 = i;
+							break;
+						case "smith":
+							num7 = i;
+							break;
+						case "mend":
+							num8 = i;
+							break;
+						case "dig":
+							num9 = i;
+							break;
+						}
+					}
+				}
+				try
+				{
+					RunRuleContext rules = DreadLiveBridge.CurrentRules();
+					int maxHp = ((p2 != null && p2.Creature != null) ? p2.Creature.MaxHp : 0);
+					int hp = ((p2 != null && p2.Creature != null) ? p2.Creature.CurrentHp : 0);
+					if (!DreadModifierPolicy.RestSiteSmithAllowed(rules))
+					{
+						list3.RemoveAll((RestSiteOptionCandidate c) => c != null && c.Kind == "smith");
+						num7 = -1;
+					}
+					if (!DreadModifierPolicy.RestSiteHealAllowed(rules, hp, maxHp))
+					{
+						list3.RemoveAll((RestSiteOptionCandidate c) => c != null && (c.Kind == "heal" || c.Kind == "mend"));
+						num6 = -1;
+						num8 = -1;
+					}
+				}
+				catch
+				{
+				}
+				int num10 = -1;
+				string text4 = "heal";
+				string text5 = null;
+				string text6 = null;
+				Player player = null;
+				double teammateHpRatio = 1.0;
+				try
+				{
+					if (runState != null && runState.Players != null)
+					{
+						for (int j = 0; j < runState.Players.Count; j++)
+						{
+							Player player2 = runState.Players[j];
+							if (player2 != null && !object.ReferenceEquals(player2, p2) && player2.Creature != null && player2.Creature.IsAlive)
+							{
+								double r = player2.Creature.MaxHp > 0 ? (double)player2.Creature.CurrentHp / (double)player2.Creature.MaxHp : 1.0;
+								if (player == null || r < teammateHpRatio)
+								{
+									player = player2;
+									teammateHpRatio = r;
+								}
+							}
+						}
+					}
+				}
+				catch
+				{
+				}
+				int num11 = 0;
+				if (p2.Deck != null && p2.Deck.Cards != null)
+				{
+					for (int i = 0; i < p2.Deck.Cards.Count; i++)
+					{
+						CardModel cardModel2 = p2.Deck.Cards[i];
+						if (cardModel2 != null && cardModel2.IsUpgradable && !cardModel2.IsUpgraded)
+						{
+							num11++;
+						}
+					}
+				}
+				double bestUpgradeValue = RestSiteDecisionEvaluator.EstimateBestUpgradeValue(p2);
+				string chosenKind = null;
+				if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+				{
+					try
+					{
+						HashSet<string> allowedSemantics = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+						for (int li = 0; li < list3.Count; li++)
+						{
+							if (list3[li] != null && !string.IsNullOrEmpty(list3[li].Kind)) allowedSemantics.Add(list3[li].Kind);
+						}
+						List<MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption> adRestOpts = new List<MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption>(list2.Count);
+						for (int ri = 0; ri < list2.Count; ri++)
+						{
+							MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption ro = list2[ri] as MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption;
+							string sem = GetRestOptionSemantic(list2[ri]);
+							if (ro != null && allowedSemantics.Contains(sem)) adRestOpts.Add(ro);
+							else adRestOpts.Add(null);
+						}
+						int restFloor = runState != null ? runState.TotalFloor : 0;
+						string adRestKind;
+						MacroDecisionResult adRest = AlphaDefectMacroEngine.EvaluateRestSite(
+							p2, runState as RunState, adRestOpts, null, restFloor, false, out adRestKind);
+						if (adRest.Success && adRest.ChosenIndex >= 0 && adRest.ChosenIndex < list2.Count)
+						{
+							num10 = adRest.ChosenIndex;
+							text4 = adRestKind ?? GetRestOptionSemantic(list2[num10]);
+							text5 = "alphadefect_onnx:" + text4;
+							text6 = "alphadefect_onnx";
+						}
+					}
+					catch (Exception exAdRest)
+					{
+						string msg = "[AiTeammate][AlphaDefect] p2-rest evaluate fallback: " + exAdRest.GetType().Name + ": " + exAdRest.Message;
+						HeadlessClimbRuntime.Log(msg);
+						GD.PrintErr(msg);
+					}
+				}
+				if (num10 < 0)
+				{
+					int num12 = RestSiteDecisionEvaluator.SelectBestIndex(list3, p2, player, runState, num5, teammateHpRatio, num11, bestUpgradeValue, out chosenKind, RestSiteDecisionEvaluator.IsBossAhead(runState), num4);
+					if (num12 >= 0)
+					{
+						num10 = num12;
+						text4 = chosenKind;
+						text5 = "rest-evaluator:" + chosenKind;
+						text6 = "rest-evaluator";
+					}
+				}
+				Assembly assembly = (text6 != "alphadefect_onnx") ? FindLiveSpireStrategistAssembly() : null;
+				string text7 = null;
+				string text8 = null;
+				string text9 = null;
+				string semantic = ((num6 >= 0 && num7 >= 0) ? "both" : ((num6 >= 0) ? "heal" : ((num7 >= 0) ? "smith" : "none")));
+				RestProbe(text2, assembly != null, list2.Count, semantic);
+				if (assembly == null)
+				{
+					text9 = "not-available";
+				}
+				if (assembly != null)
+				{
+					try
+					{
+						Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+						Type type2 = assembly.GetType("SpireStrategist.Core.Policy");
+						Type type3 = assembly.GetType("SpireStrategist.Core.DecisionOption");
+						MethodInfo methodInfo2 = ((type != null) ? type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic).FirstOrDefault((MethodInfo m) => m.Name == "Read" && m.GetParameters().Length == 2) : null);
+						object obj5 = null;
+						MethodInfo methodInfo3 = null;
+						if (type2 != null)
+						{
+							obj5 = TryGetStrategistPolicy(assembly) ?? CreatePolicyInstance(type2);
+							methodInfo3 = type2.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).FirstOrDefault((MethodInfo m) => m.Name == "Evaluate" && m.GetParameters().Length == 2);
+						}
+						if (methodInfo2 != null && methodInfo3 != null && type3 != null && obj5 != null)
+						{
+							object obj6 = methodInfo2.Invoke(null, new object[2] { runState, p2 });
+							if (obj6 == null)
+							{
+								text9 = "snapshot-null";
+							}
+							if (obj6 != null)
+							{
+								FieldInfo field = obj6.GetType().GetField("<PlayerCount>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+								if (field != null)
+								{
+									field.SetValue(obj6, 1);
+								}
+								Type type4 = typeof(List<>).MakeGenericType(type3);
+								IList list4 = (IList)Activator.CreateInstance(type4);
+								ConstructorInfo constructorInfo = type3.GetConstructors()[0];
+								int num13 = (int)Math.Round((double)num3 * 0.3);
+								object value2 = constructorInfo.Invoke(new object[8]
+								{
+									"heal",
+									"Heal",
+									"heal",
+									num6 >= 0,
+									null,
+									(double)num13,
+									1,
+									null
+								});
+								object value3 = constructorInfo.Invoke(new object[8]
+								{
+									"smith",
+									"Smith",
+									"smith",
+									num7 >= 0 && flag2,
+									null,
+									0.0,
+									1,
+									null
+								});
+								list4.Add(value2);
+								list4.Add(value3);
+								object obj7 = methodInfo3.Invoke(obj5, new object[2] { obj6, list4 });
+								if (obj7 == null)
+								{
+									text9 = "eval-null";
+								}
+								if (obj7 != null)
+								{
+									PropertyInfo property = obj7.GetType().GetProperty("RecommendedKey");
+									PropertyInfo propertyInfo3 = obj7.GetType().GetProperty("RecommendationReason") ?? obj7.GetType().GetProperty("Summary");
+									text7 = ((property != null) ? (property.GetValue(obj7, null) as string) : null);
+									text8 = ((propertyInfo3 != null) ? (propertyInfo3.GetValue(obj7, null) as string) : null);
+								}
+							}
+						}
+						else
+						{
+							text9 = ((type == null || type2 == null || type3 == null) ? "types-missing" : ((obj5 == null) ? "policy-instance-null" : "signature-missing"));
+						}
+					}
+					catch (Exception ex3)
+					{
+						text9 = "exception-" + ex3.GetType().Name;
+						GD.PrintErr("[AiTeammate][Flow] rest-strategist-failed exception=" + ex3);
+					}
+				}
+				if (text9 != null)
+				{
+					RestProbeSkipped(text2, text9);
+				}
+				else
+				{
+					RestProbeResult(text2, string.IsNullOrEmpty(text7) ? "null" : text7.ToLowerInvariant(), text8 ?? "no-recommendation");
+				}
+				if (!string.IsNullOrEmpty(text7))
+				{
+					string text10 = text7.ToLowerInvariant();
+					// #5.240 Task 3.2: High-HP (>=78%) P2 with upgradable cards must not allow SpireStrategist to
+					// force Heal over Smith, and SpireStrategist must not erase a teammate-saving Mend choice.
+					bool healBlockedHighHp = text10 == "heal" && num5 >= 0.78 && num7 >= 0 && flag2;
+					bool mendLocked = string.Equals(chosenKind, "mend", StringComparison.OrdinalIgnoreCase) && num8 >= 0;
+					bool flag4 = !healBlockedHighHp && !mendLocked && ((text10 == "smith" && num7 >= 0) || (text10 == "heal" && num6 >= 0));
+					bool flag5 = string.IsNullOrEmpty(chosenKind) || chosenKind == "smith" || chosenKind == "heal" || chosenKind == "mend";
+					if (flag4 && flag5)
+					{
+						text6 = "spire-strategist";
+						text4 = text10;
+						text5 = text8 ?? ("policy-" + text4);
+						if (text4 == "smith" && num7 >= 0)
+						{
+							num10 = num7;
+						}
+						else if (text4 == "heal" && num6 >= 0)
+						{
+							num10 = num6;
+						}
+					}
+					else if (flag4)
+					{
+						text5 = (text5 ?? "rest-evaluator") + "+strategist-overruled:" + text10;
+					}
+				}
+				if (flag && num5 <= 0.45 && num6 >= 0 && text4 != "heal")
+				{
+					num10 = num6;
+					text4 = "heal";
+					text6 = (string.IsNullOrEmpty(text6) ? "p2-survival" : (text6 + "+p2-survival"));
+					text5 = "p2-low-hp-safety-override";
+				}
+				if (num10 < 0)
+				{
+					text6 = "fallback";
+					text5 = "fallback-hp-threshold";
+					if (flag)
+					{
+						if (num6 >= 0)
+						{
+							num10 = num6;
+							text4 = "heal";
+						}
+						else if (num7 >= 0 && flag2)
+						{
+							num10 = num7;
+							text4 = "smith";
+						}
+					}
+					else if (num7 >= 0 && flag2)
+					{
+						num10 = num7;
+						text4 = "smith";
+					}
+					else if (num6 >= 0)
+					{
+						num10 = num6;
+						text4 = "heal";
+						text5 = "rest-fallback";
+					}
+				}
+				if (num10 < 0)
+				{
+					if (num6 >= 0)
+					{
+						num10 = num6;
+						text4 = "heal";
+						text6 = "safe-fallback";
+					}
+					else if (num7 >= 0)
+					{
+						num10 = num7;
+						text4 = "smith";
+						text6 = "safe-fallback";
+					}
+					else if (num9 >= 0)
+					{
+						num10 = num9;
+						text4 = "dig";
+						text6 = "safe-fallback";
+					}
+					else if (num8 >= 0 && player != null)
+					{
+						num10 = num8;
+						text4 = "mend";
+						text6 = "safe-fallback";
+						text5 = "rest-mend-only-fallback";
+					}
+				}
+				int num14 = 2;
+				bool flag6 = false;
+				string text11 = string.Format("rest:{0}:{1}:{2}", num, p2.NetId, DateTime.UtcNow.Ticks);
+				for (int k = 0; k < num14; k++)
+				{
+					if (num10 < 0 || num10 >= list2.Count)
+					{
+						GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-invalid player={0} semantic_choice={1} local_index={2} option_type=null option_count={3} choice_id={4} reason=index-out-of-bounds", p2.NetId, text4, num10, list2.Count, text11));
+						if (k != 0)
+						{
+							break;
+						}
+						if (text4 == "smith" && num6 >= 0)
+						{
+							num10 = num6;
+							text4 = "heal";
+							text5 = "fallback-to-heal";
+							continue;
+						}
+						if (text4 == "heal" && num7 >= 0 && flag2)
+						{
+							num10 = num7;
+							text4 = "smith";
+							text5 = "fallback-to-smith";
+							continue;
+						}
+						break;
+					}
+					object obj8 = list2[num10];
+					string restOptionSemantic2 = GetRestOptionSemantic(obj8);
+					string text12 = ((obj8 != null) ? obj8.GetType().Name : "null");
+					if (restOptionSemantic2 != text4)
+					{
+						GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-validation-failed player={0} semantic_choice={1} local_index={2} option_type={3} option_count={4} choice_id={5} reason=semantic-mismatch(actual={6})", p2.NetId, text4, num10, text12, list2.Count, text11, restOptionSemantic2));
+						if (k != 0)
+						{
+							break;
+						}
+						if (text4 == "smith" && num6 >= 0)
+						{
+							num10 = num6;
+							text4 = "heal";
+							text5 = "fallback-to-heal";
+							continue;
+						}
+						if (text4 == "heal" && num7 >= 0 && flag2)
+						{
+							num10 = num7;
+							text4 = "smith";
+							text5 = "fallback-to-smith";
+							continue;
+						}
+						break;
+					}
+					if (obj8 == null)
+					{
+						GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-validation-failed player={0} semantic_choice={1} local_index={2} option_type={3} option_count={4} choice_id={5} reason=option-null", p2.NetId, text4, num10, text12, list2.Count, text11));
+						break;
+					}
+					PropertyInfo propertyInfo4 = AccessTools.Property(obj8.GetType(), "Owner");
+					if (propertyInfo4 != null)
+					{
+						Player player3 = propertyInfo4.GetValue(obj8, null) as Player;
+						if (player3 != null && player3.NetId != p2.NetId)
+						{
+							GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-validation-failed player={0} semantic_choice={1} local_index={2} option_type={3} option_count={4} choice_id={5} reason=owner-mismatch(optOwner={6})", p2.NetId, text4, num10, text12, list2.Count, text11, player3.NetId));
+							break;
+						}
+					}
+					MethodInfo methodInfo4 = AccessTools.Method(synchronizer.GetType(), "ChooseOption", new Type[2]
+					{
+						typeof(Player),
+						typeof(int)
+					});
+					if (methodInfo4 == null)
+					{
+						GD.PrintErr("[AiTeammate][Flow] ChooseOption method not found on synchronizer");
+						break;
+					}
+					ulong? netId = LocalContext.NetId;
+					try
+					{
+						if (!ObserverMode.IsObserverOnlyActive())
+						{
+							LocalContext.NetId = p2.NetId;
+						}
+						object obj9 = methodInfo4.Invoke(synchronizer, new object[2] { p2, num10 });
+						Task task = obj9 as Task;
+						bool aiDriven = !ObserverMode.IsObserverOnlyActive();
+						object restSite = FindRestSiteForOption(synchronizer, obj8);
+						if (task != null)
+						{
+							TaskHelper.RunSafely(task);
+							TaskHelper.RunSafely(ObserveRestSiteChoiceAsync(task, restSite, text2, aiDriven));
+							TaskHelper.RunSafely(RescueRestSiteChoiceAsync(task, restSite, text2, aiDriven, 15000));
+						}
+						flag6 = true;
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=rest pick={0} chosenKind={0} reason={1} source={2} idx={3} player={4} semantic_choice={0} local_index={3} option_type={5} option_count={6} choice_id={7}", text4, text5, text6, num10, p2.NetId, text12, list2.Count, text11));
+						try
+						{
+							List<string> list5 = new List<string>();
+							for (int l = 0; l < list2.Count; l++)
+							{
+								list5.Add(GetRestOptionSemantic(list2[l]));
+							}
+							string restAttrExtra = (text6 == "alphadefect_onnx") ? AlphaDefectMacroEngine.GetLastAttributionJson(p2) : null;
+							MacroTraceRecorder.RecordDecision("P" + p2.NetId, "rest_site", list5, text4 ?? "unknown", text6 ?? "fallback", restAttrExtra);
+						}
+						catch
+						{
+						}
+						AutopilotFuse.MarkResolved("rest", fingerprint);
+						LastResolvedRestSiteKey = text2;
+						ResolvedRestSiteKeys.Add(text2);
+					}
+					catch (Exception ex4)
+					{
+						TargetInvocationException ex5 = ex4 as TargetInvocationException;
+						Exception ex6 = ((ex5 != null && ex5.InnerException != null) ? ex5.InnerException : ex4);
+						GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-exception player={0} semantic_choice={1} local_index={2} option_type={3} option_count={4} choice_id={5} exception={6}", p2.NetId, text4, num10, text12, list2.Count, text11, ex6));
+						if (k == 0)
+						{
+							if (text4 == "smith" && num6 >= 0)
+							{
+								num10 = num6;
+								text4 = "heal";
+								text5 = "exception-recovery-to-heal";
+								continue;
+							}
+							if (text4 == "heal" && num7 >= 0 && flag2)
+							{
+								num10 = num7;
+								text4 = "smith";
+								text5 = "exception-recovery-to-smith";
+								continue;
+							}
+						}
+					}
+					finally
+					{
+						if (!ObserverMode.IsObserverOnlyActive())
+						{
+							LocalContext.NetId = netId;
+						}
+					}
+					break;
+				}
+				if (!flag6)
+				{
+					GD.PrintErr(string.Format("[AiTeammate][Flow] rest-choice-failed-fuse-tripped player={0} semantic_choice={1} choice_id={2} attempts_budget_exhausted=true", p2.NetId, text4, text11));
+					AutopilotFuse.TripCircuit("rest", fingerprint);
+					return false;
+				}
+				ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+				ulong num15 = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+				string arg = ((num15 == player1NetId || (player1NetId != 0 && num15 == 0)) ? "P1" : num15.ToString());
+				GD.Print(string.Format("[AiTeammate][Flow] rest-foreground-assert expected=P1 actual={0}", arg));
+				return true;
+			}
+			catch (Exception ex4)
+			{
+				GD.PrintErr("[AiTeammate][Flow] ResolveP2RestSite exception: " + ex4);
+			}
+			return false;
+		}
+
+		public static bool IsSupportedSubPageOption(object opt)
+		{
+			if (opt == null)
+			{
+				return false;
+			}
+			try
+			{
+				string optionTitle = GetOptionTitle(opt);
+				string optionDescription = GetOptionDescription(opt);
+				string optionTextKey = GetOptionTextKey(opt);
+				string text = ((optionTitle ?? "") + " " + (optionDescription ?? "") + " " + (optionTextKey ?? "")).ToLowerInvariant();
+				if (text.Contains("remove") || text.Contains("purge") || text.Contains("移除") || text.Contains("删除"))
+				{
+					return true;
+				}
+				if (text.Contains("choose") || text.Contains("select") || text.Contains("obtain a card") || text.Contains("选择") || text.Contains("获得一张牌"))
+				{
+					return true;
+				}
+				if (text.Contains("upgrade") || text.Contains("升级"))
+				{
+					return true;
+				}
+				if (text.Contains("transform") || text.Contains("转化"))
+				{
+					return true;
+				}
+				if (text.Contains("enchant") || text.Contains("附魔") || text.Contains("read_the_back") || text.Contains("read_passage") || text.Contains("读下封底") || text.Contains("读一段"))
+				{
+					return true;
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		public static bool TryEvaluateEventViaStrategist(Player p2, object p2Event, IList curOpts, bool isAncient, out int chosenIdx, out string pickId, out string source, out string reason)
+		{
+			chosenIdx = -1;
+			pickId = "0";
+			source = "core";
+			reason = "event-policy";
+			return false;
+		}
+
+		public static object CreateEventChoice(Type eventChoiceType, string key, string name, bool enabled)
+		{
+			return CreateEventChoice(eventChoiceType, key, name, enabled, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0.0, 0.0);
+		}
+
+		public static object CreateEventChoice(Type eventChoiceType, string key, string name, bool enabled, double hpLoss, double heal, double maxHp, double gold, int remove, int upgrade, int transform, int potions, double benefit, double burden)
+		{
+			if (eventChoiceType == null)
+			{
+				return null;
+			}
+			try
+			{
+				object[] args = new object[20]
+				{
+					key ?? "",
+					name ?? "",
+					enabled,
+					true,
+					false,
+					hpLoss,
+					heal,
+					maxHp,
+					gold,
+					remove,
+					upgrade,
+					0,
+					transform,
+					potions,
+					benefit,
+					burden,
+					"",
+					new string[0],
+					0.0,
+					""
+				};
+				return Activator.CreateInstance(eventChoiceType, args);
+			}
+			catch
+			{
+				try
+				{
+					Type type = Type.GetType("System.Runtime.Serialization.FormatterServices, System.Runtime.Serialization.Formatters") ?? Type.GetType("System.Runtime.Serialization.FormatterServices");
+					MethodInfo methodInfo = ((type != null) ? type.GetMethod("GetUninitializedObject", new Type[1] { typeof(Type) }) : null);
+					object obj = ((methodInfo != null) ? methodInfo.Invoke(null, new object[1] { eventChoiceType }) : null);
+					if (obj != null)
+					{
+						FieldInfo fieldInfo = AccessTools.Field(eventChoiceType, "<Key>k__BackingField");
+						if (fieldInfo != null)
+						{
+							fieldInfo.SetValue(obj, key ?? "");
+						}
+						FieldInfo fieldInfo2 = AccessTools.Field(eventChoiceType, "<Name>k__BackingField");
+						if (fieldInfo2 != null)
+						{
+							fieldInfo2.SetValue(obj, name ?? "");
+						}
+						FieldInfo fieldInfo3 = AccessTools.Field(eventChoiceType, "<Enabled>k__BackingField");
+						if (fieldInfo3 != null)
+						{
+							fieldInfo3.SetValue(obj, enabled);
+						}
+						FieldInfo fieldInfo4 = AccessTools.Field(eventChoiceType, "<Supported>k__BackingField");
+						if (fieldInfo4 != null)
+						{
+							fieldInfo4.SetValue(obj, true);
+						}
+						FieldInfo fieldInfo5 = AccessTools.Field(eventChoiceType, "<HpLoss>k__BackingField");
+						if (fieldInfo5 != null)
+						{
+							fieldInfo5.SetValue(obj, hpLoss);
+						}
+						FieldInfo fieldInfo6 = AccessTools.Field(eventChoiceType, "<Heal>k__BackingField");
+						if (fieldInfo6 != null)
+						{
+							fieldInfo6.SetValue(obj, heal);
+						}
+						FieldInfo fieldInfo7 = AccessTools.Field(eventChoiceType, "<MaxHp>k__BackingField");
+						if (fieldInfo7 != null)
+						{
+							fieldInfo7.SetValue(obj, maxHp);
+						}
+						FieldInfo fieldInfo8 = AccessTools.Field(eventChoiceType, "<Gold>k__BackingField");
+						if (fieldInfo8 != null)
+						{
+							fieldInfo8.SetValue(obj, gold);
+						}
+						FieldInfo fieldInfo9 = AccessTools.Field(eventChoiceType, "<Remove>k__BackingField");
+						if (fieldInfo9 != null)
+						{
+							fieldInfo9.SetValue(obj, remove);
+						}
+						FieldInfo fieldInfo10 = AccessTools.Field(eventChoiceType, "<Upgrade>k__BackingField");
+						if (fieldInfo10 != null)
+						{
+							fieldInfo10.SetValue(obj, upgrade);
+						}
+						FieldInfo fieldInfo11 = AccessTools.Field(eventChoiceType, "<Transform>k__BackingField");
+						if (fieldInfo11 != null)
+						{
+							fieldInfo11.SetValue(obj, transform);
+						}
+						FieldInfo fieldInfo12 = AccessTools.Field(eventChoiceType, "<Potions>k__BackingField");
+						if (fieldInfo12 != null)
+						{
+							fieldInfo12.SetValue(obj, potions);
+						}
+						FieldInfo fieldInfo13 = AccessTools.Field(eventChoiceType, "<Benefit>k__BackingField");
+						if (fieldInfo13 != null)
+						{
+							fieldInfo13.SetValue(obj, benefit);
+						}
+						FieldInfo fieldInfo14 = AccessTools.Field(eventChoiceType, "<Burden>k__BackingField");
+						if (fieldInfo14 != null)
+						{
+							fieldInfo14.SetValue(obj, burden);
+						}
+						FieldInfo fieldInfo15 = AccessTools.Field(eventChoiceType, "<Notes>k__BackingField");
+						if (fieldInfo15 != null)
+						{
+							fieldInfo15.SetValue(obj, new string[0]);
+						}
+						return obj;
+					}
+				}
+				catch
+				{
+				}
+			}
+			return null;
+		}
+
+		public static void ParseOptionEffects(object opt, out double hpLoss, out double heal, out double maxHp, out double gold, out int remove, out int upgrade, out int transform, out int potions, out double benefit, out double burden)
+		{
+			hpLoss = 0.0;
+			heal = 0.0;
+			maxHp = 0.0;
+			gold = 0.0;
+			remove = 0;
+			upgrade = 0;
+			transform = 0;
+			potions = 0;
+			benefit = 0.0;
+			burden = 0.0;
+			if (opt == null)
+			{
+				return;
+			}
+			try
+			{
+				string optionTitle = GetOptionTitle(opt);
+				string optionDescription = GetOptionDescription(opt);
+				string optionTextKey = GetOptionTextKey(opt);
+				string text = ((optionTitle ?? "") + " " + (optionDescription ?? "") + " " + (optionTextKey ?? "")).ToLowerInvariant();
+				bool flag = text.Contains("remove") || text.Contains("purge") || text.Contains("移除") || text.Contains("删除") || text.Contains("fromdeckforremoval") || text.Contains("scissors") || text.Contains("shears") || text.Contains("剪刀");
+				bool flag2 = text.Contains("choose") || text.Contains("select") || text.Contains("obtain a card") || text.Contains("选择") || text.Contains("获得一张牌") || text.Contains("fromsimplegrid") || text.Contains("scroll") || text.Contains("画卷") || text.Contains("稀有") || text.Contains("rare");
+				bool flag3 = text.Contains("upgrade") || text.Contains("升级") || text.Contains("fromdeckforupgrade");
+				bool flag4 = text.Contains("transform") || text.Contains("转化");
+				bool flag5 = text.Contains("gold") || text.Contains("金币") || text.Contains("金");
+				bool flag6 = text.Contains("max hp") || text.Contains("heal") || text.Contains("最大生命") || text.Contains("生命");
+				bool flag7 = text.Contains("potion") || text.Contains("药水");
+				bool flag8 = text.Contains("enchant") || text.Contains("附魔") || text.Contains("tress") || text.Contains("丝发");
+				if (flag5)
+				{
+					Match match = Regex.Match(text, "\\+?(\\d+)\\s*(?:gold|金币|金)");
+					double result;
+					if (match.Success && double.TryParse(match.Groups[1].Value, out result))
+					{
+						gold = result;
+					}
+					else if (text.Contains("lose all gold") || text.Contains("失去所有金币") || text.Contains("失去金币"))
+					{
+						gold = -100.0;
+						burden += 25.0;
+					}
+					else
+					{
+						gold = 100.0;
+					}
+				}
+				if (flag6)
+				{
+					Match match = Regex.Match(text, "\\+?(\\d+)\\s*(?:max hp|最大生命)");
+					double result2;
+					if (match.Success && double.TryParse(match.Groups[1].Value, out result2))
+					{
+						maxHp = result2;
+					}
+					else if (text.Contains("heal") || text.Contains("恢复") || text.Contains("治疗"))
+					{
+						heal = 20.0;
+					}
+					else
+					{
+						maxHp = 7.0;
+					}
+				}
+				if (text.Contains("lose") || text.Contains("damage") || text.Contains("失去") || text.Contains("伤害"))
+				{
+					Match match = Regex.Match(text, "(?:lose|失去|damage|伤害)\\s*(\\d+)");
+					double result3;
+					if (match.Success && double.TryParse(match.Groups[1].Value, out result3))
+					{
+						hpLoss = result3;
+						burden += result3;
+					}
+					else
+					{
+						hpLoss = 10.0;
+						burden += 10.0;
+					}
+				}
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "Relic");
+				bool flag9 = (propertyInfo != null && propertyInfo.GetValue(opt, null) != null) || text.Contains("relic") || text.Contains("遗物");
+				if (flag2)
+				{
+					benefit += 55.0;
+				}
+				else if (flag)
+				{
+					remove = 1;
+					benefit += 48.0;
+				}
+				else if (flag3)
+				{
+					upgrade = 1;
+					benefit += 36.0;
+				}
+				else if (flag9)
+				{
+					double num = 40.0;
+					try
+					{
+						object obj = ((propertyInfo != null) ? propertyInfo.GetValue(opt, null) : null);
+						RelicModel relicModel = obj as RelicModel;
+						if (relicModel != null)
+						{
+							double num2 = RelicSemanticRegistry.ScoreRelicForDraft(relicModel, GetPlayer2(), GetRunState(), "ancient");
+							num = 20.0 + num2 * 0.38;
+							if (RelicSemanticRegistry.IsHarmfulForActor(relicModel, GetPlayer2(), GetRunState()))
+							{
+								num = Math.Min(num, 6.0);
+							}
+						}
+					}
+					catch
+					{
+					}
+					benefit += num;
+				}
+				else if (flag5 && gold > 0.0)
+				{
+					benefit += 32.0;
+				}
+				else if (maxHp > 0.0)
+				{
+					benefit += 28.0;
+				}
+				else if (flag4)
+				{
+					transform = 1;
+					benefit += 22.0;
+				}
+				else if (flag7)
+				{
+					potions = 1;
+					benefit += 16.0;
+				}
+				else
+				{
+					benefit += 20.0;
+				}
+				if (flag8)
+				{
+					benefit += 10.0;
+				}
+				if (text.Contains("curse") || text.Contains("诅咒"))
+				{
+					burden += 35.0;
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static int EvaluateAncientOptionHeuristic(Player p2, IList curOpts, out string pickId, out string sourceRule)
+		{
+			pickId = "0";
+			sourceRule = "neow-heuristic";
+			if (curOpts == null || curOpts.Count == 0)
+			{
+				return 0;
+			}
+			int result = 0;
+			double num = double.MinValue;
+			string text = "neow-default";
+			for (int i = 0; i < curOpts.Count; i++)
+			{
+				object obj = curOpts[i];
+				if (obj != null && !GetOptionIsLocked(obj))
+				{
+					string optionTitle = GetOptionTitle(obj);
+					string optionDescription = GetOptionDescription(obj);
+					string optionTextKey = GetOptionTextKey(obj);
+					string text2 = ((optionTitle ?? "") + " " + (optionDescription ?? "") + " " + (optionTextKey ?? "")).ToLowerInvariant();
+					double num2 = 10.0;
+					string text3 = "neow-choice";
+					bool flag = text2.Contains("remove") || text2.Contains("purge") || text2.Contains("移除") || text2.Contains("删除") || text2.Contains("fromdeckforremoval");
+					bool flag2 = text2.Contains("choose") || text2.Contains("select") || text2.Contains("obtain a card") || text2.Contains("选择") || text2.Contains("获得一张牌") || text2.Contains("fromsimplegrid");
+					bool flag3 = text2.Contains("upgrade") || text2.Contains("升级") || text2.Contains("fromdeckforupgrade");
+					bool flag4 = text2.Contains("transform") || text2.Contains("转化");
+					bool flag5 = text2.Contains("relic") || text2.Contains("遗物");
+					bool flag6 = text2.Contains("gold") || text2.Contains("金币");
+					bool flag7 = text2.Contains("max hp") || text2.Contains("heal") || text2.Contains("最大生命") || text2.Contains("生命");
+					bool flag8 = text2.Contains("curse") || text2.Contains("诅咒");
+					bool flag9 = text2.Contains("lose") || text2.Contains("damage") || text2.Contains("失去") || text2.Contains("伤害");
+					if (flag5)
+					{
+						num2 += 35.0;
+						text3 = "heuristic-relic";
+					}
+					else if (flag)
+					{
+						num2 += 28.0;
+						text3 = "heuristic-removal";
+					}
+					else if (flag3)
+					{
+						num2 += 22.0;
+						text3 = "heuristic-upgrade";
+					}
+					else if (flag6)
+					{
+						num2 += 25.0;
+						text3 = "heuristic-gold";
+					}
+					else if (flag7)
+					{
+						num2 += 20.0;
+						text3 = "heuristic-hp";
+					}
+					else if (flag2)
+					{
+						num2 += 18.0;
+						text3 = "heuristic-card-choice";
+					}
+					else if (flag4)
+					{
+						num2 += 15.0;
+						text3 = "heuristic-transform";
+					}
+					if (flag8)
+					{
+						num2 -= 30.0;
+					}
+					if (flag9)
+					{
+						num2 -= 25.0;
+					}
+					if (text2.Contains("massive_scroll") || text2.Contains("巨大卷轴"))
+					{
+						num2 -= 5000.0;
+					}
+					if (num2 > num)
+					{
+						num = num2;
+						result = i;
+						text = text3;
+					}
+				}
+			}
+			pickId = result.ToString();
+			sourceRule = text;
+			return result;
+		}
+
+		public static bool CheckOptionForSubPageKeywords(object opt)
+		{
+			if (opt == null)
+			{
+				return false;
+			}
+			try
+			{
+				string optionTitle = GetOptionTitle(opt);
+				string optionDescription = GetOptionDescription(opt);
+				string optionTextKey = GetOptionTextKey(opt);
+				string text = ((optionTitle ?? "") + " " + (optionDescription ?? "") + " " + (optionTextKey ?? "")).ToLowerInvariant();
+				for (int i = 0; i < SubPageKeywords.Length; i++)
+				{
+					if (text.Contains(SubPageKeywords[i]))
+					{
+						return true;
+					}
+				}
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "OnChosen");
+				if (propertyInfo != null)
+				{
+					object value = propertyInfo.GetValue(opt, null);
+					if (value is Delegate)
+					{
+						Delegate @delegate = (Delegate)value;
+						string text2 = ((@delegate.Method != null) ? @delegate.Method.Name.ToLowerInvariant() : "");
+						string text3 = ((@delegate.Target != null) ? @delegate.Target.GetType().Name.ToLowerInvariant() : "");
+						string text4 = text2 + " " + text3;
+						for (int i = 0; i < SubPageKeywords.Length; i++)
+						{
+							if (text4.Contains(SubPageKeywords[i]))
+							{
+								return true;
+							}
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		public static string GetOptionTitle(object opt)
+		{
+			if (opt == null)
+			{
+				return "";
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "Title");
+				object obj = ((propertyInfo != null) ? propertyInfo.GetValue(opt, null) : null);
+				return (obj != null) ? obj.ToString() : "";
+			}
+			catch
+			{
+				return "";
+			}
+		}
+
+		public static string GetOptionDescription(object opt)
+		{
+			if (opt == null)
+			{
+				return "";
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "Description");
+				object obj = ((propertyInfo != null) ? propertyInfo.GetValue(opt, null) : null);
+				return (obj != null) ? obj.ToString() : "";
+			}
+			catch
+			{
+				return "";
+			}
+		}
+
+		public static string GetOptionTextKey(object opt)
+		{
+			if (opt == null)
+			{
+				return "";
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "TextKey");
+				object obj = ((propertyInfo != null) ? propertyInfo.GetValue(opt, null) : null);
+				return (obj != null) ? obj.ToString() : "";
+			}
+			catch
+			{
+				return "";
+			}
+		}
+
+		public static bool GetOptionIsLocked(object opt)
+		{
+			if (opt == null)
+			{
+				return false;
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "IsLocked");
+				return propertyInfo != null && (bool)propertyInfo.GetValue(opt, null);
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public static bool AreOptionsChanged(IList oldOpts, IList newOpts)
+		{
+			if (oldOpts == null && newOpts == null)
+			{
+				return false;
+			}
+			if (oldOpts == null || newOpts == null)
+			{
+				return true;
+			}
+			if (oldOpts.Count != newOpts.Count)
+			{
+				return true;
+			}
+			for (int i = 0; i < oldOpts.Count; i++)
+			{
+				string optionTitle = GetOptionTitle(oldOpts[i]);
+				string optionTitle2 = GetOptionTitle(newOpts[i]);
+				if (optionTitle != optionTitle2)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		public static void TripSubPageAndHandover(Player p2, string kind, string fingerprint, string subPageKind)
+		{
+			if (TurnCoordinator.IsInEventRoom())
+			{
+				GD.Print(string.Format("[AiTeammate][Event] trip-subpage-suppressed in event room (kind={0}, subPage={1}) -> keeping P1 foreground", kind, subPageKind));
+				return;
+			}
+			AutopilotFuse.TripCircuit(kind, fingerprint);
+			GD.Print(string.Format("[AiTeammate][Flow] event non-terminal sub-page detected (kind={0}). Circuit tripped open -> yielding control to manual user UI.", subPageKind));
+			ModEntry.SuppressControlSwitchUi = false;
+			IsSubPageManualInteracting = true;
+			if (p2 != null)
+			{
+				TurnFlowPatches.SwitchControlToPlayer(p2.NetId, "wakuu-subpage-manual", false);
+			}
+		}
+
+		public static int EvaluateEventOptionFallback(Player p2, IList curOpts, out string pickId)
+		{
+			return EvaluateEventOptionFallback(p2, null, curOpts, out pickId);
+		}
+
+		public static int EvaluateEventOptionFallback(Player p2, object p2Event, IList curOpts, out string pickId)
+		{
+			pickId = "0";
+			if (curOpts == null || curOpts.Count == 0)
+			{
+				return 0;
+			}
+			RunState rs = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+			EventModel eventModel = p2Event as EventModel;
+			string text = ((eventModel != null) ? eventModel.GetType().Name : "");
+			int num = 0;
+			double num2 = double.MinValue;
+			string text2 = "";
+			for (int i = 0; i < curOpts.Count; i++)
+			{
+				object obj = curOpts[i];
+				if (obj != null && !GetOptionIsLocked(obj))
+				{
+					EventDecisionContext eventDecisionContext = EventRuntimeExtractor.FromLive(p2, rs, eventModel, obj as EventOption);
+					if (string.IsNullOrEmpty(eventDecisionContext.TextKey))
+					{
+						eventDecisionContext.TextKey = GetOptionTextKey(obj);
+					}
+					double num3 = EventDecisionEvaluator.ScoreOption(text, eventDecisionContext.TextKey, eventDecisionContext);
+					if (!(num3 <= -9000.0) && num3 > num2)
+					{
+						num2 = num3;
+						num = i;
+						EventOptionOutcome eventOptionOutcome = EventDecisionEvaluator.OutcomeFor(text, eventDecisionContext.TextKey, eventDecisionContext);
+						text2 = eventOptionOutcome.Summary;
+						pickId = GetP2OptionPickId(obj, i);
+					}
+				}
+			}
+			try
+			{
+				string msg = string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Event] P2 event={0} chosen={1} key={2} net={3:F1} detail={4}", string.IsNullOrEmpty(text) ? "unknown" : text, num, pickId, num2, text2);
+				LocalDuoHost.LogInfo(msg);
+			}
+			catch
+			{
+			}
+			return num;
+		}
+
+		private static LocalDuoHost.EventOptionContext BuildEventContext(Player p2)
+		{
+			LocalDuoHost.EventOptionContext eventOptionContext = new LocalDuoHost.EventOptionContext();
+			try
+			{
+				int num = int.MaxValue;
+				int num2 = 1;
+				if (p2 != null && p2.Creature != null)
+				{
+					eventOptionContext.CurrentHp = p2.Creature.CurrentHp;
+					eventOptionContext.MaxHp = Math.Max(1, p2.Creature.MaxHp);
+				}
+				RunState runState = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+				if (runState != null && runState.Players != null)
+				{
+					for (int i = 0; i < runState.Players.Count; i++)
+					{
+						Player player = runState.Players[i];
+						if (player != null && player.Creature != null)
+						{
+							int num3 = Math.Max(1, player.Creature.MaxHp);
+							int currentHp = player.Creature.CurrentHp;
+							if (currentHp < num)
+							{
+								num = currentHp;
+								num2 = num3;
+							}
+						}
+					}
+				}
+				if (num != int.MaxValue && num2 > 0)
+				{
+					eventOptionContext.MinTeamHpRatio = (double)num / (double)num2;
+				}
+				else
+				{
+					eventOptionContext.MinTeamHpRatio = ((eventOptionContext.MaxHp > 0) ? ((double)eventOptionContext.CurrentHp / (double)eventOptionContext.MaxHp) : 1.0);
+				}
+				eventOptionContext.HpRatio = ((eventOptionContext.MaxHp > 0) ? ((double)eventOptionContext.CurrentHp / (double)eventOptionContext.MaxHp) : 1.0);
+				if (p2 != null)
+				{
+					eventOptionContext.Gold = p2.Gold;
+					if (p2.Deck != null && p2.Deck.Cards != null)
+					{
+						for (int j = 0; j < p2.Deck.Cards.Count; j++)
+						{
+							CardModel cardModel = p2.Deck.Cards[j];
+							if (cardModel == null || cardModel.Id == null)
+							{
+								continue;
+							}
+							string text = ((cardModel.Id.Entry != null) ? cardModel.Id.Entry.ToUpperInvariant() : "");
+							if (cardModel.Type == CardType.Curse)
+							{
+								eventOptionContext.CurseCount++;
+							}
+							if (text.Contains("STRIKE") || text.Contains("DEFEND"))
+							{
+								eventOptionContext.BasicCardCount++;
+							}
+							if (cardModel.Type != CardType.Attack && cardModel.Type != CardType.Power)
+							{
+								continue;
+							}
+							try
+							{
+								if (cardModel.IsUpgradable && !cardModel.IsUpgraded)
+								{
+									eventOptionContext.UnupgradedKeyCount++;
+								}
+							}
+							catch
+							{
+							}
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return eventOptionContext;
+		}
+
+		private static string GetEventIdentity(object p2Event)
+		{
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(p2Event.GetType(), "TextKey");
+				if (propertyInfo != null)
+				{
+					object value = propertyInfo.GetValue(p2Event, null);
+					if (value != null)
+					{
+						return value.ToString();
+					}
+				}
+			}
+			catch
+			{
+			}
+			return p2Event.GetType().FullName;
+		}
+
+		public static bool ResolveAllBotsPendingEvent(object synchronizer)
+		{
+			if (ObserverMode.IsObserverOnlyActive() || synchronizer == null)
+			{
+				return false;
+			}
+			List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(GetRunState());
+			if (managedBotPlayers.Count == 0)
+			{
+				Player player = GetPlayer2();
+				if (player == null)
+				{
+					return false;
+				}
+				return ResolveP2PendingEvent(synchronizer, player);
+			}
+			for (int i = 0; i < managedBotPlayers.Count; i++)
+			{
+				Player player2 = managedBotPlayers[i];
+				if (player2 != null)
+				{
+					object obj = FindP2EventForResolver(synchronizer, player2);
+					if (obj != null && !GetEventBoolProperty(obj, "IsFinished"))
+					{
+						return ResolveP2PendingEvent(synchronizer, player2);
+					}
+				}
+			}
+			return ResolveP2PendingEvent(synchronizer, managedBotPlayers[managedBotPlayers.Count - 1]);
+		}
+
+		public static bool ResolveP2PendingEvent(object synchronizer, Player p2)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return false;
+				}
+				if (synchronizer == null || p2 == null)
+				{
+					return false;
+				}
+				if (P2EventSubmitInProgress)
+				{
+					return false;
+				}
+				if (!TurnCoordinator.CheckAndRecoverRunIdentity("ResolveP2PendingEvent"))
+				{
+					if (ShouldLogEventController("p2-event-resolve-blocked", "identity-drift"))
+					{
+						GD.Print("[AiTeammate][Flow] p2-event-resolve-blocked reason=identity-drift-recovering-to-p1");
+					}
+					return false;
+				}
+				if (TurnCoordinator.IsEnteringRoom)
+				{
+					return false;
+				}
+				PropertyInfo propertyInfo = AccessTools.Property(synchronizer.GetType(), "IsShared");
+				bool flag = false;
+				try
+				{
+					flag = propertyInfo != null && (bool)propertyInfo.GetValue(synchronizer, null);
+				}
+				catch (Exception)
+				{
+					return false;
+				}
+				if (flag)
+				{
+					if (ShouldLogEventController("shared-event-auto-proxied", "shared"))
+					{
+						GD.Print("[AiTeammate][Flow] shared-event-auto-proxied");
+					}
+					return true;
+				}
+				string generation = CurrentRunGeneration();
+				ResetP2EventMachineIfActChanged();
+				object obj = FindP2EventForResolver(synchronizer, p2);
+				if (obj == null)
+				{
+					if (P2EventRef == null && P2EventState == P2EventMachineState.Idle)
+					{
+						return false;
+					}
+					bool flag2 = P2EventState == P2EventMachineState.Submitted || P2EventState == P2EventMachineState.WaitingSubPage;
+					bool flag3 = P2EventPendingTask == null || P2EventPendingTask.IsCompleted;
+					bool flag4 = P2EventChosenOption != null && GetOptionWasChosen(P2EventChosenOption);
+					if (flag2 && !flag3 && !flag4)
+					{
+						AbortP2Event(p2, "event-object-lost");
+						ResetP2EventMachine();
+						return true;
+					}
+					if (P2EventState == P2EventMachineState.PendingInitial && P2EventSubmitCount == 0)
+					{
+						ResetP2EventMachine();
+						return false;
+					}
+					string fingerprint = P2EventFingerprint ?? P2EventLastSubmittedFingerprint ?? "event-object-gone";
+					CompleteP2Event(p2, fingerprint, "event-object-gone");
+					ResetP2EventMachine();
+					return false;
+				}
+				string eventIdentity = GetEventIdentity(obj);
+				if (P2EventRef == null || !object.ReferenceEquals(P2EventRef, obj) || !string.Equals(P2EventId, eventIdentity, StringComparison.Ordinal))
+				{
+					if (P2EventState == P2EventMachineState.Submitted || P2EventState == P2EventMachineState.WaitingSubPage || P2EventState == P2EventMachineState.PendingNextChoice)
+					{
+						GD.Print("[AiTeammate][Event] event-choice-abort owner=P2 reason=event-replaced");
+						ReleaseP2EventGates(p2, "event-replaced");
+					}
+					StartP2EventMachine(obj, eventIdentity, generation);
+				}
+				P2EventRef = obj;
+				CurrentEventId = eventIdentity;
+				bool eventBoolProperty = GetEventBoolProperty(obj, "IsFinished");
+				IList eventOptions = GetEventOptions(obj);
+				int num = ((eventOptions != null) ? eventOptions.Count : 0);
+				string text = ComputeOptionsFingerprint(eventOptions);
+				int p2EventPageOrdinal = P2EventPageOrdinal;
+				string text2 = BuildP2EventFingerprint(p2, generation, eventIdentity, p2EventPageOrdinal, eventOptions);
+				if (eventBoolProperty)
+				{
+					CompleteP2Event(p2, text2, "native-IsFinished");
+					return true;
+				}
+				if (P2EventState == P2EventMachineState.Completed)
+				{
+					return false;
+				}
+				if (IsSubPageManualInteracting && P2EventState != P2EventMachineState.WaitingSubPage)
+				{
+					return false;
+				}
+				if (P2EventState == P2EventMachineState.FailedOpen)
+				{
+					return false;
+				}
+				if (P2EventState == P2EventMachineState.WaitingSubPage)
+				{
+					bool flag5 = IsP2EventSubChoiceInFlight(p2);
+					bool flag6 = P2EventPendingTask != null && !P2EventPendingTask.IsCompleted;
+					if (flag5 || flag6)
+					{
+						double num2 = ((P2EventSubChoiceTime == DateTime.MinValue) ? 0.0 : (DateTime.UtcNow - P2EventSubChoiceTime).TotalSeconds);
+						if (num2 > 15.0)
+						{
+							AbortP2Event(p2, "subchoice-timeout");
+							return true;
+						}
+						return true;
+					}
+					if (GetEventBoolProperty(obj, "IsFinished"))
+					{
+						CompleteP2Event(p2, BuildP2EventFingerprint(p2, generation, eventIdentity, p2EventPageOrdinal, eventOptions), "native-IsFinished-after-subchoice");
+						return true;
+					}
+					bool flag7 = !string.Equals(text, P2EventLastOptionsFingerprint, StringComparison.Ordinal);
+					bool flag8 = num != P2EventLastOptionCount;
+					P2EventPageOrdinal++;
+					CurrentEventPage = P2EventPageOrdinal;
+					RecordP2EventUsedIndex(ComputeOptionsTextKeys(eventOptions), P2EventChosenIndex);
+					GD.Print(string.Format("[AiTeammate][Event] event-choice-observed owner=P2 page={0} optionCount={1} optionsChanged={2} isFinished={3} nativeWasChosen={4} subChoice={5}", p2EventPageOrdinal, num, flag7 || flag8, false, P2EventChosenOption != null && GetOptionWasChosen(P2EventChosenOption), flag5));
+					LogP2EventChoiceResolved(p2, "subchoice-completed");
+					P2EventEmptySince = DateTime.MinValue;
+					P2EventSubmitTime = DateTime.UtcNow;
+					string fingerprint2 = BuildP2EventFingerprint(p2, generation, eventIdentity, P2EventPageOrdinal, eventOptions);
+					SetP2EventState(P2EventMachineState.PendingNextChoice, fingerprint2);
+					return true;
+				}
+				if (P2EventState == P2EventMachineState.Submitted)
+				{
+					bool flag9 = P2EventPendingTask != null;
+					bool flag3 = flag9 && P2EventPendingTask.IsCompleted;
+					bool flag10 = P2EventChosenOption != null && GetOptionWasChosen(P2EventChosenOption);
+					bool flag11 = IsP2EventSubChoiceInFlight(p2);
+					bool flag12 = !string.Equals(text, P2EventLastOptionsFingerprint, StringComparison.Ordinal);
+					bool flag13 = num != P2EventLastOptionCount;
+					bool flag14 = flag12 || flag13;
+					if (flag11)
+					{
+						P2EventSubChoiceTime = DateTime.UtcNow;
+						SetP2EventState(P2EventMachineState.WaitingSubPage, P2EventLastSubmittedFingerprint ?? text2);
+						return true;
+					}
+					double num3 = ((P2EventSubmitTime == DateTime.MinValue) ? 0.0 : (DateTime.UtcNow - P2EventSubmitTime).TotalSeconds);
+					if (!flag9)
+					{
+						if (num3 <= 2.0 && !flag14)
+						{
+							return true;
+						}
+						if (!flag10 && !flag14)
+						{
+							AbortP2Event(p2, "native-not-confirmed-2s");
+							return true;
+						}
+					}
+					else if (!flag3)
+					{
+						if (num3 > 2.0)
+						{
+							AbortP2Event(p2, flag10 ? "backend-timeout-2s" : "native-not-confirmed-2s");
+							return true;
+						}
+						return true;
+					}
+					if (GetEventBoolProperty(obj, "IsFinished"))
+					{
+						CompleteP2Event(p2, BuildP2EventFingerprint(p2, generation, eventIdentity, p2EventPageOrdinal, eventOptions), "native-IsFinished-after-task");
+						return true;
+					}
+					P2EventConfirmedFingerprints.Add(P2EventLastSubmittedFingerprint ?? text2);
+					P2EventPageOrdinal++;
+					CurrentEventPage = P2EventPageOrdinal;
+					GD.Print(string.Format("[AiTeammate][Event] event-choice-observed owner=P2 page={0} optionCount={1} optionsChanged={2} isFinished={3} nativeWasChosen={4} subChoice={5}", p2EventPageOrdinal, num, flag12 || flag13, false, flag10, flag11));
+					LogP2EventChoiceResolved(p2, flag10 ? "native-was-chosen" : "task-completed");
+					if (P2EventSubmitCount >= 8)
+					{
+						AbortP2Event(p2, "max-choices");
+						return true;
+					}
+					P2EventEmptySince = DateTime.MinValue;
+					P2EventSubmitTime = DateTime.UtcNow;
+					string fingerprint2 = BuildP2EventFingerprint(p2, generation, eventIdentity, P2EventPageOrdinal, eventOptions);
+					SetP2EventState(P2EventMachineState.PendingNextChoice, fingerprint2);
+					return true;
+				}
+				if (P2EventState == P2EventMachineState.Idle)
+				{
+					SetP2EventState(P2EventMachineState.PendingInitial, text2);
+				}
+				if (eventOptions == null || eventOptions.Count == 0)
+				{
+					if (P2EventEmptySince == DateTime.MinValue)
+					{
+						P2EventEmptySince = DateTime.UtcNow;
+					}
+					double totalSeconds = (DateTime.UtcNow - P2EventEmptySince).TotalSeconds;
+					if (totalSeconds > 2.0)
+					{
+						AbortP2Event(p2, "empty-options-timeout");
+						return true;
+					}
+					return true;
+				}
+				string text3 = (P2EventFingerprint = BuildP2EventFingerprint(p2, generation, eventIdentity, P2EventPageOrdinal, eventOptions));
+				if (P2EventAbortedFingerprints.Contains(text3))
+				{
+					return true;
+				}
+				if (P2EventConfirmedFingerprints.Contains(text3) || P2EventSubmittedFingerprints.Contains(text3))
+				{
+					if (P2EventDedupLogged.Add(text3))
+					{
+						GD.Print(string.Format("[AiTeammate][Event] event-choice-duplicate-suppressed key={0}", text3));
+					}
+					return true;
+				}
+				if (P2EventSubmitCount >= 8)
+				{
+					AbortP2Event(p2, "max-choices");
+					return true;
+				}
+				bool flag15 = obj is AncientEventModel || obj.GetType().Name.Contains("Ancient");
+				string text4 = (flag15 ? "neow" : "event");
+				string pickId;
+				string source;
+				string reason;
+				int num4 = PickP2EventOption(p2, obj, eventOptions, flag15, out pickId, out source, out reason);
+				if (num4 < 0 || num4 >= eventOptions.Count)
+				{
+					AbortP2Event(p2, "no-viable-option");
+					return true;
+				}
+				if (string.Equals(reason, "repeatable-options-exhausted", StringComparison.Ordinal))
+				{
+					AbortP2Event(p2, "repeatable-options-exhausted");
+					return true;
+				}
+				MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "ChooseOptionForEvent", new Type[2]
+				{
+					typeof(Player),
+					typeof(int)
+				});
+				if (methodInfo == null)
+				{
+					AbortP2Event(p2, "native-api-missing");
+					return true;
+				}
+				P2EventLastSubmittedFingerprint = text3;
+				P2EventLastOptionsFingerprint = text;
+				P2EventLastOptionCount = num;
+				P2EventChosenIndex = num4;
+				P2EventChosenOption = eventOptions[num4];
+				P2EventSubmitCount++;
+				P2EventSubmitTime = DateTime.UtcNow;
+				P2EventSubChoiceTime = DateTime.MinValue;
+				P2EventEmptySince = DateTime.MinValue;
+				P2EventPendingTask = null;
+				P2EventSubmitInProgress = true;
+				P2EventSubmittedFingerprints.Add(text3);
+				RecordP2EventUsedIndex(ComputeOptionsTextKeys(eventOptions), num4);
+				LastChildCardChoiceCompleted = false;
+				SetP2EventState(P2EventMachineState.Submitted, text3);
+				GD.Print(string.Format("[AiTeammate][Event] event-p2-choice-begin owner=P2 page={0}", P2EventPageOrdinal));
+				GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind={0} owner=P2 page={1} options={2} pick={3}", text4, P2EventPageOrdinal, eventOptions.Count, pickId));
+				GD.Print(string.Format("[AiTeammate][Event] event-choice-submit owner=P2 key={0} pick={1} source={2} reason={3}", text3, num4, source, reason));
+				try
+				{
+					List<string> list = new List<string>();
+					for (int i = 0; i < eventOptions.Count; i++)
+					{
+						list.Add("EV:" + eventIdentity + ":" + i);
+					}
+					LocalDuoHost.EventOptionContext eventOptionContext = BuildEventContext(p2);
+					string text5 = LocalDuoHost.EventHpBucket(eventOptionContext.HpRatio);
+					string text6 = "UNKNOWN";
+					if (num4 >= 0 && num4 < eventOptions.Count)
+					{
+						object opt = eventOptions[num4];
+						string key = GetOptionTextKey(opt) ?? "";
+						string text7 = (GetOptionTitle(opt) ?? "") + " " + (GetOptionDescription(opt) ?? "");
+						text6 = LocalDuoHost.EventSemanticTag(LocalDuoHost.ClassifyEventSemantic(key, text7));
+					}
+					string extraFieldsJson = string.Format(CultureInfo.InvariantCulture, "\"ev_id\":\"{0}\",\"ev_idx\":{1},\"ev_sem\":\"{2}\",\"hp_bucket\":\"{3}\",\"ev_gold\":{4},\"ev_curses\":{5}", eventIdentity, num4, text6, text5, eventOptionContext.Gold, eventOptionContext.CurseCount);
+					MacroTraceRecorder.RecordDecision("P2", "event_choice", list, "EV:" + eventIdentity + ":" + num4, source ?? "fallback", extraFieldsJson);
+				}
+				catch
+				{
+				}
+				GD.Print(string.Format("[AiTeammate][Event] event-choice-wait-backend key={0}", text3));
+				int p2PendingOptionTaskCount = GetP2PendingOptionTaskCount(synchronizer);
+				try
+				{
+					methodInfo.Invoke(synchronizer, new object[2] { p2, num4 });
+				}
+				catch (Exception ex2)
+				{
+					P2EventSubmitInProgress = false;
+					string text8 = ex2.ToString();
+					if (text8.IndexOf("Event is not in progress", StringComparison.OrdinalIgnoreCase) >= 0 || text8.IndexOf("already finished", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						GD.Print("[AiTeammate][Event] event-not-in-progress caught: leaving state machine to re-read native finish state");
+						return true;
+					}
+					GD.PrintErr("[AiTeammate][Event] chooseOptMethod exception: " + ex2);
+					AbortP2Event(p2, "native-exception");
+					return true;
+				}
+				finally
+				{
+					P2EventSubmitInProgress = false;
+				}
+				P2EventPendingTask = CaptureP2PendingOptionTask(synchronizer, p2PendingOptionTaskCount);
+				return true;
+			}
+			catch (Exception ex2)
+			{
+				GD.PrintErr("[AiTeammate][Flow] ResolveP2PendingEvent exception: " + ex2);
+				try
+				{
+					AbortP2Event(p2, "native-exception");
+				}
+				catch
+				{
+				}
+				return true;
+			}
+			finally
+			{
+				P2EventSubmitInProgress = false;
+			}
+		}
+
+		private static object FindP2EventForResolver(object synchronizer, Player p2)
+		{
+			try
+			{
+				MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "GetEventForPlayer", new Type[1] { typeof(Player) });
+				if (methodInfo != null)
+				{
+					object obj = methodInfo.Invoke(synchronizer, new object[1] { p2 });
+					if (obj != null)
+					{
+						return obj;
+					}
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(synchronizer.GetType(), "Events");
+				IEnumerable enumerable = ((propertyInfo != null) ? (propertyInfo.GetValue(synchronizer, null) as IEnumerable) : null);
+				if (enumerable != null)
+				{
+					foreach (object item in enumerable)
+					{
+						if (item != null)
+						{
+							PropertyInfo propertyInfo2 = AccessTools.Property(item.GetType(), "Owner");
+							Player player = ((propertyInfo2 != null) ? (propertyInfo2.GetValue(item, null) as Player) : null);
+							if (player != null && (player == p2 || player.NetId == p2.NetId || player.NetId == TurnCoordinator.GetPlayer2NetId()))
+							{
+								return item;
+							}
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		private static bool GetEventBoolProperty(object ev, string name)
+		{
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(ev.GetType(), name);
+				if (propertyInfo == null)
+				{
+					propertyInfo = ev.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				}
+				if (propertyInfo != null)
+				{
+					object value = propertyInfo.GetValue(ev, null);
+					if (value is bool)
+					{
+						return (bool)value;
+					}
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		private static IList GetEventOptions(object ev)
+		{
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(ev.GetType(), "CurrentOptions");
+				if (propertyInfo == null)
+				{
+					propertyInfo = ev.GetType().GetProperty("CurrentOptions", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				}
+				if (propertyInfo != null)
+				{
+					return propertyInfo.GetValue(ev, null) as IList;
+				}
+			}
+			catch
+			{
+			}
+			return null;
+		}
+
+		private static bool GetOptionWasChosen(object opt)
+		{
+			if (opt == null)
+			{
+				return false;
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(opt.GetType(), "WasChosen");
+				if (propertyInfo == null)
+				{
+					propertyInfo = opt.GetType().GetProperty("WasChosen", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				}
+				if (propertyInfo != null)
+				{
+					object value = propertyInfo.GetValue(opt, null);
+					if (value is bool)
+					{
+						return (bool)value;
+					}
+				}
+			}
+			catch
+			{
+			}
+			return false;
+		}
+
+		private static IList GetP2PendingOptionTasks(object synchronizer)
+		{
+			try
+			{
+				FieldInfo fieldInfo = AccessTools.Field(synchronizer.GetType(), "_pendingOptionTasks");
+				return (fieldInfo != null) ? (fieldInfo.GetValue(synchronizer) as IList) : null;
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		private static int GetP2PendingOptionTaskCount(object synchronizer)
+		{
+			IList p2PendingOptionTasks = GetP2PendingOptionTasks(synchronizer);
+			return (p2PendingOptionTasks != null) ? p2PendingOptionTasks.Count : 0;
+		}
+
+		private static Task CaptureP2PendingOptionTask(object synchronizer, int countBefore)
+		{
+			IList p2PendingOptionTasks = GetP2PendingOptionTasks(synchronizer);
+			if (p2PendingOptionTasks == null || p2PendingOptionTasks.Count <= countBefore)
+			{
+				return null;
+			}
+			return p2PendingOptionTasks[p2PendingOptionTasks.Count - 1] as Task;
+		}
+
+		private static bool IsP2EventSubChoiceInFlight(Player p2)
+		{
+			if (TurnCoordinator.P2PendingChoiceCount > 0)
+			{
+				return true;
+			}
+			if (RewardGateActive)
+			{
+				return true;
+			}
+			return false;
+		}
+
+		private static string ComputeOptionsTextKeys(IList options)
+		{
+			if (options == null || options.Count == 0)
+			{
+				return "empty";
+			}
+			List<string> list = new List<string>();
+			for (int i = 0; i < options.Count; i++)
+			{
+				object obj = options[i];
+				string text = ((obj != null) ? GetOptionTextKey(obj) : "");
+				if (string.IsNullOrEmpty(text))
+				{
+					text = "idx" + i;
+				}
+				list.Add(i + ":" + text);
+			}
+			return string.Join(";", list.ToArray());
+		}
+
+		private static string BuildP2EventFingerprint(Player p2, string generation, string eventId, int page, IList opts)
+		{
+			return string.Format("{0}|owner=P2:{1}|event={2}|page={3}|options={4}|keys={5}", generation ?? "no-generation", (p2 != null) ? p2.NetId : 0, eventId ?? "unknown", page, ComputeOptionsFingerprint(opts), ComputeOptionsTextKeys(opts));
+		}
+
+		private static void RecordP2EventUsedIndex(string optionSetKey, int index)
+		{
+			if (index >= 0)
+			{
+				string key = optionSetKey ?? "empty";
+				HashSet<int> value;
+				if (!P2EventUsedIndicesByOptions.TryGetValue(key, out value))
+				{
+					value = new HashSet<int>();
+					P2EventUsedIndicesByOptions[key] = value;
+				}
+				value.Add(index);
+			}
+		}
+
+		private static string GetP2OptionPickId(object opt, int idx)
+		{
+			string optionTitle = GetOptionTitle(opt);
+			if (!string.IsNullOrEmpty(optionTitle))
+			{
+				return optionTitle;
+			}
+			string optionTextKey = GetOptionTextKey(opt);
+			if (!string.IsNullOrEmpty(optionTextKey))
+			{
+				return optionTextKey;
+			}
+			return idx.ToString();
+		}
+
+		private static bool IsExitLikeOption(object opt)
+		{
+			string text = ((GetOptionTitle(opt) ?? "") + " " + (GetOptionTextKey(opt) ?? "") + " " + (GetOptionDescription(opt) ?? "")).ToLowerInvariant();
+			return text.Contains("exit") || text.Contains("leave") || text.Contains("proceed") || text.Contains("continue") || text.Contains("离开") || text.Contains("退出") || text.Contains("继续") || text.Contains("离去");
+		}
+
+		private static int FindUnusedP2EventOption(IList opts, HashSet<int> used)
+		{
+			int num = -1;
+			for (int i = 0; i < opts.Count; i++)
+			{
+				if (used != null && used.Contains(i))
+				{
+					continue;
+				}
+				object obj = opts[i];
+				if (obj != null && !GetOptionIsLocked(obj))
+				{
+					if (IsExitLikeOption(obj))
+					{
+						return i;
+					}
+					if (num < 0)
+					{
+						num = i;
+					}
+				}
+			}
+			return num;
+		}
+
+		private static int PickP2EventOption(Player p2, object p2Event, IList curOpts, bool isAncient, out string pickId, out string source, out string reason)
+		{
+			pickId = "0";
+			source = "fallback";
+			reason = "fallback";
+			if (curOpts == null || curOpts.Count == 0)
+			{
+				return -1;
+			}
+			if (ObserverMode.IsObserverOnlyActive())
+			{
+				source = "observer";
+				reason = "observer-only-readonly";
+				return -1;
+			}
+			if (curOpts.Count == 1)
+			{
+				object obj = curOpts[0];
+				bool flag = false;
+				try
+				{
+					PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), "IsProceed");
+					flag = propertyInfo != null && (bool)propertyInfo.GetValue(obj, null);
+				}
+				catch
+				{
+				}
+				pickId = GetP2OptionPickId(obj, 0);
+				source = "dialogue";
+				reason = (flag ? "proceed" : "single-option");
+				return 0;
+			}
+			int chosenIdx = -1;
+			bool flag2 = false;
+			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2) && (isAncient || AlphaDefectSessionManager.IsEventCanaryEnabled()))
+			{
+				try
+				{
+					EventModel adEvModel = p2Event as EventModel;
+					List<EventOption> adOpts = new List<EventOption>(curOpts.Count);
+					List<int> adValid = new List<int>();
+					for (int bi = 0; bi < curOpts.Count; bi++)
+					{
+						EventOption eo = curOpts[bi] as EventOption;
+						adOpts.Add(eo);
+						if (eo != null && !eo.IsLocked) adValid.Add(bi);
+					}
+					MacroDecisionResult adRes = isAncient
+						? AlphaDefectMacroEngine.EvaluateAncientEventRelic(p2, GetRunState() as RunState, adEvModel, adOpts, adValid)
+						: AlphaDefectMacroEngine.EvaluateEvent(p2, GetRunState() as RunState, adEvModel, adOpts);
+					if (adRes.Success && adRes.ChosenIndex >= 0 && adRes.ChosenIndex < curOpts.Count
+						&& (adOpts[adRes.ChosenIndex] == null || adOpts[adRes.ChosenIndex].WillKillPlayer == null || !adOpts[adRes.ChosenIndex].WillKillPlayer(p2)))
+					{
+						chosenIdx = adRes.ChosenIndex;
+						pickId = adRes.ChosenLabel ?? GetP2OptionPickId(curOpts[chosenIdx], chosenIdx);
+						source = "alphadefect_onnx";
+						reason = "alphadefect_onnx";
+						flag2 = true;
+						List<string> evCands = new List<string>(adOpts.Count);
+						for (int ei = 0; ei < adOpts.Count; ei++)
+						{
+							evCands.Add(adOpts[ei] != null && !string.IsNullOrEmpty(adOpts[ei].TextKey) ? adOpts[ei].TextKey : ("opt_" + ei));
+						}
+						MacroTraceRecorder.RecordDecision("P" + p2.NetId, "event_choice", evCands, pickId, "alphadefect_onnx",
+							AlphaDefectMacroEngine.BuildAttributionFieldsJson(adRes, p2));
+					}
+					else if (!adRes.Success && !string.IsNullOrEmpty(adRes.FallbackReason))
+					{
+						HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-model-event fallback reason=" + adRes.FallbackReason);
+					}
+				}
+				catch (Exception exAdModEv)
+				{
+					HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-model-event fallback: " + exAdModEv.GetType().Name + ": " + exAdModEv.Message);
+				}
+			}
+			if (!flag2 && !EventStrategistMissing)
+			{
+				flag2 = TryEvaluateEventViaStrategist(p2, p2Event, curOpts, isAncient, out chosenIdx, out pickId, out source, out reason);
+			}
+			if (!flag2)
+			{
+				string pickId2;
+				int num = EvaluateEventOptionFallback(p2, p2Event, curOpts, out pickId2);
+				if (num >= 0 && num < curOpts.Count)
+				{
+					chosenIdx = num;
+					pickId = pickId2;
+					source = "event-semantics";
+					reason = "unified-evaluator";
+					flag2 = true;
+				}
+			}
+			if (isAncient && !flag2)
+			{
+				string sourceRule;
+				int num2 = EvaluateAncientOptionHeuristic(p2, curOpts, out pickId, out sourceRule);
+				if (num2 >= 0 && num2 < curOpts.Count)
+				{
+					chosenIdx = num2;
+					source = sourceRule;
+					reason = "neow-heuristic";
+					flag2 = true;
+				}
+			}
+			if (chosenIdx < 0 || chosenIdx >= curOpts.Count)
+			{
+				chosenIdx = EvaluateEventOptionFallback(p2, p2Event, curOpts, out pickId);
+				source = "event-semantics";
+				reason = "unified-evaluator";
+			}
+			if (chosenIdx < 0 || chosenIdx >= curOpts.Count)
+			{
+				chosenIdx = 0;
+				pickId = GetP2OptionPickId(curOpts[0], 0);
+				reason = "bounded-fallback";
+				source = "fallback";
+			}
+			string key = ComputeOptionsTextKeys(curOpts);
+			HashSet<int> value;
+			if (P2EventUsedIndicesByOptions.TryGetValue(key, out value) && value != null && value.Contains(chosenIdx) && curOpts.Count > 1)
+			{
+				int num3 = FindUnusedP2EventOption(curOpts, value);
+				if (num3 < 0)
+				{
+					reason = "repeatable-options-exhausted";
+					return -1;
+				}
+				chosenIdx = num3;
+				pickId = GetP2OptionPickId(curOpts[num3], num3);
+				source = "state-machine";
+				reason = "avoid-repeat";
+			}
+			return chosenIdx;
+		}
+
+		private static void LogP2EventChoiceResolved(Player p2, string reason)
+		{
+			string text = "event";
+			GD.Print(string.Format("[AiTeammate][Event] event-choice-backend-confirmed key={0}", P2EventLastSubmittedFingerprint ?? P2EventFingerprint ?? "none"));
+			GD.Print(string.Format("[AiTeammate][Event] event-p2-choice-resolved owner=P2 page={0}", P2EventPageOrdinal));
+			GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} reason={2} source={3}", text, (P2EventChosenOption != null) ? GetP2OptionPickId(P2EventChosenOption, P2EventChosenIndex) : "0", reason ?? "resolved", "native"));
+		}
+
+		private static void CompleteP2Event(Player p2, string fingerprint, string reason)
+		{
+			if (P2EventState == P2EventMachineState.Completed)
+			{
+				return;
+			}
+			SetP2EventState(P2EventMachineState.Completed, fingerprint);
+			GD.Print(string.Format("[AiTeammate][Event] event-finished owner=P2 finalPage={0} reason={1}", P2EventPageOrdinal, reason ?? "unknown"));
+			P2EventPendingTask = null;
+			P2EventChosenOption = null;
+			P2EventChosenIndex = -1;
+			P2EventManualTakeover = false;
+			IsSubPageManualInteracting = false;
+			try
+			{
+				TryCompleteEventRewardGate("event-completed");
+			}
+			catch
+			{
+			}
+			try
+			{
+				ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+				if (player1NetId != 0)
+				{
+					TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:event-completed", false);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static void AbortP2Event(Player p2, string reason)
+		{
+			if (P2EventState != P2EventMachineState.FailedOpen)
+			{
+				string text = P2EventFingerprint ?? P2EventLastSubmittedFingerprint ?? "none";
+				SetP2EventState(P2EventMachineState.FailedOpen, text);
+				GD.Print(string.Format("[AiTeammate][Event] event-choice-abort owner=P2 reason={0}", reason ?? "unknown"));
+				P2EventAbortedFingerprints.Add(text);
+				P2EventPendingTask = null;
+				P2EventChosenOption = null;
+				P2EventChosenIndex = -1;
+				IsSubPageManualInteracting = false;
+				ReleaseP2EventGates(p2, reason);
+			}
+		}
+
+		private static void ReleaseP2EventGates(Player p2, string reason)
+		{
+			try
+			{
+				ModEntry.SuppressControlSwitchUi = false;
+			}
+			catch
+			{
+			}
+			P2EventManualTakeover = true;
+			try
+			{
+				TryCompleteEventRewardGate("event-choice-abort");
+			}
+			catch
+			{
+			}
+			try
+			{
+				if (RewardGateActive && RewardGateBackendCompleted)
+				{
+					ReleaseRewardGate("event-choice-abort");
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+				if (player1NetId != 0)
+				{
+					TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:event-choice-abort", false);
+				}
+			}
+			catch
+			{
+			}
+			GD.Print(string.Format("[AiTeammate][Event] event-gate-release owner=P2 reason={0}", reason ?? "unknown"));
+		}
+	}
+
+	public static class AutopilotFuse
+	{
+		private static Dictionary<string, int> OfferCounts = new Dictionary<string, int>();
+
+		private static Dictionary<string, bool> OpenCircuits = new Dictionary<string, bool>();
+
+		private static Dictionary<string, DateTime> ResolvedTimestamps = new Dictionary<string, DateTime>();
+
+		public static Action<string> Sink;
+
+		public static List<string> LogLines = new List<string>();
+
+		public static bool IsOpen(string kind, string fingerprint)
+		{
+			return OpenCircuits.ContainsKey(kind + ":" + fingerprint);
+		}
+
+		public static bool TryBeginOffer(string kind, string fingerprint)
+		{
+			return TryBeginOffer(kind, fingerprint, false);
+		}
+
+		public static bool TryBeginOffer(string kind, string fingerprint, bool allowFastRepeatAfterResolved)
+		{
+			string text = kind + ":" + fingerprint;
+			if (OpenCircuits.ContainsKey(text))
+			{
+				Log("[AiTeammate][Fuse] autopilot-circuit-blocked target=" + text + " (session-permanent)");
+				return false;
+			}
+			DateTime value;
+			if (!allowFastRepeatAfterResolved && ResolvedTimestamps.TryGetValue(text, out value))
+			{
+				double totalSeconds = (DateTime.UtcNow - value).TotalSeconds;
+				if (totalSeconds < 2.0)
+				{
+					OpenCircuits[text] = true;
+					Log("[AiTeammate][Fuse] autopilot-circuit-open target=" + text + " offers=2 (session-permanent)");
+					return false;
+				}
+			}
+			int value2 = 0;
+			OfferCounts.TryGetValue(text, out value2);
+			value2++;
+			OfferCounts[text] = value2;
+			if (value2 >= 2)
+			{
+				OpenCircuits[text] = true;
+				Log("[AiTeammate][Fuse] autopilot-circuit-open target=" + text + " offers=" + value2 + " (session-permanent)");
+				return false;
+			}
+			return true;
+		}
+
+		public static void MarkResolved(string kind, string fingerprint)
+		{
+			string key = kind + ":" + fingerprint;
+			if (!OpenCircuits.ContainsKey(key))
+			{
+				OfferCounts.Remove(key);
+				ResolvedTimestamps[key] = DateTime.UtcNow;
+			}
+		}
+
+		public static void TripCircuit(string kind, string fingerprint)
+		{
+			string text = kind + ":" + fingerprint;
+			OpenCircuits[text] = true;
+			Log("[AiTeammate][Fuse] autopilot-circuit-open target=" + text + " offers=2 (session-permanent)");
+		}
+
+		private static void Log(string line)
+		{
+			try
+			{
+				Action<string> sink = Sink;
+				if (sink != null)
+				{
+					sink(line);
+				}
+				else
+				{
+					LogLines.Add(line);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static void ResetForTests()
+		{
+			OfferCounts.Clear();
+			OpenCircuits.Clear();
+			ResolvedTimestamps.Clear();
+			LogLines.Clear();
+		}
+	}
+
+	public static class FlowPatches
+	{
+		public static class RunStartLifecyclePatches
+		{
+			public static void RunManagerLaunchPrefix()
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					TurnCoordinator.ResetRunStartIdentityState();
+				}
+			}
+
+			public static void RunManagerLaunchPostfix()
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					TurnCoordinator.ResetRunStartIdentityToP1("run-manager-launch");
+				}
+			}
+		}
+
+		public static class EndTurnButtonSetStateGuardPatch
+		{
+			public static bool Prefix(NEndTurnButton __instance, ref object newState)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					int num = -1;
+					try
+					{
+						if (newState != null)
+						{
+							num = Convert.ToInt32(newState);
+						}
+					}
+					catch
+					{
+					}
+					string text = ((newState != null) ? newState.ToString() : "unknown");
+					CombatManager instance = CombatManager.Instance;
+					CombatState combatState = ((instance != null) ? instance.DebugOnlyGetState() : null);
+					bool flag = combatState != null && combatState.CurrentSide == CombatSide.Player;
+					if (!TurnCoordinator.IsPlayPhase() && (!flag || num != 0) && num != 2)
+					{
+						GD.Print(string.Format("[AiTeammate][Coord] endturn-nonplayphase-setstate-blocked requested={0}", text));
+						TurnCoordinator.LogEndTurnButtonStateAudit(text, "non-playphase", "SetState", __instance);
+						return false;
+					}
+					Player player = FlowCoordinator.GetPlayer1();
+					bool flag2 = !TurnCoordinator.IsPlayer1Dead() && player != null && instance != null && !instance.IsPlayerReadyToEndTurn(player);
+					FieldInfo fieldInfo = AccessTools.Field(__instance.GetType(), "_state");
+					PropertyInfo propertyInfo = AccessTools.Property(__instance.GetType(), "State");
+					object obj2 = ((fieldInfo != null) ? fieldInfo.GetValue(__instance) : ((propertyInfo != null) ? propertyInfo.GetValue(__instance, null) : null));
+					int num2 = ((obj2 != null) ? Convert.ToInt32(obj2) : (-1));
+					if (flag2 && (TurnCoordinator.IsDeploying || TurnCoordinator.P2ActionSenderScopeDepth > 0) && num == 1)
+					{
+						Type type = AccessTools.TypeByName("MegaCrit.Sts2.Core.Nodes.Combat.NEndTurnButton+State");
+						if (type != null)
+						{
+							newState = Enum.ToObject(type, 0);
+							num = 0;
+							text = "Enabled";
+							GD.Print("[AiTeammate][Coord] endturn-p2-deploy-elevated-to-enabled");
+						}
+					}
+					if (num2 == 2 && num != 2)
+					{
+						TurnCoordinator.LastEndTurnAnimInUtc = DateTime.UtcNow;
+						if (num == 1)
+						{
+							MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "AnimIn");
+							if (methodInfo != null)
+							{
+								methodInfo.Invoke(__instance, null);
+								GD.Print("[AiTeammate][Coord] endturn-animin-invoked-for-disabled from=Hidden");
+							}
+						}
+					}
+					if (num != 0)
+					{
+						TurnCoordinator.LogEndTurnButtonStateAudit(text, "auto", "SetState", __instance);
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Coord] EndTurnButtonSetStateGuardPatch error: " + ex);
+				}
+				return true;
+			}
+		}
+
+		public static class EndTurnButtonRefreshEnabledPostfixPatch
+		{
+			public static void Postfix(NEndTurnButton __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (__instance == null)
+					{
+						return;
+					}
+					FieldInfo fieldInfo = AccessTools.Field(__instance.GetType(), "_state");
+					PropertyInfo propertyInfo = AccessTools.Property(__instance.GetType(), "State");
+					object obj = ((fieldInfo != null) ? fieldInfo.GetValue(__instance) : ((propertyInfo != null) ? propertyInfo.GetValue(__instance, null) : null));
+					int num = -1;
+					try
+					{
+						if (obj != null)
+						{
+							num = Convert.ToInt32(obj);
+						}
+					}
+					catch
+					{
+					}
+					string state = ((obj != null) ? obj.ToString() : "unknown");
+					if (num != 0 || !__instance.Visible)
+					{
+						TurnCoordinator.LogEndTurnButtonStateAudit(state, "auto", "RefreshEnabled", __instance);
+					}
+					TurnCoordinator.HealEndTurnButtonIfMisplaced(__instance, "RefreshEnabled");
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class MapSelectionVotePatch
+		{
+			public static bool Prefix(object __instance, Player player, ref MapLocation source, object destination)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (!source.coord.HasValue)
+					{
+						FieldInfo fieldInfo = AccessTools.Field(__instance.GetType(), "_acceptingVotesFromSource");
+						if (fieldInfo != null)
+						{
+							MapLocation mapLocation = (MapLocation)fieldInfo.GetValue(__instance);
+							if (mapLocation.coord.HasValue)
+							{
+								source = mapLocation;
+							}
+						}
+						IRunState runState = FlowCoordinator.GetRunState();
+						if (!source.coord.HasValue && runState != null && runState.CurrentMapCoord.HasValue)
+						{
+							GD.PrintErr("[AiTeammate][Flow] route-follow-rejected reason=source-not-aligned-with-active-location");
+							return false;
+						}
+					}
+					if (FlowCoordinator.IsRewardGateActive())
+					{
+						return FlowCoordinator.BeforeMapVote(__instance, player, source, destination);
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] MapSelectionVotePatch prefix exception: " + ex);
+				}
+				return true;
+			}
+
+			public static void Postfix(object __instance, Player player, MapLocation source, object destination, bool __runOriginal)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (!__runOriginal || !FlowCoordinator.AutoRouteFollowEnabled)
+					{
+						return;
+					}
+					if (!source.coord.HasValue && FlowCoordinator.GetRunState() != null && FlowCoordinator.GetRunState().CurrentMapCoord.HasValue)
+					{
+						GD.PrintErr("[AiTeammate][Flow] route-follow-rejected reason=source-coord-null");
+					}
+					else
+					{
+						if (!FlowCoordinator.BeforeMapVote(__instance, player, source, destination))
+						{
+							return;
+						}
+						Player player2 = FlowCoordinator.GetPlayer1();
+						Player player3 = FlowCoordinator.GetPlayer2();
+						if (player2 == null || player3 == null || player == null || player.NetId != player2.NetId || destination == null)
+						{
+							return;
+						}
+						string text = "(0,0)";
+						try
+						{
+							PropertyInfo property = destination.GetType().GetProperty("coord");
+							if (property == null)
+							{
+								property = destination.GetType().GetProperty("Coord");
+							}
+							if (property != null)
+							{
+								object value = property.GetValue(destination, null);
+								if (value != null)
+								{
+									text = value.ToString();
+								}
+							}
+							else
+							{
+								FieldInfo field = destination.GetType().GetField("coord");
+								if (field == null)
+								{
+									field = destination.GetType().GetField("Coord");
+								}
+								if (field != null)
+								{
+									object value = field.GetValue(destination);
+									if (value != null)
+									{
+										text = value.ToString();
+									}
+								}
+							}
+						}
+						catch
+						{
+						}
+						string text2 = FlowCoordinator.DestinationKey(destination);
+						if (!string.IsNullOrEmpty(text2))
+						{
+							text = text2;
+						}
+						bool flag = false;
+						try
+						{
+							MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "GetVote", new Type[1] { typeof(Player) });
+							if (methodInfo != null)
+							{
+								object obj2 = methodInfo.Invoke(__instance, new object[1] { player3 });
+								if (obj2 != null)
+								{
+									PropertyInfo property2 = obj2.GetType().GetProperty("HasValue");
+									if (property2 != null)
+									{
+										flag = (bool)property2.GetValue(obj2, null);
+									}
+								}
+							}
+						}
+						catch
+						{
+						}
+						if (flag)
+						{
+							GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=DRA", text));
+						}
+						else
+						{
+							if (!FlowCoordinator.TryReserveRoute(FlowCoordinator.CurrentRunGeneration(), text))
+							{
+								return;
+							}
+							if (AutopilotFuse.TryBeginOffer("route-follow", "coord=" + text))
+							{
+								try
+								{
+									MethodInfo methodInfo2 = AccessTools.Method(__instance.GetType(), "PlayerVotedForMapCoord");
+									if (methodInfo2 != null)
+									{
+										ParameterInfo[] parameters = methodInfo2.GetParameters();
+										if (parameters.Length == 3)
+										{
+											methodInfo2.Invoke(__instance, new object[3] { player3, source, destination });
+										}
+										else if (parameters.Length == 2)
+										{
+											methodInfo2.Invoke(__instance, new object[2] { player3, destination });
+										}
+										AutopilotFuse.MarkResolved("route-follow", "coord=" + text);
+										GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=AiTeammateBridge", text));
+										if (LocalDuoHost.IsLocalDuoHostActive && !ObserverMode.IsObserverOnlyActive())
+										{
+											List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(FlowCoordinator.GetRunState());
+											for (int i = 0; i < managedBotPlayers.Count; i++)
+											{
+												Player player4 = managedBotPlayers[i];
+												if (player4 != null && player4.NetId != player3.NetId)
+												{
+													try
+													{
+														if (parameters.Length == 3)
+														{
+															methodInfo2.Invoke(__instance, new object[3] { player4, source, destination });
+														}
+														else if (parameters.Length == 2)
+														{
+															methodInfo2.Invoke(__instance, new object[2] { player4, destination });
+														}
+														GD.Print(string.Format("[AiTeammate][Flow] bot-route-follow netId={0} coord={1}", player4.NetId, text));
+													}
+													catch
+													{
+													}
+												}
+											}
+										}
+									}
+									return;
+								}
+								catch (Exception ex)
+								{
+									GD.PrintErr("[AiTeammate][Flow] Bridge P2 route vote failed: " + ex.Message);
+									return;
+								}
+							}
+							GD.PrintErr("[AiTeammate][Flow] route-follow blocked by fuse: coord=" + text);
+						}
+					}
+				}
+				catch (Exception ex2)
+				{
+					GD.PrintErr("[AiTeammate][Flow] MapSelectionVotePatch exception: " + ex2);
+				}
+			}
+		}
+
+		public static class CardRewardOnSelectPatch
+		{
+			public static void Prefix(CardReward __instance)
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					try
+					{
+						RewardBackendFlow.EnqueuePendingCardReward(__instance);
+						RewardBackendFlow.NotifyCardRewardSelectBegin(__instance);
+					}
+					catch
+					{
+					}
+					if (__instance != null && __instance.Player.NetId == TurnCoordinator.GetPlayer2NetId())
+					{
+						GD.Print("[AiTeammate][Flow] p2-choice-offer kind=card-reward owner=P2 native=true fingerprint=" + FlowCoordinator.RewardFingerprint(__instance));
+					}
+				}
+			}
+
+			public static void Postfix(CardReward __instance, Task __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				if (__result != null)
+				{
+					__result.ContinueWith(delegate
+					{
+						try
+						{
+							RewardBackendFlow.NotifyCardRewardSelectEnd(__instance);
+						}
+						catch
+						{
+						}
+					});
+					return;
+				}
+				try
+				{
+					RewardBackendFlow.NotifyCardRewardSelectEnd(__instance);
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class RewardsScreenReadyPatch
+		{
+			public static void Postfix(NRewardsScreen __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (__instance == null)
+					{
+						return;
+					}
+					TurnCoordinator.EnforceLocalPlayer1Identity("NRewardsScreen._Ready");
+					if (!RewardBackendFlow.IsManagedScreen(__instance))
+					{
+						FlowCoordinator.BeginRewardGate(__instance);
+						FlowCoordinator.TrackRewardScreen(__instance);
+						Callable.From(delegate
+						{
+							FlowCoordinator.TryAutoClaimP2Rewards(__instance);
+						}).CallDeferred();
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class RewardRuntimeGatePatches
+		{
+			public static void CombatManagerEndCombatPrefix()
+			{
+				try
+				{
+					if (ObserverMode.IsObserverOnlyActive())
+					{
+						CombatState state = ((CombatManager.Instance != null) ? CombatManager.Instance.DebugOnlyGetState() : null);
+						BattleTraceRecorder.EndBattle("win", state);
+					}
+				}
+				catch
+				{
+				}
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					TurnCoordinator.EnforceLocalPlayer1Identity("CombatManager.EndCombatInternal");
+				}
+				catch
+				{
+				}
+			}
+
+			public static void RewardsSetBeginPrefix()
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					TurnCoordinator.EnforceLocalPlayer1Identity("RewardsSetSynchronizer.BeginRewardsSet");
+				}
+				catch
+				{
+				}
+			}
+
+			public static void RewardsScreenShowScreenPrefix()
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					TurnCoordinator.EnforceLocalPlayer1Identity("NRewardsScreen.ShowScreen");
+				}
+				catch
+				{
+				}
+			}
+
+			public static void RewardButtonGetRewardPostfix(object __instance, Task __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.BeginRewardSelectionFromButton(__instance, __result);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-button-task-observer-failed exception=" + ex);
+				}
+			}
+
+			public static void RewardButtonReloadPostfix(NRewardButton __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.FormatP2PotionRewardButton(__instance);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-button-reload-observer-failed exception=" + ex);
+				}
+			}
+
+			public static void RewardsCompletedSignalPostfix(NRewardsScreen __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.MarkRewardCompletedSignal(__instance);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-completed-signal-observer-failed exception=" + ex);
+				}
+			}
+
+			public static void RewardsScreenUpdatePostfix(NRewardsScreen __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.MarkRewardScreenCompleted(__instance, "NRewardsScreen.UpdateScreenState");
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-screen-state-observer-failed exception=" + ex);
+				}
+			}
+
+			public static void RewardsSetCompletePostfix(object __instance, object setState, object completeState)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					RewardsSet set = null;
+					if (setState != null)
+					{
+						FieldInfo fieldInfo = AccessTools.Field(setState.GetType(), "set");
+						if (fieldInfo != null)
+						{
+							set = fieldInfo.GetValue(setState) as RewardsSet;
+						}
+					}
+					string text = ((completeState != null) ? completeState.ToString() : "unknown");
+					bool flag = text.IndexOf("Skipped", StringComparison.OrdinalIgnoreCase) >= 0;
+					GD.Print("[AiTeammate][Flow] reward-set-native-complete state=" + text + " isSkipped=" + flag);
+					FlowCoordinator.MarkRewardSetCompletedNative(set, "RewardsSetSynchronizer.CompleteRewardsSet:" + text, flag);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-set-observer-failed exception=" + ex);
+					FlowCoordinator.RecheckRewardGate("RewardsSetSynchronizer.CompleteRewardsSet:fallback");
+				}
+			}
+
+			public static void RewardSkippedFromPostfix(NRewardsScreen __instance, Control button)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (button != null)
+					{
+						PropertyInfo propertyInfo = AccessTools.Property(button.GetType(), "Reward");
+						object obj = ((propertyInfo != null) ? propertyInfo.GetValue(button, null) : null);
+						if (obj != null)
+						{
+							GD.Print("[AiTeammate][Flow] reward-button-skipped-native type=" + obj.GetType().Name);
+							FlowCoordinator.MarkRewardBackendSkipped(obj, "button-skipped");
+						}
+					}
+					FlowCoordinator.RecheckRewardGate("NRewardsScreen.RewardSkippedFrom");
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-skipped-from-observer-failed exception=" + ex);
+				}
+			}
+
+			public static void AfterOverlayClosedPostfix(NRewardsScreen __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.RecheckRewardGate("NRewardsScreen.AfterOverlayClosed");
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] reward-after-overlay-closed-observer-failed exception=" + ex);
+				}
+			}
+
+			public static bool ExitCurrentRoomPrefix(ref Task<AbstractRoom> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					return FlowCoordinator.BeforeExitCurrentRoom(ref __result);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] room-exit-gate-blocked exception=" + ex);
+					__result = FlowCoordinator.BlockRoomExitOnGateError(ex);
+					return false;
+				}
+			}
+
+			public static bool MoveToMapCoordActionPrefix(object __instance, ref Task __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					return FlowCoordinator.BeforeMoveToMapCoordAction(__instance, ref __result);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] route-follow-rejected action=MoveToMapCoordAction reason=gate-exception exception=" + ex);
+					__result = Task.CompletedTask;
+					return false;
+				}
+			}
+		}
+
+		public static class RelicSelectFromScreenPatch
+		{
+			public static bool Prefix(Player player, IReadOnlyList<RelicModel> relics, ref Task<RelicModel> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					ulong num = ((player != null) ? player.NetId : 0);
+					GD.Print(string.Format("[AiTeammate][Flow] probe: FromChooseARelicScreen enter player={0} count={1}", num, (relics != null) ? relics.Count : 0));
+					Player player2 = FlowCoordinator.GetPlayer2();
+					ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+					bool flag = false;
+					if (player2 != null && player != null && (player == player2 || player.NetId == player2.NetId))
+					{
+						flag = true;
+					}
+					else if (player != null && player2NetId != 0 && player.NetId == player2NetId)
+					{
+						flag = true;
+					}
+					else if (player != null && player.NetId == 76561199137958002L)
+					{
+						flag = true;
+					}
+					else if (num != 0 && player2 != null && num == player2.NetId)
+					{
+						flag = true;
+					}
+					else if (num != 0 && player2NetId != 0 && num == player2NetId)
+					{
+						flag = true;
+					}
+					if (!flag && player != null && TurnCoordinator.IsManagedBotNetId(player.NetId))
+					{
+						flag = true;
+					}
+					if (!flag && num != 0 && TurnCoordinator.IsManagedBotNetId(num))
+					{
+						flag = true;
+					}
+					if (flag)
+					{
+						Player player3 = ((player != null && TurnCoordinator.IsManagedBotNetId(player.NetId)) ? player : (player2 ?? player));
+						int num2 = ((relics != null) ? relics.Count : 0);
+						List<string> list = new List<string>();
+						if (relics != null)
+						{
+							for (int i = 0; i < relics.Count; i++)
+							{
+								if (relics[i] != null)
+								{
+									list.Add(relics[i].Id.ToString());
+								}
+							}
+						}
+						string text = string.Join(",", list.ToArray());
+						string fingerprint = text + ":p" + ((player3 != null) ? player3.NetId : 2);
+						if (!AutopilotFuse.TryBeginOffer("relic", fingerprint))
+						{
+							GD.Print("[AiTeammate][Flow] relic circuit-open: fail-open to manual selection");
+							return true;
+						}
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=A owner=P{0} count={1} relics={2}", (player3 != null) ? player3.NetId : 2, num2, text));
+						string pickId;
+						string source;
+						int chosenIndex;
+						string coreError;
+						string scoresStr;
+						RelicModel result = FlowCoordinator.EvaluateRelicSelection(player3, relics, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+						AutopilotFuse.MarkResolved("relic", fingerprint);
+						if (source == "core")
+						{
+							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason=core scores={1} relic={2}", chosenIndex, scoresStr ?? "none", pickId));
+						}
+						else
+						{
+							string arg = "core-error:" + (coreError ?? "unknown") + " fallback=relic-score-highest";
+							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason={1} scores=none relic={2}", chosenIndex, arg, pickId));
+						}
+						__result = Task.FromResult(result);
+						return false;
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] RelicSelectFromScreenPatch exception: " + ex);
+				}
+				return true;
+			}
+		}
+
+	/// <summary>
+	/// Directive #5.237 Task 1: Pure, Godot-free treasure-room vote retry cooldown & P1-taken-index avoidance policy.
+	/// </summary>
+	public static class TreasureVoteRetryPolicy5_237
+	{
+		public const double VoteRetryCooldownSeconds = 1.5;
+		public const double RenderedPollIntervalSeconds = 0.5;
+		public const int MaxAttemptsPerFloor = 8;
+
+		private static readonly object _sync = new object();
+		private static int _lastFloor = -1;
+		private static readonly HashSet<ulong> _confirmedBots = new HashSet<ulong>();
+		private static readonly Dictionary<ulong, double> _lastAttemptSec = new Dictionary<ulong, double>();
+		private static readonly Dictionary<ulong, int> _attemptCount = new Dictionary<ulong, int>();
+
+		public static void Reset()
+		{
+			lock (_sync)
+			{
+				_lastFloor = -1;
+				_confirmedBots.Clear();
+				_lastAttemptSec.Clear();
+				_attemptCount.Clear();
+			}
+		}
+
+		public static bool ShouldPollRenderedTreasureRoom(
+			bool isHostConnected,
+			bool isObserverOnly,
+			bool isTreasureRoom,
+			bool isCollectionOpenOrVisible,
+			bool anyBotUnvoted,
+			double nowSec,
+			double lastPollSec)
+		{
+			if (!isHostConnected || isObserverOnly || !isTreasureRoom || !isCollectionOpenOrVisible || !anyBotUnvoted)
+			{
+				return false;
+			}
+			return (nowSec - lastPollSec) >= RenderedPollIntervalSeconds;
+		}
+
+		public static bool ShouldAttemptVote(ulong botNetId, int floor, bool voteReceived, double nowSec, out int attemptNumber)
+		{
+			attemptNumber = 0;
+			lock (_sync)
+			{
+				if (_lastFloor != floor)
+				{
+					_lastFloor = floor;
+					_confirmedBots.Clear();
+					_lastAttemptSec.Clear();
+					_attemptCount.Clear();
+				}
+				if (voteReceived)
+				{
+					_confirmedBots.Add(botNetId);
+					return false;
+				}
+				// Even if cached as confirmed earlier, if live voteReceived dropped to false we allow recovery retry
+				_confirmedBots.Remove(botNetId);
+				int prevCount = 0;
+				_attemptCount.TryGetValue(botNetId, out prevCount);
+				if (prevCount >= MaxAttemptsPerFloor)
+				{
+					return false;
+				}
+				double lastSec;
+				if (prevCount > 0 && _lastAttemptSec.TryGetValue(botNetId, out lastSec) && (nowSec - lastSec) < VoteRetryCooldownSeconds)
+				{
+					return false;
+				}
+				attemptNumber = prevCount + 1;
+				_attemptCount[botNetId] = attemptNumber;
+				_lastAttemptSec[botNetId] = nowSec;
+				return true;
+			}
+		}
+
+		public static int PickPreferredRelicIndexExcludingTaken(IList<double> scores, ICollection<int> takenIndices)
+		{
+			if (scores == null || scores.Count == 0)
+			{
+				return 0;
+			}
+			int bestUnclaimed = -1;
+			double bestUnclaimedScore = double.MinValue;
+			int bestAny = 0;
+			double bestAnyScore = double.MinValue;
+			for (int i = 0; i < scores.Count; i++)
+			{
+				double sc = scores[i];
+				if (sc > bestAnyScore)
+				{
+					bestAnyScore = sc;
+					bestAny = i;
+				}
+				if (takenIndices == null || !takenIndices.Contains(i))
+				{
+					if (sc > bestUnclaimedScore)
+					{
+						bestUnclaimedScore = sc;
+						bestUnclaimed = i;
+					}
+				}
+			}
+			if (bestUnclaimed >= 0)
+			{
+				return bestUnclaimed;
+			}
+			return bestAny;
+		}
+	}
+
+		public static class TreasureRoomRelicProbePatch
+		{
+			private static int _lastHandledTreasureFloor = -1;
+
+			private static readonly HashSet<ulong> _pickedBotsThisRoom = new HashSet<ulong>();
+
+			public static void CheckAndPickP2TreasureRelic(object __instance, Player triggerPlayer)
+			{
+				try
+				{
+					if (__instance == null || ObserverMode.IsObserverOnlyActive())
+					{
+						return;
+					}
+					IRunState runState = FlowCoordinator.GetRunState();
+					int num = ((runState != null) ? runState.TotalFloor : 0);
+					if (_lastHandledTreasureFloor != num)
+					{
+						_lastHandledTreasureFloor = num;
+						_pickedBotsThisRoom.Clear();
+					}
+					List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(runState as RunState);
+					if (runState != null && runState.Players != null)
+					{
+						for (int pi = 0; pi < runState.Players.Count; pi++)
+						{
+							Player cand = runState.Players[pi];
+							if (cand == null || cand.NetId < 2UL)
+							{
+								continue;
+							}
+							bool seen = false;
+							for (int bi = 0; bi < managedBotPlayers.Count; bi++)
+							{
+								if (managedBotPlayers[bi] != null && managedBotPlayers[bi].NetId == cand.NetId)
+								{
+									seen = true;
+									break;
+								}
+							}
+							if (!seen)
+							{
+								managedBotPlayers.Add(cand);
+							}
+						}
+					}
+					if (managedBotPlayers.Count == 0)
+					{
+						Player player = FlowCoordinator.GetPlayer2();
+						if (player != null)
+						{
+							managedBotPlayers.Add(player);
+						}
+					}
+					if (managedBotPlayers.Count == 0)
+					{
+						return;
+					}
+					try
+					{
+						NTreasureRoom nTreasureRoom = LocalDuoHost.FindLiveNodeByType<NTreasureRoom>();
+						if (nTreasureRoom != null && GodotObject.IsInstanceValid(nTreasureRoom))
+						{
+							FieldInfo fieldInfo = AccessTools.Field(typeof(NTreasureRoom), "_isRelicCollectionOpen");
+							bool flag = fieldInfo != null && (bool)fieldInfo.GetValue(nTreasureRoom);
+							FieldInfo fieldInfo2 = AccessTools.Field(typeof(NTreasureRoom), "_relicCollection");
+							Control control = ((fieldInfo2 != null) ? (fieldInfo2.GetValue(nTreasureRoom) as Control) : null);
+							bool flag2 = control != null && GodotObject.IsInstanceValid(control) && control.Visible;
+							if (!flag && !flag2)
+							{
+								GD.Print("[AiTeammate][Flow] treasure-path-b-deferred reason=chest-not-open");
+								return;
+							}
+						}
+					}
+					catch
+					{
+					}
+					PropertyInfo propertyInfo = AccessTools.Property(__instance.GetType(), "CurrentRelics");
+					IReadOnlyList<RelicModel> readOnlyList = ((propertyInfo != null) ? (propertyInfo.GetValue(__instance, null) as IReadOnlyList<RelicModel>) : null);
+					if (readOnlyList == null || readOnlyList.Count == 0)
+					{
+						return;
+					}
+					MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "GetPlayerVote", new Type[1] { typeof(Player) });
+					HashSet<int> takenIndices = new HashSet<int>();
+					if (methodInfo != null && runState != null && runState.Players != null)
+					{
+						for (int pi = 0; pi < runState.Players.Count; pi++)
+						{
+							Player rp = runState.Players[pi];
+							if (rp == null)
+							{
+								continue;
+							}
+							try
+							{
+								object voteObj = methodInfo.Invoke(__instance, new object[1] { rp });
+								if (voteObj != null)
+								{
+									FieldInfo fRec = AccessTools.Field(voteObj.GetType(), "voteReceived");
+									FieldInfo fIdx = AccessTools.Field(voteObj.GetType(), "index");
+									bool isRec = fRec != null && (bool)fRec.GetValue(voteObj);
+									if (isRec && fIdx != null)
+									{
+										object rawIdx = fIdx.GetValue(voteObj);
+										if (rawIdx is int)
+										{
+											takenIndices.Add((int)rawIdx);
+										}
+									}
+								}
+							}
+							catch
+							{
+							}
+						}
+					}
+					List<string> list = new List<string>();
+					for (int i = 0; i < readOnlyList.Count; i++)
+					{
+						if (readOnlyList[i] != null)
+						{
+							list.Add(readOnlyList[i].Id.ToString());
+						}
+					}
+					string text = string.Join(",", list.ToArray());
+					double nowSec = Time.GetTicksMsec() / 1000.0;
+					for (int j = 0; j < managedBotPlayers.Count; j++)
+					{
+						Player player2 = managedBotPlayers[j];
+						if (player2 == null)
+						{
+							continue;
+						}
+						bool voteReceived = false;
+						if (methodInfo != null)
+						{
+							object obj2 = methodInfo.Invoke(__instance, new object[1] { player2 });
+							if (obj2 != null)
+							{
+								FieldInfo fieldInfo3 = AccessTools.Field(obj2.GetType(), "voteReceived");
+								if (fieldInfo3 != null && (bool)fieldInfo3.GetValue(obj2))
+								{
+									voteReceived = true;
+								}
+							}
+						}
+						if (voteReceived)
+						{
+							_pickedBotsThisRoom.Add(player2.NetId);
+							continue;
+						}
+						_pickedBotsThisRoom.Remove(player2.NetId);
+						int attemptNumber;
+						if (!TreasureVoteRetryPolicy5_237.ShouldAttemptVote(player2.NetId, num, false, nowSec, out attemptNumber))
+						{
+							continue;
+						}
+						string fingerprint = text + ":p" + player2.NetId + ":r" + attemptNumber;
+						if (attemptNumber <= 1 && !AutopilotFuse.TryBeginOffer("relic", fingerprint))
+						{
+							GD.Print("[AiTeammate][Flow] treasure relic circuit-open for P" + player2.NetId + ": skipping auto-pick");
+							continue;
+						}
+						GD.Print(string.Format("[AiTeammate][Flow] probe: TreasureRoomRelicSynchronizer votes={0} player={1} attempt={2} taken={3}", readOnlyList.Count, player2.NetId, attemptNumber, takenIndices.Count));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=B owner=P{0} count={1} relics={2}", player2.NetId, readOnlyList.Count, text));
+						string pickId;
+						string source;
+						int chosenIndex;
+						string coreError;
+						string scoresStr;
+						RelicModel relicModel = FlowCoordinator.EvaluateRelicSelection(player2, readOnlyList, takenIndices, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+						int num2 = chosenIndex;
+						takenIndices.Add(num2);
+						if (attemptNumber <= 1)
+						{
+							AutopilotFuse.MarkResolved("relic", fingerprint);
+						}
+						if (source == "core")
+						{
+							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason=core scores={3} relic={4}", player2.NetId, pickId, num2, scoresStr ?? "none", pickId));
+						}
+						else
+						{
+							string text2 = "core-error:" + (coreError ?? "unknown") + " fallback=relic-score-highest";
+							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason={3} scores=none relic={4}", player2.NetId, pickId, num2, text2, pickId));
+						}
+						string arg = LocalDuoHost.EnqueueP2RelicVote(player2, num2, __instance);
+						GD.Print(string.Format("[AiTeammate][Flow] p2-relic-vote-enqueued path=B owner=P{0} mode={1} idx={2} attempt={3}", player2.NetId, arg, num2, attemptNumber));
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CheckAndPickP2TreasureRelic exception: " + ex);
+				}
+			}
+
+			public static void Prefix(object __instance, Player player, object index)
+			{
+				CheckAndPickP2TreasureRelic(__instance, player);
+			}
+
+			public static void Postfix(object __instance, Player player)
+			{
+				CheckAndPickP2TreasureRelic(__instance, player);
+			}
+		}
+
+		public static class TreasureRoomRelicBeginPatch
+		{
+			public static void Postfix(object __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					TreasureRoomRelicProbePatch.CheckAndPickP2TreasureRelic(__instance, null);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] TreasureRoomRelicBeginPatch Postfix exception: " + ex);
+				}
+			}
+		}
+
+		public static class InCombatCardSelectPatch
+		{
+			public static bool FromChooseACardScreenPrefix(object context, IReadOnlyList<CardModel> cards, Player player, bool canSkip, ref Task<CardModel> __result)
+			{
+				try
+				{
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					if (cards != null)
+					{
+						foreach (CardModel card in cards)
+						{
+							if (card == null)
+							{
+								continue;
+							}
+							if (card.Owner == null)
+							{
+								card.Owner = player;
+							}
+							else if (card.Owner.NetId != player.NetId)
+							{
+								if (!TurnCoordinator.IsInEventRoom())
+								{
+									GD.PrintErr("[AiTeammate][Coord] circuit-open: cross-owner-block candidate pool owner mismatch");
+									AutopilotFuse.TripCircuit("choice-candidate-pool", "cross-owner-block");
+									return true;
+								}
+								card.Owner = player;
+							}
+						}
+					}
+					List<string> list = new List<string>();
+					if (cards != null)
+					{
+						for (int i = 0; i < cards.Count; i++)
+						{
+							if (cards[i] != null)
+							{
+								list.Add(cards[i].Id.ToString());
+							}
+						}
+					}
+					string arg = string.Join(",", list.ToArray());
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=in-combat-card-choice owner=P2 cards={0}", arg));
+					DateTime utcNow = DateTime.UtcNow;
+					CardModel cardModel = null;
+					string arg2 = "none";
+					string arg3 = "core";
+					string arg4 = "core";
+					try
+					{
+						if (cards != null && cards.Count > 0)
+						{
+							CombatManager instance = CombatManager.Instance;
+							CombatState combatState = ((instance != null && instance.IsInProgress) ? instance.DebugOnlyGetState() : null);
+							int remEnergy = ((player != null && player.PlayerCombatState != null) ? player.PlayerCombatState.Energy : 0);
+							cardModel = cards[0];
+							double num = ((combatState != null) ? LearnedValueStore.ScoreInCombatCardChoice(combatState, player, cardModel, "add_to_hand", remEnergy) : FlowCoordinator.GetCardScore(cardModel.Id.ToString()));
+							for (int i = 1; i < cards.Count; i++)
+							{
+								if ((DateTime.UtcNow - utcNow).TotalSeconds >= 3.0)
+								{
+									break;
+								}
+								double num2 = ((combatState != null) ? LearnedValueStore.ScoreInCombatCardChoice(combatState, player, cards[i], "add_to_hand", remEnergy) : FlowCoordinator.GetCardScore(cards[i].Id.ToString()));
+								if (num2 > num)
+								{
+									num = num2;
+									cardModel = cards[i];
+								}
+							}
+							arg2 = ((cardModel != null) ? cardModel.Id.ToString() : "none");
+						}
+					}
+					catch (Exception ex)
+					{
+						arg4 = "core-error:" + ex.Message;
+						arg3 = "fallback";
+					}
+					if ((DateTime.UtcNow - utcNow).TotalSeconds >= 3.0 || cardModel == null)
+					{
+						GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+						if (canSkip)
+						{
+							__result = Task.FromResult<CardModel>(null);
+						}
+						else
+						{
+							__result = Task.FromResult((cards != null && cards.Count > 0) ? cards[0] : null);
+						}
+						return false;
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=in-combat-card-choice pick={0} reason={1} source={2}", arg2, arg4, arg3));
+					__result = Task.FromResult(cardModel);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] in-combat-choice-fallback-skip exception: " + ex.Message);
+					GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+					__result = Task.FromResult((cards != null && cards.Count > 0) ? cards[0] : null);
+					return false;
+				}
+			}
+
+			public static bool FromSimpleGridPrefix(object context, IReadOnlyList<CardModel> cardsIn, Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				return InCombatGridDecide("in-combat-card-grid", cardsIn, player, prefs, ref __result);
+			}
+
+			public static bool FromSimpleGridForRewardsPrefix(object context, List<CardCreationResult> cards, Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				List<CardModel> list = new List<CardModel>();
+				if (cards != null)
+				{
+					for (int i = 0; i < cards.Count; i++)
+					{
+						if (cards[i] != null && cards[i].Card != null)
+						{
+							list.Add(cards[i].Card);
+						}
+					}
+				}
+				return InCombatGridDecide("in-combat-choice", list, player, prefs, ref __result);
+			}
+
+			private static bool InCombatGridDecide(string kind, IReadOnlyList<CardModel> cardsIn, Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				List<CardModel> list = new List<CardModel>();
+				try
+				{
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					if (cardsIn != null)
+					{
+						foreach (CardModel item in cardsIn)
+						{
+							if (item == null)
+							{
+								continue;
+							}
+							if (item.Owner == null)
+							{
+								item.Owner = player;
+							}
+							else if (item.Owner.NetId != player.NetId)
+							{
+								if (!TurnCoordinator.IsInEventRoom())
+								{
+									GD.PrintErr("[AiTeammate][Coord] circuit-open: cross-owner-block candidate pool owner mismatch");
+									AutopilotFuse.TripCircuit("choice-candidate-pool", "cross-owner-block");
+									return true;
+								}
+								item.Owner = player;
+							}
+						}
+					}
+					List<string> list2 = new List<string>();
+					if (cardsIn != null)
+					{
+						for (int i = 0; i < cardsIn.Count; i++)
+						{
+							if (cardsIn[i] != null)
+							{
+								list2.Add(cardsIn[i].Id.ToString());
+							}
+						}
+					}
+					string text = string.Join(",", list2.ToArray());
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind={0} owner=P2 cards={1}", kind, text));
+					DateTime utcNow = DateTime.UtcNow;
+					CardModel cardModel = null;
+					double num = double.MinValue;
+					string arg = "unavailable:no-cards";
+					if (cardsIn != null && cardsIn.Count > 0)
+					{
+						try
+						{
+							cardModel = cardsIn[0];
+							num = FlowCoordinator.GetDynamicCardValue(cardModel, player);
+							for (int i = 1; i < cardsIn.Count; i++)
+							{
+								if ((DateTime.UtcNow - utcNow).TotalSeconds >= 3.0)
+								{
+									break;
+								}
+								double cardScore = FlowCoordinator.GetDynamicCardValue(cardsIn[i], player);
+								if (cardScore > num)
+								{
+									num = cardScore;
+									cardModel = cardsIn[i];
+								}
+							}
+							arg = "input=" + text + " output=" + ((cardModel != null) ? cardModel.Id.ToString() : "none");
+						}
+						catch (Exception ex)
+						{
+							arg = "core-error:" + ex.Message;
+							cardModel = cardsIn[0];
+						}
+					}
+					if (cardModel != null)
+					{
+						list.Add(cardModel);
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} reason=core source=core core-decision {2}", kind, cardModel.Id, arg));
+						__result = Task.FromResult((IEnumerable<CardModel>)list);
+						return false;
+					}
+					bool flag = true;
+					try
+					{
+						PropertyInfo propertyInfo = ((prefs != null) ? prefs.GetType().GetProperty("MinSelect") : null);
+						if (propertyInfo != null && (int)propertyInfo.GetValue(prefs, null) > 0)
+						{
+							flag = false;
+						}
+					}
+					catch
+					{
+					}
+					if (!flag && cardsIn != null && cardsIn.Count > 0)
+					{
+						list.Add(cardsIn[0]);
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} reason=forced-min-select source=fallback", kind, cardsIn[0].Id));
+					}
+					else
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] in-combat-choice-fallback-skip kind={0} cards={1}", kind, text));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick=skip reason=empty-grid source=fallback", kind));
+					}
+					__result = Task.FromResult((IEnumerable<CardModel>)list);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] in-combat-choice-fallback-skip exception: " + ex.Message);
+					GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+					if (cardsIn != null && cardsIn.Count > 0)
+					{
+						list.Add(cardsIn[0]);
+					}
+					__result = Task.FromResult((IEnumerable<CardModel>)list);
+					return false;
+				}
+			}
+		}
+
+		public static class RelicRewardOnSelectProbePatch
+		{
+			public static void Prefix(RelicReward __instance)
+			{
+				try
+				{
+					if (__instance != null && LocalSquadManager5_209.IsAiBot(__instance.Player))
+					{
+						string text = ((__instance.Relic != null) ? __instance.Relic.Id.ToString() : ((__instance.ClaimedRelic != null) ? __instance.ClaimedRelic.Id.ToString() : "relic"));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=C owner=P{0} relic={1}", __instance.Player.NetId, text));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=C pick={0} reason=auto-claim source=fallback", text));
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class SharedEventAutoProxyPatch
+		{
+			public static void Postfix(object[] __args)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (__args != null && __args.Length > 0 && __args[0] != null)
+					{
+						object obj = __args[0];
+						PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), "IsShared");
+						if (propertyInfo != null && (bool)propertyInfo.GetValue(obj, null))
+						{
+							GD.Print("[AiTeammate][Flow] shared-event-auto-proxied");
+						}
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class EventAutoSwitchPrefixPatch
+		{
+			public static bool Prefix(object[] __args)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (TurnCoordinator.IsEnteringRoom)
+					{
+						return false;
+					}
+					if (FlowCoordinator.P2EventManualTakeover)
+					{
+						return true;
+					}
+					if (!FlowCoordinator.AutoEventEnabled)
+					{
+						return true;
+					}
+					if (FlowCoordinator.IsSubPageManualInteracting)
+					{
+						return true;
+					}
+					Player player = FlowCoordinator.GetPlayer2();
+					if (player == null)
+					{
+						return true;
+					}
+					object obj = null;
+					if (RunManager.Instance != null)
+					{
+						obj = RunManager.Instance.EventSynchronizer;
+					}
+					if (obj == null)
+					{
+						return true;
+					}
+					if (FlowCoordinator.ResolveAllBotsPendingEvent(obj))
+					{
+						return false;
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] EventAutoSwitchPrefixPatch exception: " + ex);
+				}
+				return true;
+			}
+		}
+
+		public static class EventSynchronizerPendingProbePatch
+		{
+			public static void Postfix(object __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (FlowCoordinator.AutoEventEnabled && __instance != null && !FlowCoordinator.IsSubPageManualInteracting)
+					{
+						Player player = FlowCoordinator.GetPlayer2();
+						if (player != null)
+						{
+							FlowCoordinator.ResolveAllBotsPendingEvent(__instance);
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] EventSynchronizerPendingProbePatch exception: " + ex);
+				}
+			}
+		}
+
+		public static class RestSiteNextPlayerPatch
+		{
+			public static void Postfix(object synchronizer, ulong currentPlayerId, ref ulong nextPlayerId, ref bool __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (!FlowCoordinator.AutoRestSiteEnabled || ObserverMode.IsObserverOnlyActive() || !__result || !TurnCoordinator.IsManagedBotNetId(nextPlayerId))
+					{
+						return;
+					}
+					List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(FlowCoordinator.GetRunState());
+					Player player = null;
+					for (int i = 0; i < managedBotPlayers.Count; i++)
+					{
+						if (managedBotPlayers[i] != null && managedBotPlayers[i].NetId == nextPlayerId)
+						{
+							player = managedBotPlayers[i];
+							break;
+						}
+					}
+					if (player == null)
+					{
+						player = FlowCoordinator.GetPlayer2();
+					}
+					if (player != null && player.NetId == nextPlayerId && FlowCoordinator.ResolveP2RestSite(synchronizer, player))
+					{
+						__result = false;
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] RestSiteNextPlayerPatch exception: " + ex);
+				}
+			}
+		}
+
+		public static class RestSiteAutoSwitchPrefixPatch
+		{
+			public static bool Prefix(ulong targetPlayerId)
+			{
+				Player player = FlowCoordinator.GetPlayer2();
+				if (player != null && targetPlayerId == player.NetId)
+				{
+					return false;
+				}
+				return true;
+			}
+		}
+
+		public static class RestSiteProbePatch
+		{
+			public static void Postfix(object __instance, int index, object __result)
+			{
+				try
+				{
+					Player player = FlowCoordinator.GetPlayer2();
+					if (player != null && __instance != null)
+					{
+						MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "GetOptionsForPlayer", new Type[1] { typeof(Player) });
+						ICollection collection = ((methodInfo != null) ? (methodInfo.Invoke(__instance, new object[1] { player }) as ICollection) : null);
+						int num = ((collection != null) ? collection.Count : 0);
+						GD.Print(string.Format("[AiTeammate][Flow] probe: RestSite nextPlayerId==P2 options={0}", num));
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class CardSelectFromDeckForTransformationPatch
+		{
+			public static bool Prefix(Player player, object prefs, Func<CardModel, CardModel> cardToTransformation, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					int num = 1;
+					try
+					{
+						if (prefs != null)
+						{
+							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
+							if (propertyInfo != null)
+							{
+								num = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
+							}
+						}
+					}
+					catch
+					{
+					}
+					string fingerprint = "transform:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num;
+					if (!AutopilotFuse.TryBeginOffer("transform", fingerprint))
+					{
+						GD.Print("[AiTeammate][Flow] transform circuit-open: fail-open to manual selection");
+						return true;
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=transform owner=P{0}", player.NetId));
+					List<CardModel> list = new List<CardModel>();
+					List<CardModel> list2 = new List<CardModel>();
+					bool flag = false;
+					List<string> list3 = new List<string>();
+					if (player.Deck != null && player.Deck.Cards != null)
+					{
+						Dictionary<string, int> dictionary = new Dictionary<string, int>();
+						foreach (CardModel card in player.Deck.Cards)
+						{
+							if (card == null)
+							{
+								continue;
+							}
+							string cardId = card.Id.ToString();
+							foreach (string cardTag in FlowCoordinator.GetCardTags(cardId))
+							{
+								if (dictionary.ContainsKey(cardTag))
+								{
+									dictionary[cardTag]++;
+								}
+								else
+								{
+									dictionary[cardTag] = 1;
+								}
+							}
+						}
+						string[] array = new string[3] { "vulnerable-source", "card-draw-engine", "block-scaling" };
+						List<CardModel> list4 = new List<CardModel>();
+						foreach (CardModel card2 in player.Deck.Cards)
+						{
+							if (card2 == null)
+							{
+								continue;
+							}
+							if (cardToTransformation != null)
+							{
+								try
+								{
+									if (cardToTransformation(card2) == null)
+									{
+										continue;
+									}
+								}
+								catch
+								{
+									continue;
+								}
+							}
+							list4.Add(card2);
+							string cardId = card2.Id.ToString();
+							bool flag2 = false;
+							string arg = null;
+							foreach (string text in array)
+							{
+								if (FlowCoordinator.HasCardTag(cardId, text))
+								{
+									int value = 0;
+									dictionary.TryGetValue(text, out value);
+									if (value <= 1)
+									{
+										flag2 = true;
+										arg = text;
+										break;
+									}
+								}
+							}
+							if (flag2)
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] transform-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
+							}
+							else
+							{
+								list2.Add(card2);
+							}
+						}
+						List<CardModel> list5 = ((list2.Count > 0) ? list2 : list4);
+						flag = false;
+						string text2 = null;
+						list3 = new List<string>();
+						if (list5.Count == 0)
+						{
+							text2 = "zero-candidates";
+						}
+						else if ((DateTime.UtcNow - utcNow).TotalSeconds >= 2.0)
+						{
+							text2 = "timeout";
+						}
+						else
+						{
+							try
+							{
+								Assembly assembly = FlowCoordinator.FindLiveSpireStrategistAssembly();
+								if (assembly == null)
+								{
+									text2 = "no-assembly";
+								}
+								else
+								{
+									Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+									Type type2 = assembly.GetType("SpireStrategist.Core.StrategicValue");
+									if (type == null || type2 == null)
+									{
+										text2 = "types-missing";
+									}
+									else
+									{
+										MethodInfo methodInfo = null;
+										MethodInfo methodInfo2 = null;
+										MethodInfo[] methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+										foreach (MethodInfo methodInfo3 in methods)
+										{
+											if (methodInfo3.Name == "Read" && methodInfo3.GetParameters().Length == 2)
+											{
+												methodInfo = methodInfo3;
+											}
+											else if (methodInfo3.Name == "ReadCard" && methodInfo3.GetParameters().Length == 1)
+											{
+												methodInfo2 = methodInfo3;
+											}
+										}
+										if (methodInfo == null || methodInfo2 == null)
+										{
+											text2 = "read-methods-missing";
+										}
+										else
+										{
+											IRunState runState = FlowCoordinator.GetRunState();
+											object obj3 = ((runState != null) ? methodInfo.Invoke(null, new object[2] { runState, player }) : null);
+											if (obj3 == null)
+											{
+												text2 = "no-snapshot";
+											}
+											else
+											{
+												FieldInfo fieldInfo = AccessTools.Field(obj3.GetType(), "<PlayerCount>k__BackingField");
+												if (fieldInfo != null)
+												{
+													fieldInfo.SetValue(obj3, 1);
+												}
+												ConstructorInfo constructorInfo = type2.GetConstructor(new Type[1] { obj3.GetType() });
+												if (constructorInfo == null)
+												{
+													ConstructorInfo[] constructors = type2.GetConstructors();
+													foreach (ConstructorInfo constructorInfo2 in constructors)
+													{
+														if (constructorInfo2.GetParameters().Length == 1)
+														{
+															constructorInfo = constructorInfo2;
+															break;
+														}
+													}
+												}
+												MethodInfo method = type2.GetMethod("Remove", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+												if (constructorInfo == null || method == null)
+												{
+													text2 = "strategic-value-reflection-failed";
+												}
+												else
+												{
+													object obj4 = constructorInfo.Invoke(new object[1] { obj3 });
+													Dictionary<CardModel, double> removeScores = new Dictionary<CardModel, double>();
+													bool flag3 = false;
+													foreach (CardModel item in list5)
+													{
+														if (item == null)
+														{
+															continue;
+														}
+														if ((DateTime.UtcNow - utcNow).TotalSeconds >= 2.0)
+														{
+															text2 = "timeout";
+															break;
+														}
+														object obj5 = methodInfo2.Invoke(null, new object[1] { item });
+														if (obj5 != null)
+														{
+															object value2 = method.Invoke(obj4, new object[1] { obj5 });
+															double num2 = Convert.ToDouble(value2);
+															if (!double.IsNaN(num2) && !double.IsInfinity(num2))
+															{
+																double remUrg = DeckDietPolicy5_192.RemovalUrgency(item, list5, DeckDietPolicy5_192.ClassNameOf(player));
+																double dsRem = MacroDeepSets5_198.ScoreRemovalMarginalResidual(item, player, runState as MegaCrit.Sts2.Core.Runs.RunState);
+																removeScores[item] = num2 + remUrg * 0.05 + dsRem * 0.25;
+																flag3 = true;
+															}
+														}
+													}
+													if (string.IsNullOrEmpty(text2))
+													{
+														if (!flag3 || removeScores.Count == 0)
+														{
+															text2 = "all-scores-invalid";
+														}
+														else
+														{
+															list5.Sort(delegate(CardModel a, CardModel b)
+															{
+																double value3 = (removeScores.ContainsKey(a) ? removeScores[a] : double.MinValue);
+																return (removeScores.ContainsKey(b) ? removeScores[b] : double.MinValue).CompareTo(value3);
+															});
+															for (int k = 0; k < list5.Count; k++)
+															{
+																if (list.Count >= num)
+																{
+																	break;
+																}
+																list.Add(list5[k]);
+															}
+															int num3 = Math.Min(5, list5.Count);
+															for (int k = 0; k < num3; k++)
+															{
+																CardModel cardModel = list5[k];
+																double num4 = (removeScores.ContainsKey(cardModel) ? removeScores[cardModel] : double.NaN);
+																list3.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F1}", cardModel.Id.ToString(), num4));
+															}
+															flag = true;
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+							catch (Exception ex)
+							{
+								text2 = ex.Message;
+							}
+						}
+						if (!flag)
+						{
+							if (!string.IsNullOrEmpty(text2))
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] transform-core-fallback reason={0}", text2));
+							}
+							list.Clear();
+							list5.Sort(delegate(CardModel a, CardModel b)
+							{
+								double remScoreA = FlowCoordinator.GetDynamicRemovalScore(a, player, list5);
+								double remScoreB = FlowCoordinator.GetDynamicRemovalScore(b, player, list5);
+								return remScoreB.CompareTo(remScoreA);
+							});
+							for (int k = 0; k < list5.Count; k++)
+							{
+								if (list.Count >= num)
+								{
+									break;
+								}
+								list.Add(list5[k]);
+							}
+						}
+					}
+					AutopilotFuse.MarkResolved("transform", fingerprint);
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					List<string> list6 = new List<string>();
+					for (int k = 0; k < list.Count; k++)
+					{
+						list6.Add(list[k].Id.ToString());
+					}
+					string arg2 = string.Join(",", list6.ToArray());
+					if (flag)
+					{
+						string arg3 = string.Join(",", list3.ToArray());
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=core-remove-benefit source=spire-strategist scores={2}", arg2, list.Count, arg3));
+					}
+					else
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=card-score-lowest source=card_scores", arg2, list.Count));
+					}
+					__result = Task.FromResult((IEnumerable<CardModel>)list);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckForTransformationPatch exception: " + ex);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromDeckGenericPatch
+		{
+			public static bool Prefix(Player player, object prefs, Func<CardModel, bool> filter, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					int num = 1;
+					string text = "";
+					try
+					{
+						if (prefs != null)
+						{
+							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
+							if (propertyInfo != null)
+							{
+								num = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
+							}
+							PropertyInfo propertyInfo2 = AccessTools.Property(prefs.GetType(), "Prompt");
+							if (propertyInfo2 != null)
+							{
+								object value = propertyInfo2.GetValue(prefs, null);
+								if (value != null)
+								{
+									text = value.ToString().ToLowerInvariant();
+								}
+							}
+						}
+					}
+					catch
+					{
+					}
+					bool flag = false;
+					if (text.Contains("upgrade") || text.Contains("duplicate") || text.Contains("copy") || text.Contains("enchant") || text.Contains("升级") || text.Contains("复制") || text.Contains("附魔"))
+					{
+						flag = true;
+					}
+					string fingerprint = "generic:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num + ":" + (flag ? "high" : "low");
+					if (!AutopilotFuse.TryBeginOffer("generic", fingerprint))
+					{
+						GD.Print("[AiTeammate][Flow] generic circuit-open: fail-open to manual selection");
+						return true;
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=generic owner=P{0} intent={1}", player.NetId, flag ? "highest" : "lowest"));
+					List<CardModel> list = new List<CardModel>();
+					List<CardModel> list2 = new List<CardModel>();
+					if (player.Deck != null && player.Deck.Cards != null)
+					{
+						Dictionary<string, int> dictionary = new Dictionary<string, int>();
+						if (!flag)
+						{
+							foreach (CardModel card in player.Deck.Cards)
+							{
+								if (card == null)
+								{
+									continue;
+								}
+								string cardId = card.Id.ToString();
+								foreach (string cardTag in FlowCoordinator.GetCardTags(cardId))
+								{
+									if (dictionary.ContainsKey(cardTag))
+									{
+										dictionary[cardTag]++;
+									}
+									else
+									{
+										dictionary[cardTag] = 1;
+									}
+								}
+							}
+						}
+						string[] array = new string[3] { "vulnerable-source", "card-draw-engine", "block-scaling" };
+						List<CardModel> list3 = new List<CardModel>();
+						foreach (CardModel card2 in player.Deck.Cards)
+						{
+							if (card2 == null || (filter != null && !filter(card2)) || (flag && text.Contains("upgrade") && !card2.IsUpgradable))
+							{
+								continue;
+							}
+							list3.Add(card2);
+							if (!flag)
+							{
+								string cardId = card2.Id.ToString();
+								bool flag2 = false;
+								string arg = null;
+								foreach (string text2 in array)
+								{
+									if (FlowCoordinator.HasCardTag(cardId, text2))
+									{
+										int value2 = 0;
+										dictionary.TryGetValue(text2, out value2);
+										if (value2 <= 1)
+										{
+											flag2 = true;
+											arg = text2;
+											break;
+										}
+									}
+								}
+								if (flag2)
+								{
+									GD.Print(string.Format("[AiTeammate][Flow] generic-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
+									continue;
+								}
+							}
+							list2.Add(card2);
+						}
+						List<CardModel> list4 = ((list2.Count > 0) ? list2 : list3);
+						if (flag)
+						{
+							list4.Sort(delegate(CardModel a, CardModel b)
+							{
+								double cardScore3 = FlowCoordinator.GetDynamicCardValue(a, player);
+								return FlowCoordinator.GetDynamicCardValue(b, player).CompareTo(cardScore3);
+							});
+						}
+						else
+						{
+							list4.Sort(delegate(CardModel a, CardModel b)
+							{
+								double remA = FlowCoordinator.GetDynamicRemovalScore(a, player, list4);
+								double remB = FlowCoordinator.GetDynamicRemovalScore(b, player, list4);
+								return remB.CompareTo(remA);
+							});
+						}
+						for (int j = 0; j < list4.Count; j++)
+						{
+							if (list.Count >= num)
+							{
+								break;
+							}
+							list.Add(list4[j]);
+						}
+					}
+					AutopilotFuse.MarkResolved("generic", fingerprint);
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					List<string> list5 = new List<string>();
+					for (int j = 0; j < list.Count; j++)
+					{
+						list5.Add(list[j].Id.ToString());
+					}
+					string arg2 = string.Join(",", list5.ToArray());
+					string arg3 = (flag ? "card-score-highest" : "card-score-lowest");
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=generic pick={0} count={1} reason={2} source=card_scores", arg2, list.Count, arg3));
+					__result = Task.FromResult((IEnumerable<CardModel>)list);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckGenericPatch exception: " + ex);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromDeckForUpgradePatch
+		{
+			public static bool IsExecutingRestUpgrade = false;
+
+			public static CardModel LastUpgradeTargetCard = null;
+
+			public static void CardCmdUpgradePostfix(CardModel card)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (card != null)
+					{
+						ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+						if (player2NetId != 0 && card.Owner != null && card.Owner.NetId == player2NetId && (IsExecutingRestUpgrade || (LastUpgradeTargetCard != null && LastUpgradeTargetCard == card)))
+						{
+							IsExecutingRestUpgrade = false;
+							string arg = ((card.Id != null) ? card.Id.ToString() : "unknown");
+							GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-backend-confirmed owner=P2 card={0}", arg));
+							GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-resolved owner=P2 card={0}", arg));
+							LastUpgradeTargetCard = null;
+						}
+					}
+				}
+				catch
+				{
+				}
+			}
+
+			public static bool Prefix(Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				bool flag = false;
+				bool flag2 = false;
+				List<CardModel> list = new List<CardModel>();
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					flag = LocalSquadManager5_209.IsAiBot(player);
+					flag2 = !flag && LocalDuoHost.IsAutoClimbP1Active;
+					if (!flag && !flag2)
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					string arg = (flag ? ("P" + player.NetId) : "P1");
+					if (player.Deck != null && player.Deck.Cards != null)
+					{
+						foreach (CardModel card in player.Deck.Cards)
+						{
+							if (card != null && card.IsUpgradable && !card.IsUpgraded)
+							{
+								list.Add(card);
+							}
+						}
+					}
+					if (list.Count == 0)
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-empty owner={0} reason=no-upgradable-cards -> returning empty selection", arg));
+						__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+						return false;
+					}
+					int num = ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0);
+					string fingerprint = string.Format("upgrade:{0}:{1}:{2}", arg, num, list.Count);
+					if (!AutopilotFuse.TryBeginOffer("upgrade", fingerprint, true))
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] upgrade circuit-open owner={0}: deterministic fallback to first upgradable card", arg));
+						IEnumerable<CardModel> result = new CardModel[1] { list[0] };
+						__result = Task.FromResult(result);
+						return false;
+					}
+					Dictionary<CardModel, double> cardScores = new Dictionary<CardModel, double>();
+					string text = null;
+					string adUpgAttrExtra = null;
+					if (AlphaDefectMacroEngine.IsActiveForPlayer(player))
+					{
+						try
+						{
+							MacroDecisionResult adUpg = AlphaDefectMacroEngine.EvaluateSmithUpgrade(player, FlowCoordinator.GetRunState() as RunState, list);
+							if (adUpg.Success && adUpg.ChosenIndex >= 0 && adUpg.ChosenIndex < list.Count)
+							{
+								for (int ui = 0; ui < list.Count; ui++)
+								{
+									cardScores[list[ui]] = (adUpg.AllLogits != null && ui < adUpg.AllLogits.Length) ? adUpg.AllLogits[ui] : 0.0;
+								}
+								cardScores[list[adUpg.ChosenIndex]] = 1000000.0 + adUpg.ChosenLogit;
+								text = "alphadefect_onnx";
+								adUpgAttrExtra = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adUpg, player);
+							}
+						}
+						catch (Exception exAdUpg)
+						{
+							string msg = "[AiTeammate][AlphaDefect] rest-upgrade evaluate fallback: " + exAdUpg.GetType().Name + ": " + exAdUpg.Message;
+							HeadlessClimbRuntime.Log(msg);
+							GD.PrintErr(msg);
+						}
+					}
+					Assembly assembly = (text != "alphadefect_onnx") ? FlowCoordinator.FindLiveSpireStrategistAssembly() : null;
+					if (assembly != null)
+					{
+						try
+						{
+							Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+							Type type2 = assembly.GetType("SpireStrategist.Core.CardMechanics");
+							MethodInfo methodInfo = ((type != null) ? type.GetMethod("Read", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) : null);
+							MethodInfo methodInfo2 = ((type != null) ? type.GetMethod("ReadCard", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic) : null);
+							MethodInfo methodInfo3 = ((type2 != null) ? type2.GetMethod("Upgrade", BindingFlags.Static | BindingFlags.Public) : null);
+							if (methodInfo != null && methodInfo2 != null && methodInfo3 != null)
+							{
+								IRunState runState = FlowCoordinator.GetRunState();
+								object obj = methodInfo.Invoke(null, new object[2] { runState, player });
+								if (obj != null)
+								{
+									FieldInfo field = obj.GetType().GetField("<PlayerCount>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+									if (field != null)
+									{
+										field.SetValue(obj, 1);
+									}
+									foreach (CardModel item in list)
+									{
+										object obj2 = methodInfo2.Invoke(null, new object[1] { item });
+										double num2 = (double)methodInfo3.Invoke(null, new object[2] { obj, obj2 });
+										cardScores[item] = num2 + LearnedValueStore.ScoreDeckUpgradeCard(player, item) * 0.25;
+									}
+									text = "spire-strategist";
+								}
+							}
+						}
+						catch (Exception ex)
+						{
+							GD.PrintErr("[AiTeammate][Flow] rest-upgrade-strategist-failed exception=" + ex);
+						}
+					}
+					if (text != "spire-strategist" && text != "alphadefect_onnx")
+					{
+						text = "sts2_deck_eval";
+						foreach (CardModel item2 in list)
+						{
+							cardScores[item2] = LearnedValueStore.ScoreDeckUpgradeCard(player, item2);
+						}
+					}
+					list.Sort(delegate(CardModel a, CardModel b)
+					{
+						double value = (cardScores.ContainsKey(a) ? cardScores[a] : 0.0);
+						int num4 = (cardScores.ContainsKey(b) ? cardScores[b] : 0.0).CompareTo(value);
+						return (num4 != 0) ? num4 : string.Compare(a.Id.ToString(), b.Id.ToString(), StringComparison.Ordinal);
+					});
+					List<string> list2 = new List<string>();
+					foreach (CardModel item3 in list)
+					{
+						double num3 = (cardScores.ContainsKey(item3) ? cardScores[item3] : 0.0);
+						list2.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F2}", item3.Id, num3));
+					}
+					string arg2 = string.Join(",", list2.ToArray());
+					GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-offer owner={0} candidates={1}", arg, arg2));
+					CardModel cardModel = list[0];
+					string arg3 = cardModel.Id.ToString();
+					AutopilotFuse.MarkResolved("upgrade", fingerprint);
+					GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-submit owner={0} card={1} source={2}", arg, arg3, text));
+					try
+					{
+						List<string> upgCands = new List<string>();
+						for (int ui = 0; ui < list.Count; ui++)
+						{
+							if (list[ui] != null && list[ui].Id != null) upgCands.Add(list[ui].Id.Entry);
+						}
+						string chosenEntry = (cardModel.Id != null && !string.IsNullOrEmpty(cardModel.Id.Entry)) ? cardModel.Id.Entry : arg3;
+						string domArch = DeckSynergyEvaluator.GetDominantArchetype(player);
+						IRunState rsUpg = FlowCoordinator.GetRunState();
+						int flrUpg = rsUpg != null ? rsUpg.TotalFloor : 0;
+						LearnedValueStore.RecordRunMacroDecision("upgrade", domArch + ":" + chosenEntry, flrUpg);
+						MacroTraceRecorder.RecordDecision(arg, "rest_upgrade", upgCands, chosenEntry, text ?? "macro_rl", adUpgAttrExtra);
+					}
+					catch { }
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					IsExecutingRestUpgrade = true;
+					LastUpgradeTargetCard = cardModel;
+					IEnumerable<CardModel> result2 = new CardModel[1] { cardModel };
+					__result = Task.FromResult(result2);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] rest-upgrade error: " + ex);
+					if ((flag || flag2) && list.Count > 0)
+					{
+						IEnumerable<CardModel> result = new CardModel[1] { list[0] };
+						__result = Task.FromResult(result);
+						return false;
+					}
+					if (flag || flag2)
+					{
+						__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+						return false;
+					}
+					return true;
+				}
+			}
+		}
+
+		public static class RestSitePatch
+		{
+			public static int LastHandledRestSiteFloor = -1;
+
+			public static void Postfix(NRestSiteRoom __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (FlowCoordinator.AutoRestSiteEnabled)
+					{
+						FlowCoordinator.ResolvePendingP2RestSiteOnSettle("NRestSiteRoom.UpdateRestSiteOptions");
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] RestSitePatch error: " + ex);
+				}
+			}
+		}
+
+		public static class RestSiteSynchronizerPatches
+		{
+			public static void BeginRestSitePostfix()
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					Callable.From(delegate
+					{
+						FlowCoordinator.ResolvePendingP2RestSiteOnSettle("BeginRestSite");
+					}).CallDeferred();
+				}
+			}
+
+			public static void RoomReadyPostfix()
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					Callable.From(delegate
+					{
+						FlowCoordinator.ResolvePendingP2RestSiteOnSettle("NRestSiteRoom._Ready");
+					}).CallDeferred();
+				}
+			}
+		}
+
+		public static class EventRoomPatch
+		{
+			public static int LastHandledEventFloor = -1;
+
+			public static void Postfix(NEventRoom __instance)
+			{
+				try
+				{
+					if (!FlowCoordinator.AutoEventEnabled)
+					{
+						return;
+					}
+					Player player = FlowCoordinator.GetPlayer2();
+					if (player == null)
+					{
+						return;
+					}
+					ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					if (num != player.NetId)
+					{
+						return;
+					}
+					IRunState runState = FlowCoordinator.GetRunState();
+					int num2 = ((runState != null) ? runState.TotalFloor : 0);
+					if (LastHandledEventFloor == num2)
+					{
+						return;
+					}
+					NEventRoom nEventRoom = ((__instance != null) ? __instance : NEventRoom.Instance);
+					if (nEventRoom == null)
+					{
+						return;
+					}
+					List<NEventOptionButton> list = new List<NEventOptionButton>();
+					FieldInfo fieldInfo = AccessTools.Field(typeof(NEventRoom), "_eventLayout");
+					NEventLayout nEventLayout = ((fieldInfo != null) ? (fieldInfo.GetValue(nEventRoom) as NEventLayout) : null);
+					if (nEventLayout != null && nEventLayout.OptionButtons != null)
+					{
+						foreach (NEventOptionButton optionButton in nEventLayout.OptionButtons)
+						{
+							if (optionButton != null && optionButton.IsEnabled && optionButton.Option != null && !optionButton.Option.IsLocked)
+							{
+								list.Add(optionButton);
+							}
+						}
+					}
+					if (list.Count == 0)
+					{
+						return;
+					}
+					LastHandledEventFloor = num2;
+					ModEntry.SuppressControlSwitchUi = true;
+					GD.Print("[AiTeammate][Flow] p2-choice-offer kind=event owner=P2");
+					NEventOptionButton chosenButton;
+					string pickId;
+					string source;
+					FlowCoordinator.EvaluateEventOption(player, list, out chosenButton, out pickId, out source);
+					if (chosenButton != null)
+					{
+						MethodInfo methodInfo = AccessTools.Method(typeof(NEventOptionButton), "OnRelease");
+						if (methodInfo != null)
+						{
+							methodInfo.Invoke(chosenButton, null);
+						}
+						else
+						{
+							FlowActions.Invoke(nEventRoom, "OptionButtonClicked", chosenButton);
+						}
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=event pick={0} source={1}", pickId, source));
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] EventRoomPatch exception: " + ex);
+				}
+				finally
+				{
+					ModEntry.SuppressControlSwitchUi = false;
+				}
+			}
+		}
+
+		public static class NeowPatch
+		{
+			public static bool NeowHandled = false;
+
+			public static void Postfix(AncientEventModel __instance)
+			{
+				try
+				{
+					if (!FlowCoordinator.AutoNeowEnabled || NeowHandled)
+					{
+						return;
+					}
+					Player player = FlowCoordinator.GetPlayer2();
+					if (player != null)
+					{
+						ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+						if (num == player.NetId)
+						{
+							NeowHandled = true;
+							GD.Print("[AiTeammate][Flow] p2-choice-offer kind=neow owner=P2");
+							GD.Print("[AiTeammate][Flow] p2-choice-resolved kind=neow pick=0 source=fallback");
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] NeowPatch exception: " + ex);
+				}
+			}
+		}
+
+		public static class PackChoicePatch
+		{
+			public static double ScorePack(IEnumerable<CardModel> pack)
+			{
+				double num = 0.0;
+				Player fallbackOwner = FlowCoordinator.GetPlayer2();
+				if (pack != null)
+				{
+					foreach (CardModel item in pack)
+					{
+						if (item != null)
+						{
+							Player owner = item.Owner ?? fallbackOwner;
+							num += FlowCoordinator.GetDynamicCardValue(item, owner);
+						}
+					}
+				}
+				return num;
+			}
+
+			public static void LogResolved(int index, IList<double> scores)
+			{
+				GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=pack pick={0} reason=pack-score-sum scores={1}", index, string.Join(",", scores)));
+			}
+
+			public static bool TryPick(IList<IEnumerable<CardModel>> packs, ref int index, ref List<double> scores)
+			{
+				if (packs == null || packs.Count == 0 || packs.Count > 32)
+				{
+					return false;
+				}
+				scores = new List<double>();
+				double num = double.MinValue;
+				int num2 = -1;
+				for (int i = 0; i < packs.Count; i++)
+				{
+					double num3 = ScorePack(packs[i]);
+					scores.Add(num3);
+					if (num3 > num)
+					{
+						num = num3;
+						num2 = i;
+					}
+				}
+				if (num2 < 0)
+				{
+					return false;
+				}
+				index = num2;
+				LogResolved(index, scores);
+				return true;
+			}
+
+			public static bool PrefixIndex(object[] __args, ref Task<int> __result)
+			{
+				try
+				{
+					Player player = FlowCoordinator.GetPlayer2();
+					if (player == null)
+					{
+						return true;
+					}
+					List<IEnumerable<CardModel>> list = new List<IEnumerable<CardModel>>();
+					object[] array = __args ?? new object[0];
+					foreach (object obj in array)
+					{
+						IEnumerable enumerable = obj as IEnumerable;
+						if (enumerable == null || obj is string)
+						{
+							continue;
+						}
+						List<CardModel> list2 = new List<CardModel>();
+						foreach (object item in enumerable)
+						{
+							CardModel cardModel = item as CardModel;
+							if (cardModel != null)
+							{
+								list2.Add(cardModel);
+							}
+						}
+						if (list2.Count > 0)
+						{
+							list.Add(list2);
+						}
+					}
+					int index = 0;
+					List<double> scores = null;
+					if (TryPick(list, ref index, ref scores))
+					{
+						__result = Task.FromResult(index);
+						return false;
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] pack unknown-shape fail-open: " + ex);
+				}
+				return true;
+			}
+		}
+
+		public static class ShopRoomPatch
+		{
+			public static void Postfix(ulong playerId)
+			{
+				try
+				{
+					FlowCoordinator.OnRefreshShopRoom(playerId);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] ShopRoomPatch exception: " + ex);
+				}
+			}
+		}
+
+		public static class ShopFlowPatches
+		{
+			public static void MerchantRoomReadyPostfix(NMerchantRoom __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.OnMerchantRoomEnteredOrSettled("NMerchantRoom._Ready");
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] MerchantRoomReadyPostfix exception: " + ex);
+				}
+			}
+
+			public static void RefreshShopRoomForPlayerPostfix(ulong playerId)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					FlowCoordinator.OnRefreshShopRoom(playerId);
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] RefreshShopRoomForPlayerPostfix exception: " + ex);
+				}
+			}
+
+			public static bool DoLocalMerchantCardRemovalPrefix(OneOffSynchronizer __instance, int goldCost, bool cancelable, ref Task<bool> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (FlowCoordinator.IsExecutingP2AutoRemoval)
+					{
+						Player player = FlowCoordinator.GetPlayer2();
+						if (player != null)
+						{
+							MethodInfo methodInfo = AccessTools.Method(typeof(OneOffSynchronizer), "DoMerchantCardRemoval", new Type[3]
+							{
+								typeof(Player),
+								typeof(int),
+								typeof(bool)
+							});
+							if (methodInfo != null)
+							{
+								__result = methodInfo.Invoke(__instance, new object[3] { player, goldCost, cancelable }) as Task<bool>;
+								return false;
+							}
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] DoLocalMerchantCardRemovalPrefix exception: " + ex);
+				}
+				return true;
+			}
+
+			public static bool OnCardRemovalUsedPrefix()
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (FlowCoordinator.IsExecutingP2AutoRemoval)
+					{
+						return false;
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] OnCardRemovalUsedPrefix exception: " + ex);
+				}
+				return true;
+			}
+		}
+
+		public static class DeckUpgradePatch
+		{
+			public static void Postfix(NDeckUpgradeSelectScreen __instance)
+			{
+				try
+				{
+					Player player = FlowCoordinator.GetPlayer2();
+					if (player == null)
+					{
+						return;
+					}
+					ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					if (num != player.NetId)
+					{
+						return;
+					}
+					CardModel cardModel = null;
+					double num2 = double.MinValue;
+					string upgSource = "macro_rl";
+					string upgAttrExtra = null;
+					RunState runState = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
+					if (AlphaDefectMacroEngine.IsActiveForPlayer(player) && player.Deck != null && player.Deck.Cards != null)
+					{
+						try
+						{
+							List<CardModel> adUpgList = new List<CardModel>();
+							foreach (CardModel card in player.Deck.Cards)
+							{
+								if (card != null && card.IsUpgradable && !card.IsUpgraded) adUpgList.Add(card);
+							}
+							if (adUpgList.Count > 0)
+							{
+								MacroDecisionResult adUpg = AlphaDefectMacroEngine.EvaluateSmithUpgrade(player, runState, adUpgList);
+								if (adUpg.Success && adUpg.ChosenIndex >= 0 && adUpg.ChosenIndex < adUpgList.Count)
+								{
+									cardModel = adUpgList[adUpg.ChosenIndex];
+									num2 = adUpg.ChosenLogit;
+									upgSource = "alphadefect_onnx";
+									upgAttrExtra = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adUpg, player);
+								}
+							}
+						}
+						catch (Exception exAdUpg2)
+						{
+							string msg = "[AiTeammate][AlphaDefect] DeckUpgradePatch evaluate fallback: " + exAdUpg2.GetType().Name + ": " + exAdUpg2.Message;
+							HeadlessClimbRuntime.Log(msg);
+							GD.PrintErr(msg);
+						}
+					}
+					if (cardModel == null && player.Deck != null && player.Deck.Cards != null)
+					{
+						foreach (CardModel card in player.Deck.Cards)
+						{
+							if (card != null && card.IsUpgradable)
+							{
+								double num3 = DeckSynergyEvaluator.ScoreCardUpgrade(card, player, runState);
+								if (cardModel == null || num3 > num2)
+								{
+									num2 = num3;
+									cardModel = card;
+								}
+							}
+						}
+					}
+					if (cardModel == null)
+					{
+						return;
+					}
+					FlowActions.Invoke(__instance, "OnCardClicked", cardModel);
+					FieldInfo fieldInfo = AccessTools.Field(typeof(NDeckUpgradeSelectScreen), "_singlePreviewConfirmButton");
+					object obj = ((fieldInfo != null) ? fieldInfo.GetValue(__instance) : null);
+					if (obj != null)
+					{
+						FlowActions.Invoke(__instance, "ConfirmSelection", obj);
+					}
+					string text = ((cardModel.Id != null) ? cardModel.Id.Entry : "unknown");
+					GD.Print(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Flow] p2-choice-resolved kind=upgrade pick={0} score={1:F1} ds_delta={2:F2} source={3}", cardModel.Id, num2, MacroDeepSets5_198.LastUpgradeDelta, upgSource));
+					try
+					{
+						List<string> list = new List<string>();
+						if (player.Deck != null && player.Deck.Cards != null)
+						{
+							foreach (CardModel card2 in player.Deck.Cards)
+							{
+								if (card2 != null && card2.IsUpgradable && card2.Id != null)
+								{
+									list.Add(card2.Id.Entry);
+								}
+							}
+						}
+						string dominantArchetype = DeckSynergyEvaluator.GetDominantArchetype(player);
+						int floor = ((runState != null) ? runState.TotalFloor : 0);
+						LearnedValueStore.RecordRunMacroDecision("upgrade", dominantArchetype + ":" + text, floor);
+						MacroTraceRecorder.RecordDecision("P2", "rest_upgrade", list, text, upgSource, upgAttrExtra);
+					}
+					catch
+					{
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] DeckUpgradePatch exception: " + ex);
+				}
+			}
+		}
+
+		public static class CardSelectFromDeckForRemovalPatch
+		{
+			public static bool Prefix(Player player, object prefs, object filter, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					int num = 1;
+					try
+					{
+						if (prefs != null)
+						{
+							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
+							if (propertyInfo != null)
+							{
+								num = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
+							}
+						}
+					}
+					catch
+					{
+					}
+					string fingerprint = "removal:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num;
+					if (!IsRemovalContextInProgress(player, prefs))
+					{
+						GD.Print("[AiTeammate][Flow] removal-context-not-in-progress: fail-open to manual selection");
+						return true;
+					}
+					if (!AutopilotFuse.TryBeginOffer("removal", fingerprint))
+					{
+						GD.Print("[AiTeammate][Flow] removal circuit-open: fail-open to manual selection");
+						return true;
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=removal owner=P{0}", player.NetId));
+					List<CardModel> list = new List<CardModel>();
+					List<CardModel> list2 = new List<CardModel>();
+					List<CardModel> list3 = new List<CardModel>();
+					CardModel cardModel = null;
+					double num2 = double.MaxValue;
+					if (player.Deck != null && player.Deck.Cards != null)
+					{
+						Dictionary<string, int> dictionary = new Dictionary<string, int>();
+						foreach (CardModel card in player.Deck.Cards)
+						{
+							if (card == null)
+							{
+								continue;
+							}
+							string cardId = card.Id.ToString();
+							foreach (string cardTag in FlowCoordinator.GetCardTags(cardId))
+							{
+								if (dictionary.ContainsKey(cardTag))
+								{
+									dictionary[cardTag]++;
+								}
+								else
+								{
+									dictionary[cardTag] = 1;
+								}
+							}
+						}
+						foreach (CardModel card2 in player.Deck.Cards)
+						{
+							if (card2 != null && FlowCoordinator.IsCardRemovable(card2))
+							{
+								list3.Add(card2);
+							}
+						}
+						foreach (CardModel card3 in player.Deck.Cards)
+						{
+							if (card3 == null || !FlowCoordinator.IsCardRemovable(card3))
+							{
+								continue;
+							}
+							if (filter != null)
+							{
+								Func<CardModel, bool> func = filter as Func<CardModel, bool>;
+								if (func != null && !func(card3))
+								{
+									continue;
+								}
+							}
+							string cardId = card3.Id.ToString();
+							bool flag = false;
+							string arg = null;
+							string[] array = new string[3] { "vulnerable-source", "card-draw-engine", "block-scaling" };
+							foreach (string text in array)
+							{
+								if (FlowCoordinator.HasCardTag(cardId, text))
+								{
+									int value = 0;
+									dictionary.TryGetValue(text, out value);
+									if (value <= 1)
+									{
+										flag = true;
+										arg = text;
+										break;
+									}
+								}
+							}
+							if (flag)
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] removal-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
+							}
+							else
+							{
+								list2.Add(card3);
+							}
+						}
+						List<CardModel> list4 = ((list2.Count > 0) ? list2 : list3);
+						foreach (CardModel item2 in list4)
+						{
+							if (item2 == null)
+							{
+								continue;
+							}
+							double cardRemovalPriorityScore = FlowCoordinator.GetCardRemovalPriorityScore(item2, list4);
+							bool flag2 = cardRemovalPriorityScore < num2;
+							if (cardRemovalPriorityScore == num2 && cardModel != null)
+							{
+								bool flag3 = item2.Enchantment != null;
+								bool flag4 = cardModel.Enchantment != null;
+								if (flag3 != flag4)
+								{
+									flag2 = !flag3;
+								}
+								else
+								{
+									bool isUpgraded = item2.IsUpgraded;
+									bool isUpgraded2 = cardModel.IsUpgraded;
+									flag2 = ((isUpgraded == isUpgraded2) ? (string.Compare((item2.Id != null) ? item2.Id.ToString() : "", (cardModel.Id != null) ? cardModel.Id.ToString() : "", StringComparison.Ordinal) < 0) : (!isUpgraded));
+								}
+							}
+							if (flag2)
+							{
+								num2 = cardRemovalPriorityScore;
+								cardModel = item2;
+							}
+						}
+						if (cardModel == null && list3.Count > 0)
+						{
+							cardModel = list3[0];
+						}
+					}
+					double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
+					if (totalSeconds > 3.0 || cardModel == null)
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] removal sub-choice timed out or unresolvable ({0:F2}s), tripping to manual", totalSeconds));
+						if (!FlowCoordinator.IsExecutingP2AutoRemoval)
+						{
+							FlowCoordinator.TripSubPageAndHandover(player, "removal", fingerprint, "removal-timeout");
+						}
+						return true;
+					}
+					List<CardModel> ranked = new List<CardModel>((list2.Count > 0) ? list2 : list3);
+					ranked.Sort(delegate(CardModel a, CardModel b)
+					{
+						int num3 = FlowCoordinator.GetCardRemovalPriorityScore(a, ranked).CompareTo(FlowCoordinator.GetCardRemovalPriorityScore(b, ranked));
+						if (num3 != 0)
+						{
+							return num3;
+						}
+						bool flag6 = a != null && a.Enchantment != null;
+						bool flag7 = b != null && b.Enchantment != null;
+						if (flag6 != flag7)
+						{
+							return flag6 ? 1 : (-1);
+						}
+						bool flag8 = a != null && a.IsUpgraded;
+						bool flag9 = b != null && b.IsUpgraded;
+						return (flag8 != flag9) ? (flag8 ? 1 : (-1)) : string.Compare((a != null && a.Id != null) ? a.Id.ToString() : "", (b != null && b.Id != null) ? b.Id.ToString() : "", StringComparison.Ordinal);
+					});
+					List<string> list5 = new List<string>();
+					for (int j = 0; j < ranked.Count && j < 3; j++)
+					{
+						CardModel cardModel2 = ranked[j];
+						if (cardModel2 != null)
+						{
+							string text2 = ((cardModel2.Id != null) ? cardModel2.Id.ToString() : "?");
+							bool flag5 = cardModel2.Enchantment != null;
+							bool isUpgraded3 = cardModel2.IsUpgraded;
+							double cardRemovalPriorityScore2 = FlowCoordinator.GetCardRemovalPriorityScore(cardModel2, ranked);
+							list5.Add(string.Format("{0}[ench={1},upg={2}]={3:F1}", text2, flag5, isUpgraded3, cardRemovalPriorityScore2));
+						}
+					}
+					GD.Print("[AiTeammate][Flow] removal-candidates-ranked top3: " + string.Join(" | ", list5.ToArray()));
+					if (FlowCoordinator.IsExecutingP2AutoRemoval && !string.IsNullOrEmpty(FlowCoordinator.LastShopRemovalTargetCardId))
+					{
+						for (int k = 0; k < ranked.Count; k++)
+						{
+							if (ranked[k] != null && ranked[k].Id.ToString() == FlowCoordinator.LastShopRemovalTargetCardId)
+							{
+								CardModel item = ranked[k];
+								ranked.RemoveAt(k);
+								ranked.Insert(0, item);
+								break;
+							}
+						}
+					}
+					string p2RemSource = "macro_rl";
+					string p2RemAttr = null;
+					RunState runStateRem = FlowCoordinator.GetRunState() as RunState;
+					if (ranked != null && ranked.Count > 0 && AlphaDefectSessionManager.IsShopCanaryEnabled() && AlphaDefectMacroEngine.IsActiveForPlayer(player))
+					{
+						try
+						{
+							MacroDecisionResult adP2Rem = AlphaDefectMacroEngine.EvaluateDeckCardSelect(
+								player, runStateRem, ranked, 2 /* TO_REMOVE */, 1, 1, false, null);
+							if (adP2Rem.Success && adP2Rem.ChosenIndex >= 0 && adP2Rem.ChosenIndex < ranked.Count && ranked[adP2Rem.ChosenIndex] != null)
+							{
+								CardModel adChosenRem = ranked[adP2Rem.ChosenIndex];
+								ranked.RemoveAt(adP2Rem.ChosenIndex);
+								ranked.Insert(0, adChosenRem);
+								p2RemSource = "alphadefect_onnx";
+								p2RemAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adP2Rem, player);
+							}
+						}
+						catch (Exception exAdP2Rem)
+						{
+							HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-removal evaluate fallback: " + exAdP2Rem.GetType().Name + ": " + exAdP2Rem.Message);
+						}
+					}
+					for (int k = 0; k < ranked.Count; k++)
+					{
+						if (list.Count >= num)
+						{
+							break;
+						}
+						if (ranked[k] != null && !list.Contains(ranked[k]))
+						{
+							list.Add(ranked[k]);
+						}
+					}
+					if (list.Count > 0 && list[0] != null)
+					{
+						try
+						{
+							string dominantArchetype = DeckSynergyEvaluator.GetDominantArchetype(player);
+							string text3 = ((list[0].Id != null) ? list[0].Id.Entry : "unknown");
+							RunState runState = runStateRem;
+							int floor = ((runState != null) ? runState.TotalFloor : 0);
+							string remDedupKey = floor + "|P" + (player != null ? player.NetId : 2UL) + "|" + fingerprint;
+							if (FlowCoordinator.RecordedRemovalFingerprints.Add(remDedupKey))
+							{
+								List<string> list6 = new List<string>();
+								for (int j = 0; j < ranked.Count; j++)
+								{
+									if (ranked[j] != null && ranked[j].Id != null)
+									{
+										list6.Add(ranked[j].Id.Entry);
+									}
+								}
+								LearnedValueStore.RecordRunMacroDecision("card_removal", dominantArchetype + ":" + text3, floor);
+								MacroTraceRecorder.RecordDecision("P" + (player != null ? player.NetId : 2UL), "card_removal", list6, text3, p2RemSource, p2RemAttr);
+							}
+						}
+						catch
+						{
+						}
+					}
+					if (list.Count == 0)
+					{
+						if (!FlowCoordinator.IsExecutingP2AutoRemoval || list3.Count <= 0)
+						{
+							FlowCoordinator.TripSubPageAndHandover(player, "removal", fingerprint, "removal-no-candidates");
+							return true;
+						}
+						list.Add(list3[0]);
+					}
+					string text4 = string.Join(",", list.ConvertAll((CardModel c) => c.Id.ToString()).ToArray());
+					if (FlowCoordinator.IsExecutingP2AutoRemoval)
+					{
+						FlowCoordinator.LastShopRemovalTargetCardId = text4;
+					}
+					AutopilotFuse.MarkResolved("removal", fingerprint);
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=removal pick={0} count={1} reason=card-score-lowest source=card_scores", text4, list.Count));
+					List<string> list7 = new List<string>();
+					for (int l = 0; l < ranked.Count && l < 3; l++)
+					{
+						CardModel cardModel3 = ranked[l];
+						if (cardModel3 != null)
+						{
+							string text5 = ((cardModel3.Id != null) ? cardModel3.Id.Entry : "?");
+							list7.Add(string.Format("{0}[ench={1},upg={2}]={3:F1}", text5, cardModel3.Enchantment != null, cardModel3.IsUpgraded, FlowCoordinator.GetCardRemovalPriorityScore(cardModel3, ranked)));
+						}
+					}
+					string arg2 = ((list.Count > 0 && list[0] != null && list[0].Id != null) ? list[0].Id.Entry : "none");
+					GD.Print(string.Format("[AiTeammate][Flow] removal picked card={0} candidates(top3)={1}", arg2, string.Join(" | ", list7.ToArray())));
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					IEnumerable<CardModel> result = list;
+					__result = Task.FromResult(result);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckForRemovalPatch exception: " + ex);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromHandBotPatch
+		{
+			public static bool Prefix(MethodBase __originalMethod, object[] __args, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (__originalMethod == null || __args == null)
+					{
+						return true;
+					}
+					Player player = null;
+					Func<CardModel, bool> func = null;
+					for (int i = 0; i < __args.Length; i++)
+					{
+						if (__args[i] is Player)
+						{
+							player = (Player)__args[i];
+						}
+						Func<CardModel, bool> func2 = __args[i] as Func<CardModel, bool>;
+						if (func2 != null)
+						{
+							func = func2;
+						}
+					}
+					if (player == null || !TurnCoordinator.IsManagedBotNetId(player.NetId))
+					{
+						return true;
+					}
+					CardPile pile = PileType.Hand.GetPile(player);
+					if (pile == null || pile.Cards == null)
+					{
+						return true;
+					}
+					List<CardModel> list = new List<CardModel>();
+					for (int i = 0; i < pile.Cards.Count; i++)
+					{
+						CardModel cardModel = pile.Cards[i];
+						if (cardModel != null && (func == null || func(cardModel)))
+						{
+							list.Add(cardModel);
+						}
+					}
+					if (list.Count == 0)
+					{
+						__result = Task.FromResult((IEnumerable<CardModel>)Array.Empty<CardModel>());
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card=empty candidates=0", player.NetId));
+						return false;
+					}
+					int index = 0;
+					string text = System.Environment.StackTrace ?? "";
+					if (text.IndexOf("FromHandForDiscard", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						double num = double.MaxValue;
+						object runState = FlowCoordinator.GetRunState();
+						for (int i = 0; i < list.Count; i++)
+						{
+							double num2;
+							try
+							{
+								num2 = DeckSynergyEvaluator.ScoreCardDraft(list[i], player, runState as RunState);
+							}
+							catch
+							{
+								num2 = 0.0;
+							}
+							if (num2 < num)
+							{
+								num = num2;
+								index = i;
+							}
+						}
+					}
+					List<CardModel> list2 = new List<CardModel>();
+					list2.Add(list[index]);
+					__result = Task.FromResult((IEnumerable<CardModel>)list2);
+					GD.Print(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card={1} candidates={2}", player.NetId, (list[index].Id != null) ? list[index].Id.Entry : "unknown", list.Count));
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate] CardSelectFromHandBotPatch error: " + ex.Message);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectCmdProbePatch
+		{
+			public static void Prefix(MethodBase __originalMethod, object[] __args)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (__originalMethod == null)
+					{
+						return;
+					}
+					string name = __originalMethod.Name;
+					string text = __originalMethod.ToString();
+					Player player = null;
+					object obj = null;
+					object obj2 = null;
+					List<CardModel> list = new List<CardModel>();
+					ParameterInfo[] parameters = __originalMethod.GetParameters();
+					for (int i = 0; i < parameters.Length; i++)
+					{
+						if (__args == null)
+						{
+							break;
+						}
+						if (i >= __args.Length)
+						{
+							break;
+						}
+						object obj3 = __args[i];
+						string name2 = parameters[i].Name;
+						if (obj3 is Player)
+						{
+							player = (Player)obj3;
+						}
+						else if (name2 == "context" || (obj3 != null && name2.IndexOf("context", StringComparison.OrdinalIgnoreCase) >= 0))
+						{
+							obj = obj3;
+						}
+						else if (name2 == "prefs" || (obj3 != null && name2.IndexOf("prefs", StringComparison.OrdinalIgnoreCase) >= 0))
+						{
+							obj2 = obj3;
+						}
+						if (obj3 is IEnumerable<CardModel> && !(obj3 is CardPile))
+						{
+							foreach (CardModel item in (IEnumerable<CardModel>)obj3)
+							{
+								if (item != null)
+								{
+									list.Add(item);
+								}
+							}
+						}
+						else if (obj3 is List<CardCreationResult>)
+						{
+							foreach (CardCreationResult item2 in (List<CardCreationResult>)obj3)
+							{
+								if (item2 != null && item2.Card != null)
+								{
+									list.Add(item2.Card);
+								}
+							}
+						}
+						else
+						{
+							if (!(obj3 is IReadOnlyList<IReadOnlyList<CardModel>>))
+							{
+								continue;
+							}
+							IReadOnlyList<IReadOnlyList<CardModel>> readOnlyList = (IReadOnlyList<IReadOnlyList<CardModel>>)obj3;
+							for (int j = 0; j < readOnlyList.Count; j++)
+							{
+								if (readOnlyList[j] == null)
+								{
+									continue;
+								}
+								for (int k = 0; k < readOnlyList[j].Count; k++)
+								{
+									if (readOnlyList[j][k] != null)
+									{
+										list.Add(readOnlyList[j][k]);
+									}
+								}
+							}
+						}
+					}
+					if (string.Equals(name, "FromHand", StringComparison.Ordinal) && player != null)
+					{
+						Func<CardModel, bool> func = null;
+						for (int l = 0; l < __args.Length; l++)
+						{
+							Func<CardModel, bool> func2 = __args[l] as Func<CardModel, bool>;
+							if (func2 != null)
+							{
+								func = func2;
+								break;
+							}
+						}
+						try
+						{
+							CardPile pile = PileType.Hand.GetPile(player);
+							if (pile != null && pile.Cards != null)
+							{
+								for (int m = 0; m < pile.Cards.Count; m++)
+								{
+									CardModel cardModel = pile.Cards[m];
+									if (cardModel != null && (func == null || func(cardModel)))
+									{
+										list.Add(cardModel);
+									}
+								}
+							}
+						}
+						catch
+						{
+						}
+					}
+					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+					ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+					ulong num = ((player != null) ? player.NetId : (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0));
+					string text2 = "unknown";
+					if (num != 0)
+					{
+						if (num == player1NetId)
+						{
+							text2 = "P1";
+						}
+						else if (num == player2NetId || (player != null && TurnCoordinator.IsPlayer2(player)))
+						{
+							text2 = "P2";
+						}
+					}
+					if (text2 == "P2" && player != null && list.Count > 0)
+					{
+						try
+						{
+							LocalDuoHost.RegisterP2CardSelectCandidates(player, list, name);
+						}
+						catch
+						{
+						}
+					}
+					List<string> list2 = new List<string>();
+					for (int i = 0; i < list.Count; i++)
+					{
+						CardModel current = list[i];
+						if (current != null)
+						{
+							list2.Add((current.Id != null) ? current.Id.ToString() : "unknown");
+						}
+					}
+					string text3 = string.Join(",", list2.ToArray());
+					string text4 = ((obj != null) ? obj.GetType().FullName : "null");
+					string text5 = ((obj2 != null) ? obj2.GetType().FullName : "null");
+					bool flag = TurnCoordinator.IsInEventRoom();
+					MethodInfo methodInfo = __originalMethod as MethodInfo;
+					string text6 = ((methodInfo != null && methodInfo.ReturnType != null) ? methodInfo.ReturnType.FullName : "void");
+					string stackTrace = System.Environment.StackTrace;
+					string[] array = stackTrace.Split(new char[2] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+					List<string> list3 = new List<string>();
+					for (int i = 0; i < array.Length; i++)
+					{
+						if (list3.Count >= 5)
+						{
+							break;
+						}
+						string text7 = array[i].Trim();
+						if (text7.IndexOf("CardSelectCmdProbePatch", StringComparison.OrdinalIgnoreCase) < 0 && text7.IndexOf("get_StackTrace", StringComparison.OrdinalIgnoreCase) < 0)
+						{
+							list3.Add(text7);
+						}
+					}
+					string text8 = string.Join(" -> ", list3.ToArray());
+					GD.Print(string.Format("[AiTeammate][Probe] card-select-probe method={0} sig=\"{1}\" playerNetId={2} role={3} candidates={4} cards=[{5}] contextType={6} prefsType={7} inEvent={8} enteredPrefix=True returnType={9} stack=\"{10}\"", name, text, num, text2, list.Count, text3, text4, text5, flag, text6, text8));
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Probe] CardSelectCmdProbePatch exception: " + ex);
+				}
+			}
+		}
+
+		public static class CardSelectFromSimpleGridPatch
+		{
+			public static bool Prefix(object context, IEnumerable<CardModel> cardsIn, Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						return true;
+					}
+					List<CardModel> list = ((cardsIn != null) ? new List<CardModel>(cardsIn) : new List<CardModel>());
+					if (list.Count == 0)
+					{
+						return true;
+					}
+					foreach (CardModel item in list)
+					{
+						if (item != null && item.Owner == null)
+						{
+							item.Owner = player;
+						}
+					}
+					string arg = "unknown";
+					if (context != null)
+					{
+						PropertyInfo propertyInfo = AccessTools.Property(context.GetType(), "ChoiceId") ?? AccessTools.Property(context.GetType(), "Id");
+						if (propertyInfo != null)
+						{
+							object value = propertyInfo.GetValue(context, null);
+							if (value != null)
+							{
+								arg = value.ToString();
+							}
+						}
+					}
+					string arg2 = FlowCoordinator.CurrentEventId ?? "event";
+					int currentEventPage = FlowCoordinator.CurrentEventPage;
+					List<string> list2 = new List<string>();
+					for (int i = 0; i < list.Count; i++)
+					{
+						if (list[i] != null)
+						{
+							list2.Add(list[i].Id.ToString());
+						}
+					}
+					string arg3 = string.Join(",", list2.ToArray());
+					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P2 event={0} page={1} cards={2}", arg2, currentEventPage, arg3));
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P2 options={0}", list.Count));
+					CardModel cardModel = null;
+					double num = double.MinValue;
+					foreach (CardModel item2 in list)
+					{
+						if (item2 != null)
+						{
+							double cardScore = FlowCoordinator.GetDynamicCardValue(item2, player);
+							if (cardScore > num)
+							{
+								num = cardScore;
+								cardModel = item2;
+							}
+						}
+					}
+					if (cardModel == null && list.Count > 0)
+					{
+						cardModel = list[0];
+					}
+					string text = ((cardModel != null) ? cardModel.Id.ToString() : "none");
+					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P2 choiceId={0} pick={1}", arg, text));
+					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", arg));
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason=card-score-highest source=card_scores", text));
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					IEnumerable<CardModel> result = new CardModel[1] { cardModel };
+					__result = Task.FromResult(result);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CardSelectFromSimpleGridPatch exception: " + ex);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromSimpleGridForRewardsPatch
+		{
+			public static bool Prefix(object context, List<CardCreationResult> cards, Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						return true;
+					}
+					List<CardModel> list = new List<CardModel>();
+					if (cards != null)
+					{
+						for (int i = 0; i < cards.Count; i++)
+						{
+							if (cards[i] != null && cards[i].Card != null)
+							{
+								CardModel card = cards[i].Card;
+								if (card.Owner == null)
+								{
+									card.Owner = player;
+								}
+								list.Add(card);
+							}
+						}
+					}
+					if (list.Count == 0)
+					{
+						return true;
+					}
+					string text = "unknown";
+					if (context != null)
+					{
+						PropertyInfo propertyInfo = AccessTools.Property(context.GetType(), "ChoiceId") ?? AccessTools.Property(context.GetType(), "Id");
+						if (propertyInfo != null)
+						{
+							object value = propertyInfo.GetValue(context, null);
+							if (value != null)
+							{
+								text = value.ToString();
+							}
+						}
+						if (text == "unknown")
+						{
+							FieldInfo fieldInfo = AccessTools.Field(context.GetType(), "ChoiceId") ?? AccessTools.Field(context.GetType(), "choiceId");
+							if (fieldInfo != null)
+							{
+								object value = fieldInfo.GetValue(context);
+								if (value != null)
+								{
+									text = value.ToString();
+								}
+							}
+						}
+					}
+					string arg = FlowCoordinator.CurrentEventId ?? "event";
+					int currentEventPage = FlowCoordinator.CurrentEventPage;
+					List<string> list2 = new List<string>();
+					for (int i = 0; i < list.Count; i++)
+					{
+						if (list[i] != null)
+						{
+							list2.Add(list[i].Id.ToString());
+						}
+					}
+					string arg2 = string.Join(",", list2.ToArray());
+					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P2 event={0} page={1} cards={2}", arg, currentEventPage, arg2));
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid-rewards owner=P2 options={0}", list.Count));
+					CardModel cardModel = list[0];
+					double num = FlowCoordinator.GetDynamicCardValue(cardModel, player);
+					for (int i = 1; i < list.Count; i++)
+					{
+						double cardScore = FlowCoordinator.GetDynamicCardValue(list[i], player);
+						if (cardScore > num)
+						{
+							num = cardScore;
+							cardModel = list[i];
+						}
+					}
+					string text2 = cardModel.Id.ToString();
+					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P2 choiceId={0} pick={1}", text, text2));
+					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", text));
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} reason=card-score-highest source=card_scores", text2));
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					IEnumerable<CardModel> result = new CardModel[1] { cardModel };
+					__result = Task.FromResult(result);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Event] CardSelectFromSimpleGridForRewardsPatch exception: " + ex);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromChooseABundleScreenPatch
+		{
+			private static readonly HashSet<string> HandledScrollboxKeys = new HashSet<string>();
+
+			public static bool Prefix(Player player, IReadOnlyList<IReadOnlyList<CardModel>> bundles, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						return true;
+					}
+					if (bundles == null || bundles.Count == 0)
+					{
+						GD.Print("[AiTeammate][Neow] neow-scrollbox-fallback reason=empty-bundles");
+						return true;
+					}
+					int count = bundles.Count;
+					List<int> list = new List<int>();
+					List<double> list2 = new List<double>();
+					List<string> list3 = new List<string>();
+					int num = 0;
+					double num2 = double.MinValue;
+					for (int i = 0; i < count; i++)
+					{
+						IReadOnlyList<CardModel> readOnlyList = bundles[i];
+						list.Add((readOnlyList != null) ? readOnlyList.Count : 0);
+						double num3 = 0.0;
+						List<string> list4 = new List<string>();
+						if (readOnlyList != null)
+						{
+							foreach (CardModel item in readOnlyList)
+							{
+								if (item != null)
+								{
+									if (item.Owner == null)
+									{
+										item.Owner = player;
+									}
+									num3 += FlowCoordinator.GetDynamicCardValue(item, player);
+									list4.Add(item.Id.ToString());
+								}
+							}
+						}
+						list3.Add(string.Join(",", list4.ToArray()));
+						list2.Add(num3);
+						if (num3 > num2)
+						{
+							num2 = num3;
+							num = i;
+						}
+					}
+					string arg = FlowCoordinator.CurrentRunGeneration();
+					string arg2 = string.Join(";", list3.ToArray());
+					string text = string.Format("{0}|{1}|headless|{2}", arg, player.NetId, arg2);
+					if (HandledScrollboxKeys.Contains(text))
+					{
+						GD.Print("[AiTeammate][Neow] neow-scrollbox-duplicate-suppressed key=" + text);
+						__result = Task.FromResult((IEnumerable<CardModel>)(bundles[num] ?? new List<CardModel>()));
+						return false;
+					}
+					HandledScrollboxKeys.Add(text);
+					List<string> list5 = new List<string>();
+					for (int i = 0; i < list.Count; i++)
+					{
+						list5.Add(list[i].ToString());
+					}
+					string text2 = string.Join(",", list5.ToArray());
+					List<string> list6 = new List<string>();
+					for (int i = 0; i < list2.Count; i++)
+					{
+						list6.Add(list2[i].ToString("F1"));
+					}
+					string text3 = string.Join(",", list6.ToArray());
+					GD.Print(string.Format("[AiTeammate][Neow] neow-scrollbox-offer owner=P{0} pack-count={1} sizes={2} scores={3}", player.NetId, count, text2, text3));
+					GD.Print(string.Format("[AiTeammate][Neow] neow-scrollbox-submit owner=P{0} pick={1}", player.NetId, num));
+					PlayerChoiceSynchronizer playerChoiceSynchronizer = null;
+					if (RunManager.Instance != null)
+					{
+						playerChoiceSynchronizer = RunManager.Instance.PlayerChoiceSynchronizer;
+					}
+					if (playerChoiceSynchronizer != null)
+					{
+						uint choiceId = playerChoiceSynchronizer.ReserveChoiceId(player);
+						PlayerChoiceResult result = PlayerChoiceResult.FromIndex(num);
+						playerChoiceSynchronizer.SyncLocalChoice(player, choiceId, result);
+					}
+					try
+					{
+						MethodInfo method = typeof(CardSelectCmd).GetMethod("LogChoice", BindingFlags.Static | BindingFlags.NonPublic);
+						if (method != null)
+						{
+							method.Invoke(null, new object[2]
+							{
+								player,
+								bundles[num]
+							});
+						}
+					}
+					catch (Exception ex)
+					{
+						GD.Print("[AiTeammate][Neow] LogChoice reflection failed: " + ex.Message);
+					}
+					GD.Print(string.Format("[AiTeammate][Neow] neow-scrollbox-backend-confirmed owner=P{0}", player.NetId));
+					GD.Print(string.Format("[AiTeammate][Neow] neow-scrollbox-resolved owner=P{0}", player.NetId));
+					__result = Task.FromResult((IEnumerable<CardModel>)(bundles[num] ?? new List<CardModel>()));
+					return false;
+				}
+				catch (Exception ex2)
+				{
+					GD.PrintErr("[AiTeammate][Neow] neow-scrollbox-fallback reason=" + ex2.Message);
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromChooseACardScreenPatch
+		{
+			public static bool Prefix(object context, IEnumerable<CardModel> cards, Player player, bool canSkip, ref Task<CardModel> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				try
+				{
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					List<CardModel> list = ((cards != null) ? new List<CardModel>(cards) : new List<CardModel>());
+					if (list.Count == 0)
+					{
+						return true;
+					}
+					for (int i = 0; i < list.Count; i++)
+					{
+						if (list[i] != null && list[i].Owner == null)
+						{
+							list[i].Owner = player;
+						}
+					}
+					bool flag = TurnCoordinator.IsInEventRoom() || !TurnCoordinator.IsInCombat();
+					CardModel cardModel = null;
+					double num = double.MinValue;
+					foreach (CardModel item in list)
+					{
+						if (item != null)
+						{
+							double num2 = DeckSynergyEvaluator.ScoreCardDraft(item, player, FlowCoordinator.GetRunState() as RunState);
+							if (num2 > num)
+							{
+								num = num2;
+								cardModel = item;
+							}
+						}
+					}
+					if (cardModel == null && list.Count > 0)
+					{
+						cardModel = list[0];
+					}
+					if (cardModel != null && cardModel.Owner == null)
+					{
+						cardModel.Owner = player;
+					}
+					string text = ((cardModel != null) ? cardModel.Id.ToString() : "none");
+					if (flag)
+					{
+						string arg = FlowCoordinator.CurrentEventId ?? "event";
+						int currentEventPage = FlowCoordinator.CurrentEventPage;
+						List<string> list2 = new List<string>();
+						for (int i = 0; i < list.Count; i++)
+						{
+							if (list[i] != null)
+							{
+								list2.Add(list[i].Id.ToString());
+							}
+						}
+						string arg2 = string.Join(",", list2.ToArray());
+						string arg3 = "unknown";
+						if (context != null)
+						{
+							PropertyInfo propertyInfo = AccessTools.Property(context.GetType(), "ChoiceId") ?? AccessTools.Property(context.GetType(), "Id");
+							if (propertyInfo != null)
+							{
+								object value = propertyInfo.GetValue(context, null);
+								if (value != null)
+								{
+									arg3 = value.ToString();
+								}
+							}
+						}
+						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P2 event={0} page={1} cards={2}", arg, currentEventPage, arg2));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P2 options={0}", list.Count));
+						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P2 choiceId={0} pick={1}", arg3, text));
+						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", arg3));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason=card-score-highest source=card_scores", text));
+						FlowCoordinator.LastChildCardChoiceCompleted = true;
+						__result = Task.FromResult(cardModel);
+						return false;
+					}
+					string fingerprint = "choose-card:" + list.Count + ":" + list[0].Id;
+					if (!AutopilotFuse.TryBeginOffer("choose-card", fingerprint))
+					{
+						if (TurnCoordinator.IsInCombat())
+						{
+							CardModel cardModel2 = list[0];
+							if (cardModel2 != null && cardModel2.Owner == null)
+							{
+								cardModel2.Owner = player;
+							}
+							GD.Print("[AiTeammate][Flow] choose-card circuit-open in combat: auto-resolving fallback card=" + ((cardModel2 != null) ? cardModel2.Id.ToString() : "null"));
+							__result = Task.FromResult(cardModel2);
+							return false;
+						}
+						GD.Print("[AiTeammate][Flow] choose-card circuit-open: fail-open to manual selection");
+						return true;
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=choose-card owner=P2 options={0}", list.Count));
+					double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
+					if (totalSeconds > 3.0 || cardModel == null)
+					{
+						if (TurnCoordinator.IsInCombat())
+						{
+							CardModel cardModel2 = cardModel ?? ((list.Count > 0) ? list[0] : null);
+							if (cardModel2 != null && cardModel2.Owner == null)
+							{
+								cardModel2.Owner = player;
+							}
+							GD.Print(string.Format("[AiTeammate][Flow] choose-card sub-choice timed out ({0:F2}s) in combat: auto-resolving fallback card={1}", totalSeconds, (cardModel2 != null) ? cardModel2.Id.ToString() : "null"));
+							AutopilotFuse.MarkResolved("choose-card", fingerprint);
+							__result = Task.FromResult(cardModel2);
+							return false;
+						}
+						GD.Print(string.Format("[AiTeammate][Flow] choose-card sub-choice timed out ({0:F2}s), tripping to manual", totalSeconds));
+						FlowCoordinator.TripSubPageAndHandover(player, "choose-card", fingerprint, "choose-card-timeout");
+						return true;
+					}
+					AutopilotFuse.MarkResolved("choose-card", fingerprint);
+					TurnCoordinator.ActivePotionResolvedCard = text;
+					GD.Print(string.Format("[AiTeammate][Coord] p2-potion-choice-resolved owner=P2 card={0}", text));
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=choose-card pick={0} reason=card-score-highest source=card_scores", text));
+					__result = Task.FromResult(cardModel);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CardSelectFromChooseACardScreenPatch exception: " + ex);
+					if (TurnCoordinator.IsInCombat() && LocalSquadManager5_209.IsAiBot(player) && cards != null)
+					{
+						foreach (CardModel card in cards)
+						{
+							if (card != null)
+							{
+								if (card.Owner == null)
+								{
+									card.Owner = player;
+								}
+								__result = Task.FromResult(card);
+								return false;
+							}
+						}
+					}
+					return true;
+				}
+			}
+		}
+
+		public static class CardSelectFromDeckForEnchantmentPatch
+		{
+			private static readonly HashSet<string> ProbedEnchantFingerprints = new HashSet<string>();
+
+			public static string MapEnchantmentToCoreKey(object enchantment)
+			{
+				if (enchantment == null)
+				{
+					return null;
+				}
+				string text = enchantment.GetType().Name.ToUpperInvariant();
+				if (text.Contains("ADROIT"))
+				{
+					return "ADROIT";
+				}
+				if (text.Contains("NIMBLE"))
+				{
+					return "NIMBLE";
+				}
+				if (text.Contains("GOOPY"))
+				{
+					return "GOOPY";
+				}
+				if (text.Contains("SHARP"))
+				{
+					return "SHARP";
+				}
+				if (text.Contains("VIGOROUS"))
+				{
+					return "VIGOROUS";
+				}
+				if (text.Contains("SWIFT"))
+				{
+					return "SWIFT";
+				}
+				if (text.Contains("SOWN"))
+				{
+					return "SOWN";
+				}
+				if (text.Contains("CORRUPTED"))
+				{
+					return "CORRUPTED";
+				}
+				if (text.Contains("INSTINCT"))
+				{
+					return "INSTINCT";
+				}
+				if (text.Contains("SLITHER"))
+				{
+					return "SLITHER";
+				}
+				if (text.Contains("IMBUED"))
+				{
+					return "IMBUED";
+				}
+				if (text.Contains("STEADY"))
+				{
+					return "STEADY";
+				}
+				if (text.Contains("SPIRAL"))
+				{
+					return "SPIRAL";
+				}
+				if (text.Contains("CLONE"))
+				{
+					return "CLONE";
+				}
+				if (text.Contains("PERFECTFIT") || text.Contains("PERFECT_FIT"))
+				{
+					return "PERFECT_FIT";
+				}
+				if (text.Contains("SOULSPOWER") || text.Contains("SOULS_POWER"))
+				{
+					return "SOULS_POWER";
+				}
+				if (text.Contains("GLAM"))
+				{
+					return "GLAM";
+				}
+				if (text.Contains("INKY"))
+				{
+					return "INKY";
+				}
+				if (text.Contains("MOMENTUM"))
+				{
+					return "MOMENTUM";
+				}
+				if (text.Contains("ROYALLYAPPROVED") || text.Contains("ROYALLY_APPROVED"))
+				{
+					return "ROYALLY_APPROVED";
+				}
+				if (text.Contains("SLUMBERING") || text.Contains("SLUMBERINGESSENCE"))
+				{
+					return "SLUMBERING_ESSENCE";
+				}
+				if (text.Contains("TEZCATARAS") || text.Contains("TEZCATARASEMBER"))
+				{
+					return "TEZCATARAS_EMBER";
+				}
+				if (text.Contains("DEPRECATED"))
+				{
+					return "DEPRECATED";
+				}
+				return null;
+			}
+
+			/// <summary>
+			/// #5.240 Task 1: Pure cost/draw/exhaust/mechanics awareness adjustment for Enchantment targets.
+			/// </summary>
+			public static double ScoreEnchantmentAdjustmentForSpecs(
+				string enchantKey,
+				int energyCost,
+				bool hasCostGe2,
+				bool isAttack,
+				bool gainsBlock,
+				bool isPower,
+				bool exhausts,
+				int hitCount)
+			{
+				if (string.IsNullOrEmpty(enchantKey)) return 0.0;
+				string k = enchantKey.ToUpperInvariant();
+				if (k == "SLITHER")
+				{
+					if (energyCost >= 3) return 60.0;
+					if (energyCost == 2) return 25.0;
+					return hasCostGe2 ? -80.0 : 0.0;
+				}
+				if (k == "SLUMBERING_ESSENCE" || k == "INSTINCT")
+				{
+					if (energyCost >= 3) return 45.0;
+					if (energyCost == 2) return 24.0;
+					if (energyCost <= 0) return -70.0;
+					return hasCostGe2 ? -25.0 : 0.0;
+				}
+				if (k == "IMBUED")
+				{
+					if (energyCost >= 3) return 50.0;
+					if (energyCost == 2) return 28.0;
+					if (isPower) return 24.0;
+					if (energyCost <= 0) return -45.0;
+					return 0.0;
+				}
+				if (k == "TEZCATARAS_EMBER" || k == "GLAM" || k == "ROYALLY_APPROVED")
+				{
+					// Exhaust / one-shot / replay: avoid crippling repeatable core 0-cost cantrips unless needed
+					if (k == "TEZCATARAS_EMBER" && energyCost >= 2) return 30.0;
+					if (exhausts && (k == "GLAM" || k == "ROYALLY_APPROVED")) return -35.0;
+					return 0.0;
+				}
+				if (k == "SWIFT" || k == "SOWN")
+				{
+					// Draw/energy on play: favors cheap cycling plays over heavy 3+ cost bricks.
+					if (energyCost <= 1) return 18.0;
+					if (energyCost >= 3) return -25.0;
+					return 0.0;
+				}
+				if (k == "MOMENTUM")
+				{
+					if (!isAttack) return -80.0;
+					if (exhausts) return -50.0;
+					return energyCost <= 1 ? 22.0 : 0.0;
+				}
+				if (k == "SHARP" || k == "VIGOROUS" || k == "CORRUPTED" || k == "SPIRAL")
+				{
+					if (!isAttack) return -80.0;
+					return hitCount >= 2 ? Math.Min(40.0, hitCount * 16.0) : 10.0;
+				}
+				if (k == "ADROIT" || k == "NIMBLE" || k == "GOOPY")
+				{
+					return gainsBlock ? 25.0 : -45.0;
+				}
+				return 0.0;
+			}
+
+			public static int GetCardEffectiveEnergyCost(CardModel card)
+			{
+				if (card == null) return 0;
+				try
+				{
+					if (card.EnergyCost != null)
+					{
+						return card.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All);
+					}
+				}
+				catch { }
+				try
+				{
+					if (card.EnergyCost != null) return card.EnergyCost.Canonical;
+				}
+				catch { }
+				return 1;
+			}
+
+			public static double ScoreEnchantmentCandidateAdjustment(CardModel card, string enchantKey, bool hasCostGe2)
+			{
+				if (card == null) return 0.0;
+				int cost = GetCardEffectiveEnergyCost(card);
+				bool isAttack = card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack;
+				bool isPower = card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power;
+				bool gainsBlock = false;
+				try { gainsBlock = card.GainsBlock; } catch { }
+				bool exhausts = false;
+				try { exhausts = card.Keywords != null && card.Keywords.Contains(MegaCrit.Sts2.Core.Entities.Cards.CardKeyword.Exhaust); } catch { }
+				int hitCount = 1;
+				try
+				{
+					if (card.DynamicVars != null && card.DynamicVars.ContainsKey("HitCount"))
+					{
+						hitCount = Math.Max(1, (int)card.DynamicVars["HitCount"].BaseValue);
+					}
+				}
+				catch { }
+				return ScoreEnchantmentAdjustmentForSpecs(enchantKey, cost, hasCostGe2, isAttack, gainsBlock, isPower, exhausts, hitCount);
+			}
+
+			private static bool SolveEnchantment(Player player, IReadOnlyList<CardModel> cards, object enchantment, int amount, object additionalFilter, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				DateTime utcNow = DateTime.UtcNow;
+				try
+				{
+					if (player == null && cards != null && cards.Count > 0 && cards[0] != null)
+					{
+						player = cards[0].Owner;
+					}
+					if (player == null)
+					{
+						return true;
+					}
+					if (!LocalSquadManager5_209.IsAiBot(player))
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return true;
+					}
+					Player player2 = player;
+					string text = ((enchantment != null) ? enchantment.GetType().Name : "unknown");
+					string arg = ((enchantment != null) ? enchantment.GetType().FullName : "unknown");
+					int num = ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : ((cards != null) ? cards.Count : 0));
+					string text2 = "enchant:p" + player.NetId + ":" + text + ":" + num;
+					if (!AutopilotFuse.TryBeginOffer("enchant", text2))
+					{
+						GD.Print("[AiTeammate][Flow] enchant circuit-open: fail-open to manual selection");
+						return true;
+					}
+					if (ProbedEnchantFingerprints.Add(text2))
+					{
+						GD.Print(string.Format("[AiTeammate][Flow] enchant-core-probe type={0} full={1} amount={2}", text, arg, amount));
+					}
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=enchant owner=P{0}", player.NetId));
+					IEnumerable<CardModel> enumerable = cards;
+					if (enumerable == null && player2.Deck != null && player2.Deck.Cards != null)
+					{
+						enumerable = player2.Deck.Cards;
+					}
+					List<CardModel> list = new List<CardModel>();
+					List<CardModel> list2 = new List<CardModel>();
+					List<CardModel> list3 = new List<CardModel>();
+					if (enumerable != null)
+					{
+						Func<CardModel, bool> func = additionalFilter as Func<CardModel, bool>;
+						foreach (CardModel item in enumerable)
+						{
+							if (item != null && (func == null || func(item)) && InCombatHandSelectPatch.IsCardOwnedByPlayer(player2, item))
+							{
+								list.Add(item);
+								if (item.Type.ToString().IndexOf("attack", StringComparison.OrdinalIgnoreCase) >= 0)
+								{
+									list2.Add(item);
+								}
+								else
+								{
+									list3.Add(item);
+								}
+							}
+						}
+					}
+					int num2 = 1;
+					try
+					{
+						if (prefs != null)
+						{
+							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
+							if (propertyInfo != null)
+							{
+								num2 = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
+							}
+						}
+					}
+					catch
+					{
+					}
+					string text3 = MapEnchantmentToCoreKey(enchantment);
+					bool hasCostGe2 = false;
+					for (int ci = 0; ci < list.Count; ci++)
+					{
+						if (GetCardEffectiveEnergyCost(list[ci]) >= 2)
+						{
+							hasCostGe2 = true;
+							break;
+						}
+					}
+					bool flag = false;
+					string text4 = null;
+					List<CardModel> list4 = new List<CardModel>();
+					List<string> list5 = new List<string>();
+					List<string> list6 = new List<string>();
+					if (string.IsNullOrEmpty(text3))
+					{
+						text4 = "unknown-enchant-type type=" + text;
+					}
+					else if (list.Count == 0)
+					{
+						text4 = "zero-candidates";
+					}
+					else if ((DateTime.UtcNow - utcNow).TotalSeconds >= 2.0)
+					{
+						text4 = "timeout";
+					}
+					else
+					{
+						try
+						{
+							Assembly assembly = FlowCoordinator.FindLiveSpireStrategistAssembly();
+							if (assembly == null)
+							{
+								text4 = "no-assembly";
+							}
+							else
+							{
+								Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+								Type type2 = assembly.GetType("SpireStrategist.Core.StrategicValue");
+								if (type == null || type2 == null)
+								{
+									text4 = "types-missing";
+								}
+								else
+								{
+									MethodInfo methodInfo = null;
+									MethodInfo methodInfo2 = null;
+									MethodInfo[] methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+									foreach (MethodInfo methodInfo3 in methods)
+									{
+										if (methodInfo3.Name == "Read" && methodInfo3.GetParameters().Length == 2)
+										{
+											methodInfo = methodInfo3;
+										}
+										else if (methodInfo3.Name == "ReadCard" && methodInfo3.GetParameters().Length == 1)
+										{
+											methodInfo2 = methodInfo3;
+										}
+									}
+									if (methodInfo == null || methodInfo2 == null)
+									{
+										text4 = "read-methods-missing";
+									}
+									else
+									{
+										IRunState runState = FlowCoordinator.GetRunState();
+										object obj2 = ((runState != null) ? methodInfo.Invoke(null, new object[2] { runState, player2 }) : null);
+										if (obj2 == null)
+										{
+											text4 = "no-snapshot";
+										}
+										else
+										{
+											FieldInfo fieldInfo = AccessTools.Field(obj2.GetType(), "<PlayerCount>k__BackingField");
+											if (fieldInfo != null)
+											{
+												fieldInfo.SetValue(obj2, 1);
+											}
+											ConstructorInfo constructorInfo = type2.GetConstructor(new Type[1] { obj2.GetType() });
+											if (constructorInfo == null)
+											{
+												ConstructorInfo[] constructors = type2.GetConstructors();
+												foreach (ConstructorInfo constructorInfo2 in constructors)
+												{
+													if (constructorInfo2.GetParameters().Length == 1)
+													{
+														constructorInfo = constructorInfo2;
+														break;
+													}
+												}
+											}
+											MethodInfo methodInfo4 = null;
+											methods = type2.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+											foreach (MethodInfo methodInfo3 in methods)
+											{
+												if (methodInfo3.Name == "Enchant" && methodInfo3.GetParameters().Length >= 2)
+												{
+													methodInfo4 = methodInfo3;
+													break;
+												}
+											}
+											if (constructorInfo == null || methodInfo4 == null)
+											{
+												text4 = "strategic-value-reflection-failed";
+											}
+											else
+											{
+												object obj3 = constructorInfo.Invoke(new object[1] { obj2 });
+												Dictionary<CardModel, double> enchantScores = new Dictionary<CardModel, double>();
+												bool flag2 = false;
+												foreach (CardModel item2 in list)
+												{
+													if (item2 == null)
+													{
+														continue;
+													}
+													if ((DateTime.UtcNow - utcNow).TotalSeconds >= 2.0)
+													{
+														text4 = "timeout";
+														break;
+													}
+													object obj4 = methodInfo2.Invoke(null, new object[1] { item2 });
+													if (obj4 != null)
+													{
+														object[] parameters = ((methodInfo4.GetParameters().Length == 2) ? new object[2] { obj4, text3 } : new object[3]
+														{
+															obj4,
+															text3,
+															(double)amount
+														});
+														object value = methodInfo4.Invoke(obj3, parameters);
+														double num3 = Convert.ToDouble(value);
+														if (!double.IsNaN(num3) && !double.IsInfinity(num3))
+														{
+															enchantScores[item2] = num3 + ScoreEnchantmentCandidateAdjustment(item2, text3, hasCostGe2);
+															flag2 = true;
+														}
+													}
+												}
+												if (string.IsNullOrEmpty(text4))
+												{
+													if (!flag2 || enchantScores.Count == 0)
+													{
+														text4 = "all-scores-invalid";
+													}
+													else
+													{
+														list.Sort(delegate(CardModel a, CardModel b)
+														{
+															double value2 = (enchantScores.ContainsKey(a) ? enchantScores[a] : double.MinValue);
+															return (enchantScores.ContainsKey(b) ? enchantScores[b] : double.MinValue).CompareTo(value2);
+														});
+														for (int j = 0; j < list.Count; j++)
+														{
+															if (list4.Count >= num2)
+															{
+																break;
+															}
+															list4.Add(list[j]);
+															list5.Add(list[j].Id.ToString());
+														}
+														int num4 = Math.Min(5, list.Count);
+														for (int j = 0; j < num4; j++)
+														{
+															CardModel cardModel = list[j];
+															double num3 = (enchantScores.ContainsKey(cardModel) ? enchantScores[cardModel] : double.NaN);
+															list6.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F1}", cardModel.Id.ToString(), num3));
+														}
+														flag = true;
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+						catch (Exception ex)
+						{
+							text4 = ex.Message;
+						}
+					}
+					if (!flag)
+					{
+						if (!string.IsNullOrEmpty(text4))
+						{
+							GD.Print(string.Format("[AiTeammate][Flow] enchant-core-fallback reason={0}", text4));
+						}
+						list4.Clear();
+						list5.Clear();
+						bool attackOnlyEnch = text3 == "SHARP" || text3 == "VIGOROUS" || text3 == "CORRUPTED" || text3 == "SPIRAL" || text3 == "MOMENTUM";
+						List<CardModel> list7 = (attackOnlyEnch && list2.Count > 0) ? list2 : (list.Count > 0 ? list : ((list2.Count > 0) ? list2 : list3));
+						list7.Sort(delegate(CardModel a, CardModel b)
+						{
+							double scoreA = FlowCoordinator.GetDynamicCardValue(a, player2) + ScoreEnchantmentCandidateAdjustment(a, text3, hasCostGe2);
+							double scoreB = FlowCoordinator.GetDynamicCardValue(b, player2) + ScoreEnchantmentCandidateAdjustment(b, text3, hasCostGe2);
+							return scoreB.CompareTo(scoreA);
+						});
+						double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
+						if (totalSeconds > 3.0 || list7.Count == 0)
+						{
+							GD.Print(string.Format("[AiTeammate][Flow] enchant sub-choice timed out or unresolvable ({0:F2}s), tripping to manual", totalSeconds));
+							FlowCoordinator.TripSubPageAndHandover(player2, "enchant", text2, "enchant-timeout");
+							return true;
+						}
+						for (int j = 0; j < list7.Count; j++)
+						{
+							if (list4.Count >= num2)
+							{
+								break;
+							}
+							list4.Add(list7[j]);
+							list5.Add(list7[j].Id.ToString());
+						}
+						string arg2 = string.Join(",", list5.ToArray());
+						AutopilotFuse.MarkResolved("enchant", text2);
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant target={0} pick={0} reason=card-score-highest source=card_scores", arg2));
+						FlowCoordinator.LastChildCardChoiceCompleted = true;
+						__result = Task.FromResult((IEnumerable<CardModel>)list4);
+						return false;
+					}
+					string arg3 = string.Join(",", list5.ToArray());
+					string arg4 = string.Join(",", list6.ToArray());
+					AutopilotFuse.MarkResolved("enchant", text2);
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant pick={0} reason=core-enchant-benefit source=spire-strategist scores={1}", arg3, arg4));
+					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					__result = Task.FromResult((IEnumerable<CardModel>)list4);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckForEnchantmentPatch exception: " + ex);
+					return true;
+				}
+			}
+
+			public static bool PrefixPlayer(Player player, object enchantment, int amount, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				return SolveEnchantment(player, null, enchantment, amount, null, prefs, ref __result);
+			}
+
+			public static bool PrefixPlayerFilter(Player player, object enchantment, int amount, object additionalFilter, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				return SolveEnchantment(player, null, enchantment, amount, additionalFilter, prefs, ref __result);
+			}
+
+			public static bool PrefixCards(IReadOnlyList<CardModel> cards, object enchantment, int amount, object prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				return SolveEnchantment(null, cards, enchantment, amount, null, prefs, ref __result);
+			}
+		}
+
+		public static class InCombatHandSelectPatch
+		{
+			public static bool PileContainsCard(CardPile pile, CardModel card)
+			{
+				if (pile == null || pile.Cards == null || card == null)
+				{
+					return false;
+				}
+				for (int i = 0; i < pile.Cards.Count; i++)
+				{
+					CardModel cardModel = pile.Cards[i];
+					if (cardModel == card || (cardModel != null && cardModel.Id == card.Id))
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+
+			public static bool DeckContainsCard(Player player, CardModel card)
+			{
+				if (player == null || player.Deck == null || player.Deck.Cards == null || card == null)
+				{
+					return false;
+				}
+				for (int i = 0; i < player.Deck.Cards.Count; i++)
+				{
+					CardModel cardModel = player.Deck.Cards[i];
+					if (cardModel == card || (cardModel != null && cardModel.Id == card.Id))
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+
+			public static bool IsCardOwnedByPlayer(Player player, CardModel card)
+			{
+				if (player == null || card == null)
+				{
+					return false;
+				}
+				if (card.Owner != null && (card.Owner == player || card.Owner.NetId == player.NetId))
+				{
+					return true;
+				}
+				if (DeckContainsCard(player, card))
+				{
+					return true;
+				}
+				if (PileContainsCard(PileType.Hand.GetPile(player), card))
+				{
+					return true;
+				}
+				if (PileContainsCard(PileType.Draw.GetPile(player), card))
+				{
+					return true;
+				}
+				if (PileContainsCard(PileType.Discard.GetPile(player), card))
+				{
+					return true;
+				}
+				if (PileContainsCard(PileType.Exhaust.GetPile(player), card))
+				{
+					return true;
+				}
+				return false;
+			}
+
+			public static bool ValidateSelectedCardInPile(Player player, CardPile expectedPile, CardModel sc)
+			{
+				if (player == null || sc == null)
+				{
+					return false;
+				}
+				if (!IsCardOwnedByPlayer(player, sc))
+				{
+					return false;
+				}
+				return PileContainsCard(expectedPile, sc);
+			}
+
+			public static string BuildInCombatHandFingerprint(string actorTag, string srcName, string methodTag, int roundNum, string pileTag, PlayerChoiceContext context, List<CardModel> candidates)
+			{
+				int num = ((context != null) ? RuntimeHelpers.GetHashCode(context) : 0);
+				int num2 = ((candidates != null) ? candidates.Count : 0);
+				string text = ((candidates != null && num2 > 0 && candidates[0] != null && candidates[0].Id != null) ? candidates[0].Id.Entry : "none");
+				return string.Format("in-combat-hand:{0}:{1}:{2}:r{3}:p{4}:ctx{5}:n{6}:{7}", actorTag, srcName, methodTag, roundNum, pileTag, num, num2, text);
+			}
+
+			public static List<CardModel> BuildSafeInCombatHandFallback(List<CardModel> candidates, CardSelectorPrefs prefs, string methodTag)
+			{
+				List<CardModel> list = new List<CardModel>();
+				if (candidates == null || candidates.Count == 0)
+				{
+					return list;
+				}
+				int num = ((prefs.MinSelect > 0) ? Math.Min(candidates.Count, prefs.MinSelect) : ((methodTag == "FromHandForUpgrade") ? 1 : 0));
+				if (prefs.MaxSelect > 0 && num > prefs.MaxSelect)
+				{
+					num = prefs.MaxSelect;
+				}
+				for (int i = 0; i < num && i < candidates.Count; i++)
+				{
+					if (candidates[i] != null)
+					{
+						list.Add(candidates[i]);
+					}
+				}
+				return list;
+			}
+
+			public static List<CardModel> InCombatHandDecide(PlayerChoiceContext context, Player player, CardSelectorPrefs prefs, Func<CardModel, bool> filter, AbstractModel source, CardPile customPile, string methodTag)
+			{
+				DateTime utcNow = DateTime.UtcNow;
+				bool flag = false;
+				bool flag2 = false;
+				List<CardModel> list = new List<CardModel>();
+				try
+				{
+					if (player == null)
+					{
+						return null;
+					}
+					ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+					bool flag3 = player.NetId == player2NetId || TurnCoordinator.IsPlayer2(player);
+					flag = flag3 && ObserverMode.IsAiControlledPlayer(player);
+					flag2 = !flag3 && LocalDuoHost.IsAutoClimbP1Active && CombatManager.Instance != null && CombatManager.Instance.IsInProgress;
+					if (!flag && !flag2)
+					{
+						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+						return null;
+					}
+					string text = (flag ? "P2" : "P1");
+					string text2 = ((source != null) ? source.Id.ToString() : methodTag);
+					if (customPile != null && customPile.Cards != null)
+					{
+						for (int i = 0; i < customPile.Cards.Count; i++)
+						{
+							if (customPile.Cards[i] != null)
+							{
+								list.Add(customPile.Cards[i]);
+							}
+						}
+					}
+					else
+					{
+						CardPile pile = PileType.Hand.GetPile(player);
+						if (pile != null && pile.Cards != null)
+						{
+							for (int i = 0; i < pile.Cards.Count; i++)
+							{
+								if (pile.Cards[i] != null)
+								{
+									list.Add(pile.Cards[i]);
+								}
+							}
+						}
+					}
+					if (methodTag == "FromHandForUpgrade")
+					{
+						List<CardModel> list2 = new List<CardModel>();
+						for (int i = 0; i < list.Count; i++)
+						{
+							CardModel cardModel = list[i];
+							if (cardModel != null && cardModel != source && cardModel.IsUpgradable && !cardModel.IsUpgraded && IsCardOwnedByPlayer(player, cardModel))
+							{
+								list2.Add(cardModel);
+							}
+						}
+						list = list2;
+					}
+					if (filter != null)
+					{
+						List<CardModel> list3 = new List<CardModel>();
+						for (int i = 0; i < list.Count; i++)
+						{
+							CardModel cardModel = list[i];
+							try
+							{
+								if (cardModel != null && filter(cardModel))
+								{
+									list3.Add(cardModel);
+								}
+							}
+							catch
+							{
+							}
+						}
+						list = list3;
+					}
+					List<CardModel> list4 = new List<CardModel>();
+					for (int i = 0; i < list.Count; i++)
+					{
+						CardModel cardModel = list[i];
+						if (cardModel != null)
+						{
+							if (!IsCardOwnedByPlayer(player, cardModel))
+							{
+								GD.PrintErr(string.Format("[AiTeammate][Coord] candidate-owner-mismatch: card {0} owner={1} expected={2} - excluding", cardModel.Id, (cardModel.Owner != null) ? cardModel.Owner.NetId.ToString() : "null", player.NetId));
+							}
+							else
+							{
+								list4.Add(cardModel);
+							}
+						}
+					}
+					list = list4;
+					CombatState combatState = ((CombatManager.Instance != null) ? CombatManager.Instance.DebugOnlyGetState() : null);
+					int roundNum = ((combatState != null) ? combatState.RoundNumber : 0);
+					string pileTag = ((customPile != null) ? customPile.Type.ToString() : "Hand");
+					string text3 = BuildInCombatHandFingerprint(text, text2, methodTag, roundNum, pileTag, context, list);
+					bool allowFastRepeatAfterResolved = true;
+					if (!AutopilotFuse.TryBeginOffer("in-combat-hand", text3, allowFastRepeatAfterResolved))
+					{
+						GD.PrintErr(string.Format("[AiTeammate][Coord] in-combat-hand circuit blocked (fingerprint={0}) -> deterministic safe fallback for {1}", text3, text));
+						return BuildSafeInCombatHandFallback(list, prefs, methodTag);
+					}
+					if (list.Count == 0)
+					{
+						AutopilotFuse.MarkResolved("in-combat-hand", text3);
+						GD.Print(string.Format("[AiTeammate][Coord] p2-choice-resolved kind=in-combat-hand pick=none reason=empty-candidates source={0}", text2));
+						return new List<CardModel>();
+					}
+					List<string> list5 = new List<string>();
+					for (int i = 0; i < list.Count; i++)
+					{
+						if (list[i] != null)
+						{
+							list5.Add(list[i].Id.ToString());
+						}
+					}
+					GD.Print(string.Format("[AiTeammate][Coord] p2-choice-offer kind=in-combat-hand source={0} candidates={1}", text2, string.Join(",", list5.ToArray())));
+					bool flag4 = false;
+					if (methodTag == "FromHandForDiscard")
+					{
+						flag4 = true;
+					}
+					else if (methodTag == "FromHandForUpgrade" || customPile != null)
+					{
+						flag4 = false;
+					}
+					else
+					{
+						try
+						{
+							if (prefs.Prompt != null && !string.IsNullOrEmpty(prefs.Prompt.LocEntryKey))
+							{
+								string locEntryKey = prefs.Prompt.LocEntryKey;
+								if (locEntryKey.IndexOf("exhaust", StringComparison.OrdinalIgnoreCase) >= 0 || locEntryKey.IndexOf("discard", StringComparison.OrdinalIgnoreCase) >= 0 || locEntryKey.IndexOf("transform", StringComparison.OrdinalIgnoreCase) >= 0)
+								{
+									flag4 = true;
+								}
+							}
+						}
+						catch
+						{
+						}
+						if (!flag4 && source != null)
+						{
+							try
+							{
+								string text4 = source.Id.ToString();
+								if (text4.IndexOf("exhaust", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("discard", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("BURNING_PACT", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("TRUE_GRIT", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("FIEND_FIRE", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("SEVER_SOUL", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("PURGE", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("SURVIVOR", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("PREPARED", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("transform", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("BEGONE", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("RECYCLE", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("PURITY", StringComparison.OrdinalIgnoreCase) >= 0)
+								{
+									flag4 = true;
+								}
+							}
+							catch
+							{
+							}
+						}
+					}
+					CombatState combatState2 = ((CombatManager.Instance != null && CombatManager.Instance.IsInProgress) ? CombatManager.Instance.DebugOnlyGetState() : null);
+					int num = ((player.PlayerCombatState != null) ? player.PlayerCombatState.Energy : 0);
+					int unblockedIncoming = LearnedValueStore.EstimateUnblockedIncoming(combatState2, player);
+					string text5 = "add_to_hand";
+					if (methodTag == "FromHandForUpgrade")
+					{
+						text5 = "upgrade";
+					}
+					else if (flag4)
+					{
+						bool flag5 = false;
+						try
+						{
+							if (prefs.Prompt != null && !string.IsNullOrEmpty(prefs.Prompt.LocEntryKey) && prefs.Prompt.LocEntryKey.IndexOf("exhaust", StringComparison.OrdinalIgnoreCase) >= 0)
+							{
+								flag5 = true;
+							}
+							else if (source != null && source.Id.ToString().IndexOf("exhaust", StringComparison.OrdinalIgnoreCase) >= 0)
+							{
+								flag5 = true;
+							}
+						}
+						catch
+						{
+						}
+						text5 = (flag5 ? "exhaust" : "discard");
+					}
+					Dictionary<CardModel, double> combatChoiceScores = new Dictionary<CardModel, double>();
+					for (int j = 0; j < list.Count; j++)
+					{
+						CardModel cardModel2 = list[j];
+						double num2 = LearnedValueStore.ScoreInCombatCardChoice(combatState2, player, cardModel2, text5, num);
+						combatChoiceScores[cardModel2] = num2;
+						GD.Print(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Coord] combat-card-eval owner={0} kind={1} purpose={2} remEn={3} card={4} score={5:F1}", text, methodTag, text5, num, cardModel2.Id, num2));
+					}
+					list.Sort(delegate(CardModel a, CardModel b)
+					{
+						int num4 = combatChoiceScores[b].CompareTo(combatChoiceScores[a]);
+						return (num4 != 0) ? num4 : string.Compare(a.Id.ToString(), b.Id.ToString(), StringComparison.Ordinal);
+					});
+					int num3 = ((prefs.MaxSelect <= 0) ? 1 : prefs.MaxSelect);
+					if (num3 > list.Count)
+					{
+						num3 = list.Count;
+					}
+					List<CardModel> list6 = new List<CardModel>();
+					for (int i = 0; i < num3; i++)
+					{
+						list6.Add(list[i]);
+					}
+					if (list6.Count > 0 && list6[0] != null)
+					{
+						int turn = ((combatState2 != null) ? combatState2.RoundNumber : 0);
+						string chosenCardId = ((list6[0].Id != null) ? list6[0].Id.ToString() : "unknown");
+						BattleTraceRecorder.OnInCombatCardSelect(text, turn, text5, num, unblockedIncoming, list5, chosenCardId);
+					}
+					CardPile pile2 = PileType.Hand.GetPile(player);
+					CardPile cardPile = ((customPile != null) ? customPile : pile2);
+					List<CardModel> list7 = new List<CardModel>();
+					for (int i = 0; i < list6.Count; i++)
+					{
+						CardModel cardModel3 = list6[i];
+						if (ValidateSelectedCardInPile(player, cardPile, cardModel3))
+						{
+							list7.Add(cardModel3);
+							continue;
+						}
+						bool flag6 = PileContainsCard(cardPile, cardModel3);
+						string text6 = ((cardModel3 != null && cardModel3.Owner != null) ? cardModel3.Owner.NetId.ToString() : "null");
+						string text7 = ((cardModel3 != null) ? cardModel3.Id.ToString() : "null");
+						GD.PrintErr(string.Format("[AiTeammate][Coord] {0}-card-select-assert-failed: card={1} owner={2} in_expected_pile={3} method={4}", text, text7, text6, flag6, methodTag));
+					}
+					if (list7.Count == 0 && methodTag == "FromHandForUpgrade" && pile2 != null && pile2.Cards != null)
+					{
+						for (int i = 0; i < pile2.Cards.Count; i++)
+						{
+							CardModel cardModel = pile2.Cards[i];
+							if (cardModel != null && cardModel != source && cardModel.IsUpgradable && !cardModel.IsUpgraded && IsCardOwnedByPlayer(player, cardModel))
+							{
+								list7.Add(cardModel);
+								break;
+							}
+						}
+					}
+					list6 = list7;
+					double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
+					if (totalSeconds > 3.0)
+					{
+						GD.PrintErr(string.Format("[AiTeammate][Coord] circuit-open: in-combat-hand decision timed out ({0:F2}s > 3.0s) -> deterministic safe fallback", totalSeconds));
+						AutopilotFuse.TripCircuit("in-combat-hand", text3);
+						return BuildSafeInCombatHandFallback(list, prefs, methodTag);
+					}
+					AutopilotFuse.MarkResolved("in-combat-hand", text3);
+					List<string> list8 = new List<string>();
+					List<string> list9 = new List<string>();
+					for (int i = 0; i < list6.Count; i++)
+					{
+						CardModel cardModel3 = list6[i];
+						list8.Add(cardModel3.Id.ToString());
+						list9.Add(combatChoiceScores.ContainsKey(cardModel3) ? combatChoiceScores[cardModel3].ToString("F1") : "0.0");
+					}
+					string text8 = ((list6.Count > 0 && combatChoiceScores.ContainsKey(list6[0])) ? combatChoiceScores[list6[0]].ToString("F1") : "0.0");
+					GD.Print("[AiTeammate][Coord] combat-choice-resolved kind=in-combat-hand owner=" + text + " purpose=" + text5 + " pick=" + string.Join(",", list8.ToArray()) + " source=combat_rl score=" + text8 + " scores=" + string.Join(",", list9.ToArray()));
+					return list6;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Coord] circuit-open: in-combat-hand exception: " + ex);
+					if (flag || flag2)
+					{
+						return BuildSafeInCombatHandFallback(list, prefs, methodTag);
+					}
+					return null;
+				}
+			}
+
+			public static bool EvaluateP2CombatHandCards(Player player, IList cards, string kind, PlayerChoiceContext context, bool preferLowest, out Dictionary<CardModel, double> scores, out string reason, out int imputedCount)
+			{
+				scores = new Dictionary<CardModel, double>();
+				reason = "unavailable";
+				imputedCount = 0;
+				if (player == null || player.NetId != TurnCoordinator.GetPlayer2NetId())
+				{
+					reason = "owner-not-P2";
+					return false;
+				}
+				try
+				{
+					Assembly assembly = FlowCoordinator.FindLiveSpireStrategistAssembly();
+					if (assembly == null)
+					{
+						reason = "assembly-missing";
+						return false;
+					}
+					Type type = assembly.GetType("SpireStrategist.Mod.SnapshotReader");
+					Type type2 = assembly.GetType("SpireStrategist.Core.Policy");
+					Type type3 = assembly.GetType("SpireStrategist.Core.DecisionOption");
+					if (type == null || type2 == null || type3 == null)
+					{
+						reason = "types-missing";
+						return false;
+					}
+					MethodInfo methodInfo = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic).FirstOrDefault((MethodInfo m) => m.Name == "Read" && m.GetParameters().Length == 2);
+					MethodInfo methodInfo2 = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic).FirstOrDefault((MethodInfo m) => m.Name == "ReadCard" && m.GetParameters().Length == 1);
+					if (methodInfo == null || methodInfo2 == null)
+					{
+						reason = "read-signature-missing";
+						return false;
+					}
+					object obj = methodInfo.Invoke(null, new object[2]
+					{
+						FlowCoordinator.GetRunState(),
+						player
+					});
+					if (obj == null)
+					{
+						reason = "snapshot-null";
+						return false;
+					}
+					FieldInfo field = obj.GetType().GetField("<PlayerCount>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+					if (field != null && field.FieldType == typeof(int))
+					{
+						field.SetValue(obj, 1);
+					}
+					Type type4 = typeof(List<>).MakeGenericType(type3);
+					IList list = Activator.CreateInstance(type4) as IList;
+					Dictionary<string, CardModel> dictionary = new Dictionary<string, CardModel>();
+					foreach (object card in cards)
+					{
+						CardModel cardModel = card as CardModel;
+						if (cardModel == null || !IsCardOwnedByPlayer(player, cardModel))
+						{
+							reason = "candidate-owner-mismatch";
+							return false;
+						}
+						object obj2 = methodInfo2.Invoke(null, new object[1] { cardModel });
+						if (obj2 == null)
+						{
+							reason = "card-snapshot-null";
+							return false;
+						}
+						string text = string.Concat("hand:", cardModel.Id, ":", RuntimeHelpers.GetHashCode(cardModel));
+						dictionary[text] = cardModel;
+						list.Add(Activator.CreateInstance(type3, text, cardModel.Id.ToString(), "card", true, obj2, 0.0, 1, null));
+					}
+					object obj3 = FlowCoordinator.TryGetStrategistPolicy(assembly) ?? FlowCoordinator.CreatePolicyInstance(type2);
+					MethodInfo methodInfo3 = type2.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).FirstOrDefault((MethodInfo m) => m.Name == "Evaluate" && m.GetParameters().Length == 2);
+					if (obj3 == null || methodInfo3 == null)
+					{
+						reason = "policy-signature-missing";
+						return false;
+					}
+					object obj4 = methodInfo3.Invoke(obj3, new object[2] { obj, list });
+					if (obj4 == null)
+					{
+						reason = "evaluate-null";
+						return false;
+					}
+					PropertyInfo property = obj4.GetType().GetProperty("Options");
+					IEnumerable enumerable = ((property != null) ? (property.GetValue(obj4, null) as IEnumerable) : null);
+					if (enumerable == null)
+					{
+						reason = "options-missing";
+						return false;
+					}
+					foreach (object item in enumerable)
+					{
+						if (item != null)
+						{
+							PropertyInfo property2 = item.GetType().GetProperty("Key");
+							PropertyInfo property3 = item.GetType().GetProperty("Score");
+							string text = ((property2 != null) ? (property2.GetValue(item, null) as string) : null);
+							object obj5 = ((property3 != null) ? property3.GetValue(item, null) : null);
+							if (text != null && obj5 != null && dictionary.ContainsKey(text))
+							{
+								scores[dictionary[text]] = Convert.ToDouble(obj5);
+							}
+						}
+					}
+					if (scores.Count != dictionary.Count)
+					{
+						if (scores.Count == 0)
+						{
+							reason = "candidate-score-missing";
+							scores.Clear();
+							imputedCount = 0;
+							return false;
+						}
+						double num = 0.0;
+						double num2 = 0.0;
+						bool flag = false;
+						foreach (double value2 in scores.Values)
+						{
+							double num3 = value2;
+							if (!flag)
+							{
+								num = num3;
+								num2 = num3;
+								flag = true;
+								continue;
+							}
+							if (num3 < num)
+							{
+								num = num3;
+							}
+							if (num3 > num2)
+							{
+								num2 = num3;
+							}
+						}
+						int num4 = 0;
+						foreach (CardModel value3 in dictionary.Values)
+						{
+							if (value3 == null || scores.ContainsKey(value3))
+							{
+								continue;
+							}
+							bool flag2 = false;
+							try
+							{
+								string text2 = ((value3.Id != null) ? value3.Id.ToString().ToUpperInvariant() : "");
+								if (text2.IndexOf("ASCENDERS_BANE", StringComparison.Ordinal) >= 0)
+								{
+									flag2 = true;
+								}
+								if (!flag2)
+								{
+									PropertyInfo property4 = typeof(CardModel).GetProperty("Keywords", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+									IEnumerable enumerable2 = ((property4 != null) ? (property4.GetValue(value3, null) as IEnumerable) : null);
+									if (enumerable2 != null)
+									{
+										foreach (object item2 in enumerable2)
+										{
+											if (item2 != null && item2.ToString().IndexOf("Eternal", StringComparison.OrdinalIgnoreCase) >= 0)
+											{
+												flag2 = true;
+												break;
+											}
+										}
+									}
+								}
+							}
+							catch
+							{
+							}
+							double value;
+							string text3;
+							if (flag2)
+							{
+								value = (preferLowest ? (num2 + 1000000.0) : (num - 1000000.0));
+								text3 = "eternal-guard";
+							}
+							else
+							{
+								double num5 = 50.0;
+								try
+								{
+									Player cardOwner = value3.Owner ?? FlowCoordinator.GetPlayer2();
+									num5 = FlowCoordinator.GetDynamicCardValue(value3, cardOwner);
+									if (preferLowest)
+									{
+										string cidUp = (value3.Id != null && value3.Id.Entry != null) ? value3.Id.Entry : "";
+										if (DeckDietPolicy5_192.IsBasicStrike(cidUp) || DeckDietPolicy5_192.IsBasicDefend(cidUp))
+										{
+											num5 = Math.Min(num5, 18.0);
+										}
+									}
+								}
+								catch
+								{
+								}
+								bool flag3 = false;
+								try
+								{
+									string text4 = value3.Type.ToString();
+									flag3 = text4.IndexOf("Curse", StringComparison.OrdinalIgnoreCase) >= 0 || text4.IndexOf("Status", StringComparison.OrdinalIgnoreCase) >= 0;
+								}
+								catch
+								{
+								}
+								if (flag3 || num5 <= 20.0)
+								{
+									value = num - 5.0;
+									text3 = "static-low";
+								}
+								else
+								{
+									double num6 = Math.Max(6.0, num2 - num);
+									double num7 = Math.Min(1.0, Math.Max(0.1, (num5 - 20.0) / 60.0));
+									value = num + num6 * num7;
+									text3 = "static-scaled";
+								}
+							}
+							scores[value3] = value;
+							num4++;
+							GD.Print(string.Concat("[AiTeammate][Coord] p2-card-eval-imputed owner=P2 kind=", kind, " card=", value3.Id, " value=", value.ToString("F1"), " reason=core-unscored", flag2 ? " eternal-guard=true" : "", " tier=", text3));
+						}
+						imputedCount = num4;
+						reason = "ok-partial";
+						return true;
+					}
+					imputedCount = 0;
+					reason = "ok";
+					return true;
+				}
+				catch (Exception ex)
+				{
+					scores.Clear();
+					reason = "exception-" + ex.GetType().Name;
+					return false;
+				}
+			}
+
+			public static bool FromHandPrefix(PlayerChoiceContext context, Player player, CardSelectorPrefs prefs, Func<CardModel, bool> filter, AbstractModel source, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				List<CardModel> list = InCombatHandDecide(context, player, prefs, filter, source, null, "FromHand");
+				if (list != null)
+				{
+					IEnumerable<CardModel> result = list;
+					__result = Task.FromResult(result);
+					return false;
+				}
+				return true;
+			}
+
+			public static bool FromHandForDiscardPrefix(PlayerChoiceContext context, Player player, CardSelectorPrefs prefs, Func<CardModel, bool> filter, AbstractModel source, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				List<CardModel> list = InCombatHandDecide(context, player, prefs, filter, source, null, "FromHandForDiscard");
+				if (list != null)
+				{
+					IEnumerable<CardModel> result = list;
+					__result = Task.FromResult(result);
+					return false;
+				}
+				return true;
+			}
+
+			public static bool FromHandForUpgradePrefix(PlayerChoiceContext context, Player player, AbstractModel source, ref Task<CardModel> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					CardModel cardModel = source as CardModel;
+					ulong num = ((cardModel != null && cardModel.Owner != null) ? cardModel.Owner.NetId : 0);
+					GameAction currentExecutingActionInstance = TurnCoordinator.CurrentExecutingActionInstance;
+					ulong num2 = ((currentExecutingActionInstance != null) ? currentExecutingActionInstance.OwnerId : 0);
+					if (num2 == 0)
+					{
+						num2 = TurnCoordinator.CurrentExecutingActionOwnerNetId;
+					}
+					if (num2 == 0 && num != 0)
+					{
+						num2 = num;
+					}
+					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+					ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+					Player player2 = FlowCoordinator.GetPlayer1();
+					Player player3 = FlowCoordinator.GetPlayer2();
+					bool flag = false;
+					PlayCardAction playCardAction = currentExecutingActionInstance as PlayCardAction;
+					if (TurnCoordinator.IsP2Target(num2) || (playCardAction != null && TurnCoordinator.IsPlayer2(playCardAction.Player)))
+					{
+						flag = true;
+					}
+					else if (cardModel != null && (TurnCoordinator.IsP2Target(num) || TurnCoordinator.IsPlayer2(cardModel.Owner)))
+					{
+						flag = true;
+					}
+					else if (player != null && (TurnCoordinator.IsP2Target(player.NetId) || TurnCoordinator.IsPlayer2(player)))
+					{
+						flag = true;
+					}
+					if (flag)
+					{
+						player = player3 ?? FlowCoordinator.GetPlayer2() ?? player;
+						ulong num3 = ((player != null) ? player.NetId : player2NetId);
+						CardPile pile = ((player != null) ? PileType.Hand.GetPile(player) : ((player3 != null) ? PileType.Hand.GetPile(player3) : null));
+						List<CardModel> list = InCombatHandDecide(context, player, default(CardSelectorPrefs), null, source, null, "FromHandForUpgrade");
+						CardModel cardModel2 = ((list != null && list.Count > 0) ? list[0] : null);
+						ulong num4 = ((cardModel2 != null && cardModel2.Owner != null) ? cardModel2.Owner.NetId : ((cardModel2 != null) ? player2NetId : 0));
+						GD.Print(string.Format("[AiTeammate][Coord] p2-upgrade-owner-check actionOwner={0} choicePlayer={1} selectedOwner={2}", num2, num3, num4));
+						if (cardModel2 != null)
+						{
+							bool flag2 = PileContainsCard(pile, cardModel2);
+							bool flag3 = cardModel2.Owner == null || cardModel2.Owner.NetId == player2NetId || TurnCoordinator.IsPlayer2(cardModel2.Owner);
+							bool flag4 = num2 == 0 || num2 == player2NetId || TurnCoordinator.IsP2Target(num2);
+							bool flag5 = num3 == player2NetId || TurnCoordinator.IsP2Target(num3);
+							if (!flag3 || !flag2 || !flag4 || !flag5)
+							{
+								GD.PrintErr(string.Format("[AiTeammate][Coord] p2-upgrade-owner-mismatch-blocked actionOwner={0} choicePlayer={1} selectedOwner={2} inHand={3} reason=owner-inconsistent fail-closed", num2, num3, num4, flag2));
+								ActionQueueOwnerPatch.TryCancelAction(currentExecutingActionInstance);
+								__result = Task.FromResult<CardModel>(null);
+								return false;
+							}
+						}
+						__result = Task.FromResult(cardModel2);
+						return false;
+					}
+					CardPile cardPile = ((player != null) ? PileType.Hand.GetPile(player) : ((player2 != null) ? PileType.Hand.GetPile(player2) : null));
+					int num5 = 0;
+					if (cardPile != null && cardPile.Cards != null)
+					{
+						for (int i = 0; i < cardPile.Cards.Count; i++)
+						{
+							CardModel cardModel3 = cardPile.Cards[i];
+							if (cardModel3 != null && cardModel3 != source && cardModel3.IsUpgradable && !cardModel3.IsUpgraded && (cardModel3.Owner == null || cardModel3.Owner.NetId == player1NetId || !TurnCoordinator.IsPlayer2(cardModel3.Owner)))
+							{
+								num5++;
+							}
+						}
+					}
+					if (num5 == 0)
+					{
+						ulong num6 = ((player != null) ? player.NetId : player1NetId);
+						GD.Print(string.Format("[AiTeammate][Coord] p1-upgrade-zero-candidates actionOwner={0} player={1}: skipping native choice", num2, num6));
+						__result = Task.FromResult<CardModel>(null);
+						return false;
+					}
+					if (LocalDuoHost.IsAutoClimbP1Active && CombatManager.Instance != null && CombatManager.Instance.IsInProgress)
+					{
+						Player player4 = player2 ?? FlowCoordinator.GetPlayer1() ?? player;
+						List<CardModel> list2 = InCombatHandDecide(context, player4, default(CardSelectorPrefs), null, source, null, "FromHandForUpgrade");
+						CardModel result = ((list2 != null && list2.Count > 0) ? list2[0] : null);
+						__result = Task.FromResult(result);
+						return false;
+					}
+					ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+					return true;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Coord] FromHandForUpgradePrefix fail-closed exception: " + ex);
+					__result = Task.FromResult<CardModel>(null);
+					return false;
+				}
+			}
+
+			public static bool FromCombatPile4Prefix(PlayerChoiceContext context, CardPile pile, Player player, CardSelectorPrefs prefs, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				List<CardModel> list = InCombatHandDecide(context, player, prefs, null, null, pile, "FromCombatPile");
+				if (list != null)
+				{
+					IEnumerable<CardModel> result = list;
+					__result = Task.FromResult(result);
+					return false;
+				}
+				if (player != null && TurnCoordinator.IsManagedBotNetId(player.NetId))
+				{
+					__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+					return false;
+				}
+				return true;
+			}
+
+			public static bool FromCombatPile5Prefix(PlayerChoiceContext context, CardPile pile, Player player, CardSelectorPrefs prefs, Func<CardModel, bool> filter, ref Task<IEnumerable<CardModel>> __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				List<CardModel> list = InCombatHandDecide(context, player, prefs, filter, null, pile, "FromCombatPile");
+				if (list != null)
+				{
+					IEnumerable<CardModel> result = list;
+					__result = Task.FromResult(result);
+					return false;
+				}
+				if (player != null && TurnCoordinator.IsManagedBotNetId(player.NetId))
+				{
+					__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+					return false;
+				}
+				return true;
+			}
+		}
+
+		public static class PlayerChoiceReservePatch
+		{
+			public static void Postfix(Player player, uint __result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					if (player != null)
+					{
+						ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+						if (player.NetId == player2NetId || TurnCoordinator.IsPlayer2(player))
+						{
+							TurnCoordinator.P2PendingChoiceCount++;
+						}
+						ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+						if (player.NetId == player1NetId || TurnCoordinator.IsPlayer1(player))
+						{
+							TurnCoordinator.RegisterP1Choice(__result, "ReserveChoiceId");
+						}
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class PlayerChoiceSyncLocalPatch
+		{
+			public static bool Prefix(Player player, uint choiceId, PlayerChoiceResult result)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return true;
+				}
+				try
+				{
+					if (player != null)
+					{
+						ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+						if (player.NetId == player1NetId || TurnCoordinator.IsPlayer1(player))
+						{
+							TurnCoordinator.ReleaseP1Choice(choiceId, "sync-local-choice");
+							if (result != null)
+							{
+								IEnumerable<CardModel> enumerable = null;
+								try
+								{
+									string text = result.ChoiceType.ToString();
+									if (text.IndexOf("Combat", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable = result.AsCombatCards();
+									}
+									else if (text.IndexOf("Deck", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable = result.AsDeckCards();
+									}
+									else if (text.IndexOf("Canonical", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable = result.AsCanonicalCards();
+									}
+									else if (text.IndexOf("Mutable", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable = result.AsMutableCards();
+									}
+								}
+								catch
+								{
+									enumerable = null;
+								}
+								if (enumerable != null)
+								{
+									foreach (CardModel item in enumerable)
+									{
+										if (item == null || InCombatHandSelectPatch.IsCardOwnedByPlayer(player, item))
+										{
+											continue;
+										}
+										string arg = ((item.Owner != null) ? item.Owner.NetId.ToString() : "null");
+										GD.PrintErr(string.Format("[AiTeammate][Coord] circuit-open: cross-owner-block rejected P1 choiceId={0} card={1} (card owner={2}, submitting player=P1)", choiceId, item.Id, arg));
+										AutopilotFuse.TripCircuit("choice-submission", "cross-owner-block-p1");
+										return false;
+									}
+								}
+							}
+						}
+						ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
+						if (player.NetId == player2NetId || TurnCoordinator.IsPlayer2(player))
+						{
+							if (TurnCoordinator.P2PendingChoiceCount > 0)
+							{
+								TurnCoordinator.P2PendingChoiceCount--;
+							}
+							if (result != null)
+							{
+								IEnumerable<CardModel> enumerable2 = null;
+								try
+								{
+									string text2 = result.ChoiceType.ToString();
+									if (text2.IndexOf("Combat", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable2 = result.AsCombatCards();
+									}
+									else if (text2.IndexOf("Deck", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable2 = result.AsDeckCards();
+									}
+									else if (text2.IndexOf("Canonical", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable2 = result.AsCanonicalCards();
+									}
+									else if (text2.IndexOf("Mutable", StringComparison.OrdinalIgnoreCase) >= 0)
+									{
+										enumerable2 = result.AsMutableCards();
+									}
+								}
+								catch
+								{
+									enumerable2 = null;
+								}
+								if (enumerable2 != null)
+								{
+									foreach (CardModel item2 in enumerable2)
+									{
+										if (item2 == null || InCombatHandSelectPatch.IsCardOwnedByPlayer(player, item2))
+										{
+											continue;
+										}
+										GD.PrintErr(string.Format("[AiTeammate][Coord] circuit-open: cross-owner-block rejected choiceId={0} card={1} (card owner={2}, submitting player={3})", choiceId, item2.Id, (item2.Owner != null) ? item2.Owner.NetId.ToString() : "null", player.NetId));
+										AutopilotFuse.TripCircuit("choice-submission", "cross-owner-block");
+										TurnFlowPatches.SwitchControlToPlayer(player.NetId, "cross-owner-block", false);
+										return false;
+									}
+								}
+							}
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Coord] PlayerChoiceSyncLocalPatch error: " + ex);
+				}
+				return true;
+			}
+		}
+
+		public static class RoomChangePatch
+		{
+			public static void Postfix()
+			{
+				try
+				{
+					if (ObserverMode.IsObserverOnlyActive())
+					{
+						TurnCoordinator.TraceEndBattleOnRoomExit();
+					}
+				}
+				catch
+				{
+				}
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					TurnCoordinator.OnRoomEnterBegin("RunState.PushRoom");
+					TurnCoordinator.P2PendingChoiceCount = 0;
+					TurnCoordinator.RoomEnterTime = DateTime.UtcNow;
+					TurnCoordinator.IsPreCombatOrLoading = true;
+					TurnCoordinator.TurnStartTime = DateTime.MinValue;
+					TurnCoordinator.StallRecalcTriggered = false;
+					TurnCoordinator.StallRecalcTime = DateTime.MinValue;
+					TurnCoordinator.StallForceEndTurnTriggered = false;
+					TurnCoordinator.PotionRebuildMs = 0.0;
+					TurnCoordinator.RelicRebuildMs = 0.0;
+					TurnCoordinator.TopBarRebuildMs = 0.0;
+					FlowCoordinator.ResetRewardRouteState();
+					FlowCoordinator.HasPurchasedShopRemovalThisRoom = false;
+					FlowCoordinator.IsSubPageManualInteracting = false;
+					NeowPatch.NeowHandled = false;
+					RestSitePatch.LastHandledRestSiteFloor = -1;
+					EventRoomPatch.LastHandledEventFloor = -1;
+				}
+				catch
+				{
+				}
+			}
+		}
+
+		public static class NEventRoomReadyGuardPatch
+		{
+			public static void Prefix(NEventRoom __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+					ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					GD.Print(string.Format("[AiTeammate][Event] control-context-assert room=event expected=P1 actual={0}", num));
+					if (player1NetId != 0 && num != player1NetId)
+					{
+						TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:event-entry", false);
+						GD.Print(string.Format("[AiTeammate][Event] event-entry-p1 restored target={0}", player1NetId));
+					}
+					else
+					{
+						GD.Print(string.Format("[AiTeammate][Event] event-entry-p1 confirmed target={0}", player1NetId));
+					}
+					if (__instance == null)
+					{
+						return;
+					}
+					FieldInfo fieldInfo = AccessTools.Field(typeof(NEventRoom), "_event");
+					if (!(fieldInfo != null))
+					{
+						return;
+					}
+					EventModel eventModel = fieldInfo.GetValue(__instance) as EventModel;
+					if (eventModel == null || eventModel.Node == null)
+					{
+						return;
+					}
+					GD.PrintErr("[AiTeammate][Flow] room-node-conflict: NEventRoom._Ready detected event already has a node, resetting node reference to allow safe recreation and fail-open to manual");
+					FieldInfo fieldInfo2 = AccessTools.Field(typeof(EventModel), "<Node>k__BackingField");
+					if (fieldInfo2 != null)
+					{
+						fieldInfo2.SetValue(eventModel, null);
+					}
+					else
+					{
+						MethodInfo methodInfo = AccessTools.PropertySetter(typeof(EventModel), "Node");
+						if (methodInfo != null)
+						{
+							object[] parameters = new object[1];
+							methodInfo.Invoke(eventModel, parameters);
+						}
+					}
+					FlowCoordinator.IsSubPageManualInteracting = true;
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] NEventRoomReadyGuardPatch Prefix error: " + ex);
+				}
+			}
+
+			public static Exception Finalizer(Exception __exception, NEventRoom __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return null;
+				}
+				try
+				{
+					if (__exception != null)
+					{
+						string text = __exception.Message ?? "";
+						if (text.Contains("already has a node"))
+						{
+							GD.PrintErr("[AiTeammate][Flow] room-node-conflict: " + text + " (fail-open to manual, suppressing crash)");
+							FlowCoordinator.IsSubPageManualInteracting = true;
+							TurnCoordinator.OnRoomSettled("room-node-conflict-failopen");
+							return null;
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] NEventRoomReadyGuardPatch Finalizer error: " + ex);
+				}
+				return __exception;
+			}
+
+			public static void Postfix(NEventRoom __instance)
+			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
+				try
+				{
+					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+					ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					string arg = ((player1NetId != 0 && num == player1NetId) ? "P1" : num.ToString());
+					GD.Print(string.Format("[AiTeammate][Event] event-room-enter expected=P1 actual={0}", arg));
+					GD.Print(string.Format("[AiTeammate][Event] control-context-assert room=event expected=P1 actual={0}", num));
+					if (player1NetId != 0 && num != player1NetId)
+					{
+						TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:event-entry-settle", false);
+						GD.Print(string.Format("[AiTeammate][Event] event-auto-next-p1-restore target={0}", player1NetId));
+					}
+					else
+					{
+						GD.Print(string.Format("[AiTeammate][Event] event-entry-p1 settled target={0}", player1NetId));
+					}
+					ulong num2 = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					string arg2 = ((num == player1NetId || (player1NetId != 0 && num2 == player1NetId)) ? "P1" : num.ToString());
+					GD.Print(string.Format("[AiTeammate][Event] event-room-final-controller expected=P1 actual={0}", arg2));
+					TurnCoordinator.OnRoomSettled("NEventRoom._Ready");
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] NEventRoomReadyGuardPatch Postfix error: " + ex);
+				}
+			}
+		}
+
+		public static class RoomEnterLifecyclePatches
+		{
+			public static void RunManagerEnterRoomPrefix(AbstractRoom room)
+			{
+				try
+				{
+					if (ObserverMode.IsObserverOnlyActive())
+					{
+						TurnCoordinator.TraceEndBattleOnRoomExit();
+					}
+				}
+				catch
+				{
+				}
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					TurnCoordinator.CheckAndRecoverRunIdentity("RunManager.EnterRoom");
+					TurnCoordinator.GuardPendingChoicesBeforeLeave("RunManager.EnterRoom");
+					TurnCoordinator.OnRoomEnterBegin("RunManager.EnterRoom");
+				}
+			}
+
+			public static void RunManagerEnterRoomPostfix(AbstractRoom room)
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					TurnCoordinator.OnRoomSettled("RunManager.EnterRoom");
+					if (room is MerchantRoom)
+					{
+						FlowCoordinator.OnMerchantRoomEnteredOrSettled("RunManager.EnterRoom");
+					}
+				}
+			}
+
+			public static void AbstractRoomEnterPrefix(AbstractRoom __instance)
+			{
+				try
+				{
+					if (ObserverMode.IsObserverOnlyActive())
+					{
+						TurnCoordinator.TraceEndBattleOnRoomExit();
+					}
+				}
+				catch
+				{
+				}
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					TurnCoordinator.GuardPendingChoicesBeforeLeave("AbstractRoom.Enter");
+					TurnCoordinator.OnRoomEnterBegin("AbstractRoom.Enter");
+				}
+			}
+
+			public static void AbstractRoomEnterPostfix(AbstractRoom __instance)
+			{
+				if (!ObserverMode.IsObserverOnlyActive())
+				{
+					TurnCoordinator.OnRoomSettled("AbstractRoom.Enter");
+				}
+			}
+		}
+
+		public static bool IsRemovalContextInProgress(Player player, object prefs)
+		{
+			if (FlowCoordinator.IsExecutingP2AutoRemoval)
+			{
+				return true;
+			}
+			try
+			{
+				object[] array = new object[2]
+				{
+					(RunManager.Instance != null) ? RunManager.Instance.EventSynchronizer : null,
+					prefs
+				};
+				object[] array2 = array;
+				foreach (object obj in array2)
+				{
+					if (obj == null)
+					{
+						continue;
+					}
+					string[] array3 = new string[4] { "IsInProgress", "InProgress", "IsActive", "Active" };
+					foreach (string name in array3)
+					{
+						PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), name);
+						if (propertyInfo != null && propertyInfo.PropertyType == typeof(bool) && !(bool)propertyInfo.GetValue(obj, null))
+						{
+							return false;
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			return true;
+		}
+	}
+
+	public static class TimingPatches
+	{
+		public static void PotionRebuildPrefix(out DateTime __state)
+		{
+			__state = DateTime.UtcNow;
+			TurnCoordinator.P1InputLockDepth++;
+			GD.Print("[AiTeammate][Coord] input-lock-window begin=potion");
+			if (!ObserverMode.IsObserverOnlyActive())
+			{
+			}
+		}
+
+		public static void PotionRebuildPostfix(DateTime __state)
+		{
+			if (!ObserverMode.IsObserverOnlyActive())
+			{
+				double totalMilliseconds = (DateTime.UtcNow - __state).TotalMilliseconds;
+				TurnCoordinator.P1InputLockDepth = Math.Max(0, TurnCoordinator.P1InputLockDepth - 1);
+				GD.Print("[AiTeammate][Coord] input-lock-window end=potion");
+				TurnCoordinator.PotionRebuildMs += totalMilliseconds;
+			}
+		}
+
+		public static void RelicRebuildPrefix(out DateTime __state)
+		{
+			__state = DateTime.UtcNow;
+			if (!ObserverMode.IsObserverOnlyActive())
+			{
+			}
+		}
+
+		public static void RelicRebuildPostfix(DateTime __state)
+		{
+			if (!ObserverMode.IsObserverOnlyActive())
+			{
+				double totalMilliseconds = (DateTime.UtcNow - __state).TotalMilliseconds;
+				TurnCoordinator.RelicRebuildMs += totalMilliseconds;
+			}
+		}
+
+		public static void TopBarRebuildPrefix(out DateTime __state)
+		{
+			__state = DateTime.UtcNow;
+			if (!ObserverMode.IsObserverOnlyActive())
+			{
+			}
+		}
+
+		public static void TopBarRebuildPostfix(DateTime __state)
+		{
+			if (!ObserverMode.IsObserverOnlyActive())
+			{
+				double totalMilliseconds = (DateTime.UtcNow - __state).TotalMilliseconds;
+				TurnCoordinator.TopBarRebuildMs += totalMilliseconds;
+			}
+		}
+	}
+
+}

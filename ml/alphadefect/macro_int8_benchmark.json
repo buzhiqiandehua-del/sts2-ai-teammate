@@ -1,0 +1,149 @@
+{
+  "fp32_file": "macro_ironclad_v28_fp32.onnx",
+  "int8_file": "macro_ironclad_v28_int8.onnx",
+  "fp32_size_bytes": 71333986,
+  "fp32_size_mb": 68.029,
+  "int8_size_bytes": 68991976,
+  "int8_size_mb": 65.796,
+  "size_reduction_ratio": 1.034,
+  "quantization_strategy": {
+    "selected_stage": "enc_ffn_L3_to_5_linear2",
+    "op_types_to_quantize": [
+      "MatMul",
+      "Gemm"
+    ],
+    "weight_type": "QInt8",
+    "per_channel": true,
+    "gather_embeddings_kept_fp32": true,
+    "quantized_node_count": 6,
+    "quantized_nodes": [
+      "/enc_layers.3/linear2/MatMul",
+      "/enc_layers.3/linear2_1/MatMul",
+      "/enc_layers.4/linear2/MatMul",
+      "/enc_layers.4/linear2_1/MatMul",
+      "/enc_layers.5/linear2/MatMul",
+      "/enc_layers.5/linear2_1/MatMul"
+    ],
+    "excluded_matmul_gemm_count": 228,
+    "onnx_quant_ops": {
+      "DynamicQuantizeLinear": 6,
+      "MatMulInteger": 6,
+      "QLinearMatMul": 0
+    }
+  },
+  "quality": {
+    "num_frames": 500,
+    "top1_matches": 494,
+    "top1_agreement": 0.988,
+    "top2_matches": 500,
+    "top2_agreement": 1.0,
+    "max_abs_logit_diff": 0.1789684295654297,
+    "mean_abs_logit_diff": 0.021632659625727683,
+    "max_abs_value_diff": 0.014658451080322266
+  },
+  "sensitivity_log": [
+    {
+      "stage": "all_weight_matmul_gemm",
+      "quantized_matmul_gemm_count": 90,
+      "num_frames": 500,
+      "top1_matches": 471,
+      "top1_agreement": 0.942,
+      "top2_matches": 496,
+      "top2_agreement": 0.992,
+      "max_abs_logit_diff": 2.8003196716308594,
+      "mean_abs_logit_diff": 0.24966304405219852,
+      "max_abs_value_diff": 0.38066530227661133
+    },
+    {
+      "stage": "enc_ffn_all_layers",
+      "quantized_matmul_gemm_count": 24,
+      "num_frames": 500,
+      "top1_matches": 475,
+      "top1_agreement": 0.95,
+      "top2_matches": 498,
+      "top2_agreement": 0.996,
+      "max_abs_logit_diff": 1.8490524291992188,
+      "mean_abs_logit_diff": 0.11600653832219542,
+      "max_abs_value_diff": 0.1566300392150879
+    },
+    {
+      "stage": "enc_ffn_pass2_all",
+      "quantized_matmul_gemm_count": 12,
+      "num_frames": 500,
+      "top1_matches": 478,
+      "top1_agreement": 0.956,
+      "top2_matches": 499,
+      "top2_agreement": 0.998,
+      "max_abs_logit_diff": 1.6103439331054688,
+      "mean_abs_logit_diff": 0.11231912077963352,
+      "max_abs_value_diff": 0.16302490234375
+    },
+    {
+      "stage": "enc_ffn_pass2_L2_to_5",
+      "quantized_matmul_gemm_count": 8,
+      "num_frames": 500,
+      "top1_matches": 487,
+      "top1_agreement": 0.974,
+      "top2_matches": 500,
+      "top2_agreement": 1.0,
+      "max_abs_logit_diff": 0.5554065704345703,
+      "mean_abs_logit_diff": 0.049940761347301306,
+      "max_abs_value_diff": 0.04328775405883789
+    },
+    {
+      "stage": "enc_ffn_pass2_L3_to_5",
+      "quantized_matmul_gemm_count": 6,
+      "num_frames": 500,
+      "top1_matches": 491,
+      "top1_agreement": 0.982,
+      "top2_matches": 499,
+      "top2_agreement": 0.998,
+      "max_abs_logit_diff": 0.3095245361328125,
+      "mean_abs_logit_diff": 0.03765797923412174,
+      "max_abs_value_diff": 0.027200698852539062
+    },
+    {
+      "stage": "enc_ffn_L3_to_5_linear2",
+      "quantized_matmul_gemm_count": 6,
+      "num_frames": 500,
+      "top1_matches": 494,
+      "top1_agreement": 0.988,
+      "top2_matches": 500,
+      "top2_agreement": 1.0,
+      "max_abs_logit_diff": 0.1789684295654297,
+      "mean_abs_logit_diff": 0.021632659625727683,
+      "max_abs_value_diff": 0.014658451080322266
+    }
+  ],
+  "latency": {
+    "fp32_1t": {
+      "mean_ms": 8.973725799121894,
+      "p50_ms": 8.833799991407432,
+      "p95_ms": 11.74683000135701,
+      "p99_ms": 13.122312001651153
+    },
+    "fp32_4t": {
+      "mean_ms": 4.388917000265792,
+      "p50_ms": 4.36104999971576,
+      "p95_ms": 5.421275008120574,
+      "p99_ms": 6.0424189968034625
+    },
+    "int8_1t": {
+      "mean_ms": 8.083956800051965,
+      "p50_ms": 7.971300001372583,
+      "p95_ms": 10.524865009938365,
+      "p99_ms": 11.459390998352319
+    },
+    "int8_4t": {
+      "mean_ms": 4.695865000307094,
+      "p50_ms": 4.488649981794879,
+      "p95_ms": 6.652074998419264,
+      "p99_ms": 8.004051999887452
+    }
+  },
+  "targets": {
+    "top1_min": 0.985,
+    "top2_min": 0.998,
+    "passed": true
+  }
+}

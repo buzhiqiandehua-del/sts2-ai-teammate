@@ -1,0 +1,1200 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using Microsoft.ML.OnnxRuntime;
+using Microsoft.ML.OnnxRuntime.Tensors;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Runs;
+
+namespace AiTeammate.AlphaDefect
+{
+    public sealed class MacroDecisionResult
+    {
+        public bool Success;
+        public int ChosenIndex;
+        public bool IsSkip;
+        public double ChosenLogit;
+        public double StateValue;
+        public int FrameOovCount;
+        public float[] AllLogits;
+        public string ChosenLabel;
+        public string FallbackReason;
+    }
+
+    /// <summary>
+    /// Directive #5.248 Task 2 & Task 3:
+    /// Native FP32 ONNX evaluator for AlphaDefect Phase 2A macro decisions:
+    ///   (1) Card Reward (pick card vs SKIP),
+    ///   (2) Relic Choice (treasure / boss / ancient event),
+    ///   (3) Campfire / RestSite (Heal vs Smith + CardSelect smith target).
+    /// Non-IRONCLAD characters or any ONNX load/inference error fail open to `neural`.
+    /// </summary>
+    public static class AlphaDefectMacroEngine
+    {
+        private static readonly object _attrLock = new object();
+        private static readonly Dictionary<ulong, MacroDecisionResult> _lastAttrByPlayer =
+            new Dictionary<ulong, MacroDecisionResult>();
+        private static MacroDecisionResult _lastAttrAny;
+
+        public static bool IsActiveForPlayer(Player player)
+        {
+            OrtNativeBootstrap.EnsureManagedAssemblyResolverRegistered();
+            OrtNativeBootstrap.LogStartupBannerIfSelected();
+            if (!AlphaDefectSessionManager.IsAlphaDefectBackendSelected()) return false;
+            return AlphaDefectSessionManager.IsSupportedCharacter(player);
+        }
+
+        public static void FlushOovSummary()
+        {
+            try
+            {
+                OrtNativeBootstrap.EnsureManagedAssemblyResolverRegistered();
+                if (!AlphaDefectSessionManager.IsAlphaDefectBackendSelected()) return;
+                List<KeyValuePair<string, AlphaDefectVocab>> vocabs = AlphaDefectSessionManager.GetAllTrackedVocabsByCharacter();
+                for (int i = 0; i < vocabs.Count; i++)
+                {
+                    string charKey = vocabs[i].Key;
+                    AlphaDefectVocab vocab = vocabs[i].Value;
+                    if (vocab == null) continue;
+                    long lookups, unk;
+                    List<KeyValuePair<string, int>> top;
+                    vocab.GetOovStats(out lookups, out unk, out top);
+                    if (lookups <= 0) continue;
+                    HeadlessClimbRuntime.Log(vocab.FormatOovSummary(charKey));
+                }
+            }
+            catch (Exception ex)
+            {
+                HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] FlushOovSummary error: " + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        public static void SetLastAttribution(Player player, MacroDecisionResult res)
+        {
+            if (res == null || !res.Success) return;
+            lock (_attrLock)
+            {
+                _lastAttrAny = res;
+                if (player != null)
+                {
+                    _lastAttrByPlayer[player.NetId] = res;
+                }
+            }
+        }
+
+        public static string GetLastAttributionJson(Player player)
+        {
+            MacroDecisionResult res = null;
+            lock (_attrLock)
+            {
+                if (player != null) _lastAttrByPlayer.TryGetValue(player.NetId, out res);
+                if (res == null) res = _lastAttrAny;
+            }
+            return BuildAttributionFieldsJson(res, player);
+        }
+
+        public static string BuildAttributionFieldsJson(MacroDecisionResult res, Player actor)
+        {
+            int deckSize = (actor != null && actor.Deck != null && actor.Deck.Cards != null) ? actor.Deck.Cards.Count : 0;
+            if (res == null)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "\"deck_size\":{0}",
+                    deckSize);
+            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "\"ad_logit\":{0:F4},\"ad_value\":{1:F4},\"ad_oov_count\":{2},\"deck_size\":{3}",
+                res.ChosenLogit,
+                res.StateValue,
+                res.FrameOovCount,
+                deckSize);
+        }
+
+        // ================================================================ Entrypoint 1: Card Reward
+
+        public static MacroDecisionResult EvaluateCardRewardOptions(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardCreationResult> options,
+            bool allowSkip,
+            IReadOnlyList<string> altOptionIds = null,
+            IReadOnlyList<Reward> unclaimedOtherRewards = null,
+            CardReward activeReward = null)
+        {
+            if (options == null || options.Count == 0)
+            {
+                return Fail("empty-card-options");
+            }
+            List<CardModel> cards = new List<CardModel>(options.Count);
+            List<int> origIdx = new List<int>(options.Count);
+            for (int i = 0; i < options.Count; i++)
+            {
+                CardModel c = options[i] != null ? options[i].Card : null;
+                if (c != null)
+                {
+                    cards.Add(c);
+                    origIdx.Add(i);
+                }
+            }
+            MacroDecisionResult res = EvaluateCardReward(
+                player, runState, cards, allowSkip, altOptionIds, unclaimedOtherRewards, activeReward);
+            if (res.Success && !res.IsSkip && res.ChosenIndex >= 0 && res.ChosenIndex < origIdx.Count)
+            {
+                res.ChosenIndex = origIdx[res.ChosenIndex];
+            }
+            return res;
+        }
+
+        public static MacroDecisionResult EvaluateCardReward(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardModel> cards,
+            bool allowSkip,
+            IReadOnlyList<string> altOptionIds = null,
+            IReadOnlyList<Reward> unclaimedOtherRewards = null,
+            CardReward activeReward = null)
+        {
+            if (cards == null || cards.Count == 0) return Fail("empty-cards");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            IReadOnlyList<string> effectiveAlts = altOptionIds;
+            if (!allowSkip && (effectiveAlts == null || effectiveAlts.Count == 0))
+            {
+                effectiveAlts = new string[0];
+            }
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildCardRewardFrame(
+                player, runState, cards, effectiveAlts, loaded.Vocab, unclaimedOtherRewards, activeReward, loaded.ObsFormat);
+
+            int cardCandCount = 0;
+            for (int i = 0; i < cards.Count; i++) if (cards[i] != null) cardCandCount++;
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            // Mask candidates: if allowSkip is false, ignore alternative candidates beyond cardCandCount
+            int bestCand = -1;
+            double bestLogit = double.NegativeInfinity;
+            int searchCount = allowSkip ? raw.AllLogits.Length : Math.Min(cardCandCount, raw.AllLogits.Length);
+            for (int i = 0; i < searchCount; i++)
+            {
+                double lg = raw.AllLogits[i];
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestCand = i;
+                }
+            }
+            if (bestCand < 0) return Fail("no-valid-card-cand");
+
+            raw.ChosenLogit = bestLogit;
+            if (bestCand >= cardCandCount)
+            {
+                raw.IsSkip = true;
+                raw.ChosenIndex = -1;
+                raw.ChosenLabel = (frame.CandidateLabels != null && bestCand < frame.CandidateLabels.Length)
+                    ? frame.CandidateLabels[bestCand]
+                    : "SKIP";
+            }
+            else
+            {
+                raw.IsSkip = false;
+                // Map compacted non-null card index back to input cards index
+                int seen = 0;
+                int mappedIdx = 0;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (cards[i] == null) continue;
+                    if (seen == bestCand) { mappedIdx = i; break; }
+                    seen++;
+                }
+                raw.ChosenIndex = mappedIdx;
+                raw.ChosenLabel = (cards[mappedIdx] != null && cards[mappedIdx].Id != null)
+                    ? cards[mappedIdx].Id.Entry
+                    : "unknown";
+            }
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        // ================================================================ Entrypoint 2: Relic Choice
+
+        public static MacroDecisionResult EvaluateRelicChoice(
+            Player player,
+            RunState runState,
+            IReadOnlyList<RelicModel> relics,
+            ICollection<int> takenIndices,
+            bool allowSkip)
+        {
+            if (relics == null || relics.Count == 0) return Fail("empty-relics");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            List<RelicModel> nonNullRelics = new List<RelicModel>(relics.Count);
+            List<int> origIdx = new List<int>(relics.Count);
+            for (int i = 0; i < relics.Count; i++)
+            {
+                if (relics[i] != null)
+                {
+                    nonNullRelics.Add(relics[i]);
+                    origIdx.Add(i);
+                }
+            }
+            if (nonNullRelics.Count == 0) return Fail("all-relics-null");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildRelicChoiceFrame(
+                player, runState, nonNullRelics, allowSkip, loaded.Vocab, loaded.ObsFormat);
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            int bestCand = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int c = 0; c < nonNullRelics.Count && c < raw.AllLogits.Length; c++)
+            {
+                int oIdx = origIdx[c];
+                if (takenIndices != null && takenIndices.Contains(oIdx)) continue;
+                double lg = raw.AllLogits[c];
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestCand = c;
+                }
+            }
+            if (allowSkip && raw.AllLogits.Length > nonNullRelics.Count)
+            {
+                double skipLg = raw.AllLogits[nonNullRelics.Count];
+                if (bestCand < 0 || skipLg > bestLogit)
+                {
+                    bestLogit = skipLg;
+                    bestCand = nonNullRelics.Count;
+                }
+            }
+
+            if (bestCand < 0) return Fail("no-untaken-relic");
+
+            raw.ChosenLogit = bestLogit;
+            if (bestCand >= nonNullRelics.Count)
+            {
+                raw.IsSkip = true;
+                raw.ChosenIndex = -1;
+                raw.ChosenLabel = "SKIP";
+            }
+            else
+            {
+                raw.IsSkip = false;
+                raw.ChosenIndex = origIdx[bestCand];
+                RelicModel chosen = relics[raw.ChosenIndex];
+                raw.ChosenLabel = (chosen != null && chosen.Id != null) ? chosen.Id.Entry : "unknown";
+            }
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        public static MacroDecisionResult EvaluateAncientEventRelic(
+            Player player,
+            RunState runState,
+            EventModel ev,
+            IReadOnlyList<EventOption> options,
+            IReadOnlyList<int> validIndices)
+        {
+            if (options == null || options.Count == 0) return Fail("empty-event-options");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            // Check that at least 2 unlocked options have a Relic (or an ancient relic offer)
+            int relicCount = 0;
+            for (int i = 0; i < options.Count; i++)
+            {
+                EventOption eo = options[i];
+                if (eo != null && !eo.IsLocked && IsAncientOrRelicOption(ev, eo)) relicCount++;
+            }
+            bool isAncient = ev is AncientEventModel || (ev != null && ev.GetType().Name.Contains("Ancient"));
+            if (!isAncient && relicCount < 2) return Fail("not-ancient-relic-choice");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            List<int> candToOptionIdx = new List<int>();
+            for (int i = 0; i < options.Count; i++)
+            {
+                EventOption opt = options[i];
+                if (opt == null || opt.IsLocked) continue;
+                if (string.Equals(opt.TextKey, "TRIAL.pages.REJECT.options.DOUBLE_DOWN", StringComparison.Ordinal)) continue;
+                candToOptionIdx.Add(i);
+            }
+            if (candToOptionIdx.Count == 0) return Fail("no-unlocked-event-options");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildAncientEventFrame(
+                player, runState, ev, options, loaded.Vocab, loaded.ObsFormat);
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            HashSet<int> validSet = null;
+            if (validIndices != null && validIndices.Count > 0)
+            {
+                validSet = new HashSet<int>(validIndices);
+            }
+
+            int bestOptIdx = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int c = 0; c < candToOptionIdx.Count && c < raw.AllLogits.Length; c++)
+            {
+                int optIdx = candToOptionIdx[c];
+                if (validSet != null && !validSet.Contains(optIdx)) continue;
+                double lg = raw.AllLogits[c];
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestOptIdx = optIdx;
+                }
+            }
+            if (bestOptIdx < 0) return Fail("no-valid-ancient-option");
+
+            raw.ChosenIndex = bestOptIdx;
+            raw.IsSkip = false;
+            raw.ChosenLogit = bestLogit;
+            EventOption picked = options[bestOptIdx];
+            raw.ChosenLabel = (picked != null && picked.Relic != null && picked.Relic.Id != null)
+                ? ("relic:" + picked.Relic.Id.Entry)
+                : (picked != null && picked.TextKey != null ? picked.TextKey : ("opt_" + bestOptIdx));
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        private static bool IsAncientOrRelicOption(EventModel ev, EventOption eo)
+        {
+            if (eo.Relic != null) return true;
+            if (eo.TextKey == null) return false;
+            return eo.TextKey.StartsWith("THERMAE_NONUPEIPE.pages.INITIAL.options.THERMAL_BATHS", StringComparison.Ordinal)
+                || eo.TextKey.StartsWith("THERMAE_NONUPEIPE.pages.INITIAL.options.PRIVATE_OASIS", StringComparison.Ordinal)
+                || eo.TextKey.StartsWith("WUPPY_IN_TROUBLE.pages.INITIAL.options.", StringComparison.Ordinal);
+        }
+
+        // ================================================================ Entrypoint 3: Campfire / RestSite & Smith Upgrade
+
+        public static MacroDecisionResult EvaluateRestSite(
+            Player player,
+            RunState runState,
+            IReadOnlyList<RestSiteOption> options,
+            HashSet<string> blacklistedFloorKeys,
+            int floor,
+            bool restChosenAlready,
+            out string chosenKind)
+        {
+            chosenKind = null;
+            if (options == null || options.Count == 0) return Fail("empty-rest-options");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            // Directive #5.250 Task 1: Co-op REST:MEND OOD guard.
+            // Single-player AlphaDefect never trained on MEND, producing uncalibrated +36..+42 logits.
+            // Handle MEND before invoking ONNX, and strip MEND from all single-player ONNX candidates.
+            int mendOptIdx = -1;
+            for (int i = 0; i < options.Count; i++)
+            {
+                RestSiteOption ro = options[i];
+                if (ro == null || !ro.IsEnabled || !IsMendRestOption(ro)) continue;
+                string mendSem = ClassifyRestOptionKind(ro);
+                if (blacklistedFloorKeys != null && blacklistedFloorKeys.Contains(floor + ":" + i + ":" + mendSem))
+                {
+                    continue;
+                }
+                mendOptIdx = i;
+                break;
+            }
+            if (mendOptIdx >= 0)
+            {
+                double selfHpRatio = (player != null && player.Creature != null && player.Creature.MaxHp > 0)
+                    ? ((double)player.Creature.CurrentHp / (double)player.Creature.MaxHp)
+                    : 1.0;
+                double minAllyHpRatio;
+                bool hasAliveAlly = TryFindInjuredTeammateHpRatio(player, runState, out minAllyHpRatio);
+                if (selfHpRatio >= 0.70 && hasAliveAlly && minAllyHpRatio < 0.45)
+                {
+                    RestSiteOption mendOpt = options[mendOptIdx];
+                    chosenKind = ClassifyRestOptionKind(mendOpt);
+                    MacroDecisionResult mendRes = new MacroDecisionResult();
+                    mendRes.Success = true;
+                    mendRes.ChosenIndex = mendOptIdx;
+                    mendRes.IsSkip = false;
+                    mendRes.ChosenLogit = 0.0;
+                    mendRes.StateValue = 0.0;
+                    mendRes.FrameOovCount = 0;
+                    mendRes.ChosenLabel = chosenKind;
+                    SetLastAttribution(player, mendRes);
+                    return mendRes;
+                }
+            }
+
+            // Mirror candidate construction of BuildRestSiteFrame to preserve exact index correspondence
+            // while excluding MEND from single-player ONNX candidates.
+            bool canSmith = false;
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (options[i] is SmithRestSiteOption && options[i].IsEnabled) { canSmith = true; break; }
+            }
+            int healActual, healNominal, healExtra;
+            AlphaDefectMacroObs.ComputeRestHealInfo(player, out healActual, out healNominal, out healExtra);
+
+            List<int> candToOptIdx = new List<int>();
+            for (int i = 0; i < options.Count; i++)
+            {
+                RestSiteOption ro = options[i];
+                if (ro == null || !ro.IsEnabled) continue;
+                if (IsMendRestOption(ro)) continue;
+                if (ro is HealRestSiteOption && canSmith && healActual == 0 && healExtra == 0) continue;
+                candToOptIdx.Add(i);
+            }
+            if (candToOptIdx.Count == 0) return Fail("no-enabled-rest-options");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildRestSiteFrame(
+                player, runState, options, restChosenAlready, loaded.Vocab, loaded.ObsFormat);
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            int bestOptIdx = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int c = 0; c < candToOptIdx.Count && c < raw.AllLogits.Length; c++)
+            {
+                int optIdx = candToOptIdx[c];
+                RestSiteOption ro = options[optIdx];
+                string sem = ClassifyRestOptionKind(ro);
+                if (blacklistedFloorKeys != null && blacklistedFloorKeys.Contains(floor + ":" + optIdx + ":" + sem))
+                {
+                    continue;
+                }
+                double lg = raw.AllLogits[c];
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestOptIdx = optIdx;
+                }
+            }
+            if (bestOptIdx < 0) return Fail("all-rest-options-blacklisted");
+
+            RestSiteOption chosenOpt = options[bestOptIdx];
+            chosenKind = ClassifyRestOptionKind(chosenOpt);
+            raw.ChosenIndex = bestOptIdx;
+            raw.IsSkip = false;
+            raw.ChosenLogit = bestLogit;
+            raw.ChosenLabel = chosenKind;
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        public static MacroDecisionResult EvaluateSmithUpgrade(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardModel> upgradableCards)
+        {
+            if (upgradableCards == null || upgradableCards.Count == 0) return Fail("empty-upgrade-cards");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            List<CardModel> nonNullCards = new List<CardModel>(upgradableCards.Count);
+            List<int> origIdx = new List<int>(upgradableCards.Count);
+            for (int i = 0; i < upgradableCards.Count; i++)
+            {
+                if (upgradableCards[i] != null)
+                {
+                    nonNullCards.Add(upgradableCards[i]);
+                    origIdx.Add(i);
+                }
+            }
+            if (nonNullCards.Count == 0) return Fail("all-upgrade-cards-null");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildCardSelectUpgradeFrame(
+                player, runState, nonNullCards, 1, 1, true, null, loaded.Vocab, loaded.ObsFormat);
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            int bestCand = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int c = 0; c < nonNullCards.Count && c < raw.AllLogits.Length; c++)
+            {
+                double lg = raw.AllLogits[c];
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestCand = c;
+                }
+            }
+            if (bestCand < 0) return Fail("no-valid-upgrade-cand");
+
+            raw.ChosenIndex = origIdx[bestCand];
+            raw.IsSkip = false;
+            raw.ChosenLogit = bestLogit;
+            CardModel picked = upgradableCards[raw.ChosenIndex];
+            raw.ChosenLabel = (picked != null && picked.Id != null) ? picked.Id.Entry : "unknown";
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        public static MacroDecisionResult EvaluateDeckCardSelect(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardModel> options,
+            int promptIndex,
+            int minSelect = 1,
+            int maxSelect = 1,
+            bool cancelable = false,
+            IReadOnlyList<int> selectedIndices = null)
+        {
+            if (options == null || options.Count == 0) return Fail("empty-card-select-options");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildCardSelectDeckFrame(
+                player, runState, options, promptIndex, minSelect, maxSelect, cancelable, selectedIndices, loaded.Vocab, loaded.ObsFormat);
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            HashSet<int> selectedSet = new HashSet<int>();
+            if (selectedIndices != null)
+            {
+                for (int i = 0; i < selectedIndices.Count; i++) selectedSet.Add(selectedIndices[i]);
+            }
+            List<int> candToOrig = new List<int>();
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (!selectedSet.Contains(i) && options[i] != null) candToOrig.Add(i);
+            }
+
+            int bestCand = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int c = 0; c < candToOrig.Count && c < raw.AllLogits.Length; c++)
+            {
+                if (raw.AllLogits[c] > bestLogit)
+                {
+                    bestLogit = raw.AllLogits[c];
+                    bestCand = c;
+                }
+            }
+            if (bestCand < 0) return Fail("no-valid-card-select-cand");
+
+            raw.ChosenIndex = candToOrig[bestCand];
+            raw.IsSkip = false;
+            raw.ChosenLogit = bestLogit;
+            CardModel picked = options[raw.ChosenIndex];
+            raw.ChosenLabel = (picked != null && picked.Id != null) ? picked.Id.Entry : "unknown";
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        public static MacroDecisionResult EvaluateShop(
+            Player player,
+            RunState runState,
+            IReadOnlyList<AlphaDefectMacroObs.ShopOfferItem> offers)
+        {
+            if (offers == null || offers.Count == 0) return Fail("empty-shop-offers");
+            if (!AlphaDefectSessionManager.IsShopCanaryEnabled()) return Fail("shop-canary-disabled");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            int gold = player != null ? player.Gold : 0;
+            bool hasOpenPot = player != null && player.HasOpenPotionSlots;
+            List<int> affordableOrig = new List<int>();
+            for (int i = 0; i < offers.Count; i++)
+            {
+                AlphaDefectMacroObs.ShopOfferItem it = offers[i];
+                if (it == null || !it.IsStocked) continue;
+                bool slotOk = it.Category != 3 || hasOpenPot;
+                bool goldOk = it.Cost <= gold;
+                if (!goldOk || !slotOk) continue;
+                object targetObj = it.Category == 1 ? (object)it.Card
+                    : (it.Category == 2 ? (object)it.Relic
+                    : (it.Category == 3 ? (object)it.Potion : (it.EntryObject ?? (object)it)));
+                if (targetObj != null) affordableOrig.Add(i);
+            }
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildShopFrame(player, runState, offers, loaded.Vocab, loaded.ObsFormat);
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            int leaveCandIdx = affordableOrig.Count;
+            if (raw.ChosenIndex == leaveCandIdx || raw.ChosenIndex < 0 || raw.ChosenIndex >= affordableOrig.Count)
+            {
+                raw.ChosenIndex = -1;
+                raw.IsSkip = true;
+                raw.ChosenLabel = "LEAVE";
+                raw.ChosenLogit = (leaveCandIdx >= 0 && leaveCandIdx < raw.AllLogits.Length) ? raw.AllLogits[leaveCandIdx] : raw.ChosenLogit;
+            }
+            else
+            {
+                int origIdx = affordableOrig[raw.ChosenIndex];
+                raw.ChosenIndex = origIdx;
+                raw.IsSkip = false;
+                AlphaDefectMacroObs.ShopOfferItem picked = offers[origIdx];
+                raw.ChosenLabel = !string.IsNullOrEmpty(picked.Label) ? picked.Label : ("shop_" + origIdx);
+            }
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        public static List<AlphaDefectMacroObs.ShopOfferItem> CollectShopOffersFromInventory(
+            MegaCrit.Sts2.Core.Entities.Merchant.MerchantInventory inv,
+            Player owner)
+        {
+            List<AlphaDefectMacroObs.ShopOfferItem> offers = new List<AlphaDefectMacroObs.ShopOfferItem>();
+            if (inv == null) return offers;
+
+            try
+            {
+                if (inv.CharacterCardEntries != null)
+                {
+                    for (int i = 0; i < inv.CharacterCardEntries.Count; i++)
+                    {
+                        var ce = inv.CharacterCardEntries[i];
+                        if (ce == null) continue;
+                        CardModel cm = ce.CreationResult != null ? ce.CreationResult.Card : null;
+                        if (cm == null) continue;
+                        AlphaDefectMacroObs.ShopOfferItem it = new AlphaDefectMacroObs.ShopOfferItem();
+                        it.EntryObject = ce;
+                        it.Category = 1;
+                        it.Card = cm;
+                        it.Cost = ce.Cost;
+                        it.IsStocked = ce.IsStocked;
+                        it.Label = "card:" + (cm.Id != null ? cm.Id.Entry : "unknown");
+                        offers.Add(it);
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (inv.ColorlessCardEntries != null)
+                {
+                    for (int i = 0; i < inv.ColorlessCardEntries.Count; i++)
+                    {
+                        var ce = inv.ColorlessCardEntries[i];
+                        if (ce == null) continue;
+                        CardModel cm = ce.CreationResult != null ? ce.CreationResult.Card : null;
+                        if (cm == null) continue;
+                        AlphaDefectMacroObs.ShopOfferItem it = new AlphaDefectMacroObs.ShopOfferItem();
+                        it.EntryObject = ce;
+                        it.Category = 1;
+                        it.Card = cm;
+                        it.Cost = ce.Cost;
+                        it.IsStocked = ce.IsStocked;
+                        it.Label = "card:" + (cm.Id != null ? cm.Id.Entry : "unknown");
+                        offers.Add(it);
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (inv.RelicEntries != null)
+                {
+                    for (int i = 0; i < inv.RelicEntries.Count; i++)
+                    {
+                        var re = inv.RelicEntries[i];
+                        if (re == null || re.Model == null) continue;
+                        AlphaDefectMacroObs.ShopOfferItem it = new AlphaDefectMacroObs.ShopOfferItem();
+                        it.EntryObject = re;
+                        it.Category = 2;
+                        it.Relic = re.Model;
+                        it.Cost = re.Cost;
+                        it.IsStocked = re.IsStocked;
+                        it.Label = "relic:" + (re.Model.Id != null ? re.Model.Id.Entry : "unknown");
+                        offers.Add(it);
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (inv.PotionEntries != null)
+                {
+                    for (int i = 0; i < inv.PotionEntries.Count; i++)
+                    {
+                        var pe = inv.PotionEntries[i];
+                        if (pe == null || pe.Model == null) continue;
+                        AlphaDefectMacroObs.ShopOfferItem it = new AlphaDefectMacroObs.ShopOfferItem();
+                        it.EntryObject = pe;
+                        it.Category = 3;
+                        it.Potion = pe.Model;
+                        it.Cost = pe.Cost;
+                        it.IsStocked = pe.IsStocked;
+                        it.Label = "potion:" + (pe.Model.Id != null ? pe.Model.Id.Entry : "unknown");
+                        offers.Add(it);
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                var rem = inv.CardRemovalEntry;
+                if (rem != null && !rem.Used)
+                {
+                    AlphaDefectMacroObs.ShopOfferItem it = new AlphaDefectMacroObs.ShopOfferItem();
+                    it.EntryObject = rem;
+                    it.Category = 4;
+                    it.Cost = rem.Cost;
+                    it.IsStocked = !rem.Used && rem.IsStocked;
+                    it.Label = "remove_card";
+                    offers.Add(it);
+                }
+            }
+            catch { }
+
+            return offers;
+        }
+
+        public static List<string> BuildShopCandidateLabels(IReadOnlyList<AlphaDefectMacroObs.ShopOfferItem> offers, Player owner)
+        {
+            List<string> labels = new List<string>();
+            int gold = owner != null ? owner.Gold : 0;
+            bool hasOpenPot = owner != null && owner.HasOpenPotionSlots;
+            if (offers != null)
+            {
+                for (int i = 0; i < offers.Count; i++)
+                {
+                    AlphaDefectMacroObs.ShopOfferItem it = offers[i];
+                    if (it == null || !it.IsStocked) continue;
+                    if (it.Category == 3 && !hasOpenPot) continue;
+                    if (it.Cost > gold) continue;
+                    labels.Add(!string.IsNullOrEmpty(it.Label) ? it.Label : ("shop_" + i));
+                }
+            }
+            labels.Add("LEAVE");
+            return labels;
+        }
+
+        public static MacroDecisionResult EvaluateMapRouteVote(
+            Player player,
+            RunState runState,
+            IReadOnlyList<MapPoint> travelableNodes)
+        {
+            if (travelableNodes == null || travelableNodes.Count == 0) return Fail("empty-map-nodes");
+            if (!AlphaDefectSessionManager.IsMapCanaryEnabled()) return Fail("map-canary-disabled");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildMapRouteFrame(
+                player, runState, travelableNodes, loaded.Vocab, loaded.ObsFormat);
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            int bestIdx = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int i = 0; i < travelableNodes.Count && i < raw.AllLogits.Length; i++)
+            {
+                if (raw.AllLogits[i] > bestLogit)
+                {
+                    bestLogit = raw.AllLogits[i];
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < 0) return Fail("no-valid-map-cand");
+            raw.ChosenIndex = bestIdx;
+            raw.ChosenLogit = bestLogit;
+            raw.IsSkip = false;
+            MapPoint chosenPt = travelableNodes[bestIdx];
+            raw.ChosenLabel = chosenPt != null ? chosenPt.PointType.ToString() : "unknown";
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        public static MacroDecisionResult ConsensusMapVote(
+            IReadOnlyList<Player> aiPlayers,
+            RunState runState,
+            IReadOnlyList<MapPoint> travelableNodes,
+            out string consensusSummary)
+        {
+            consensusSummary = "";
+            if (aiPlayers == null || aiPlayers.Count == 0) return Fail("no-ai-players");
+            if (travelableNodes == null || travelableNodes.Count == 0) return Fail("empty-map-nodes");
+            if (!AlphaDefectSessionManager.IsMapCanaryEnabled()) return Fail("map-canary-disabled");
+
+            int n = travelableNodes.Count;
+            double[] sumProbs = new double[n];
+            int voterCount = 0;
+            int totalOov = 0;
+            double sumValue = 0.0;
+            List<string> voterLogs = new List<string>();
+            Player firstVoter = null;
+
+            for (int pi = 0; pi < aiPlayers.Count; pi++)
+            {
+                Player p = aiPlayers[pi];
+                if (p == null) continue;
+                MacroDecisionResult res = EvaluateMapRouteVote(p, runState, travelableNodes);
+                if (!res.Success || res.AllLogits == null || res.AllLogits.Length < n) continue;
+
+                double maxL = double.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    if (res.AllLogits[i] > maxL) maxL = res.AllLogits[i];
+                }
+                double sumExp = 0.0;
+                double[] probs = new double[n];
+                for (int i = 0; i < n; i++)
+                {
+                    probs[i] = Math.Exp(res.AllLogits[i] - maxL);
+                    sumExp += probs[i];
+                }
+                if (sumExp <= 0.0) continue;
+                for (int i = 0; i < n; i++)
+                {
+                    probs[i] /= sumExp;
+                    sumProbs[i] += probs[i];
+                }
+                voterCount++;
+                totalOov += res.FrameOovCount;
+                sumValue += res.StateValue;
+                if (firstVoter == null) firstVoter = p;
+                string charName = (p.Character != null && p.Character.Id != null) ? p.Character.Id.Entry : ("P" + pi);
+                voterLogs.Add(string.Format(CultureInfo.InvariantCulture, "{0}->idx{1}({2:F2})", charName, res.ChosenIndex, probs[res.ChosenIndex]));
+            }
+
+            if (voterCount == 0) return Fail("no-active-ai-voters");
+
+            // #5.252 Task 3: Act 1 Low-HP 2P+ Elite Guard (< 58% team avg HP) when a non-Elite path exists
+            bool vetoElites = false;
+            double teamAvgHpRatio = 1.0;
+            if (runState != null && runState.CurrentActIndex == 0 && runState.Players != null && runState.Players.Count >= 2)
+            {
+                double hpSum = 0.0;
+                int aliveCnt = 0;
+                for (int pi = 0; pi < runState.Players.Count; pi++)
+                {
+                    Player pl = runState.Players[pi];
+                    if (pl != null && pl.Creature != null && pl.Creature.IsAlive && pl.Creature.MaxHp > 0)
+                    {
+                        hpSum += (double)pl.Creature.CurrentHp / (double)pl.Creature.MaxHp;
+                        aliveCnt++;
+                    }
+                }
+                if (aliveCnt > 0)
+                {
+                    teamAvgHpRatio = hpSum / aliveCnt;
+                    if (teamAvgHpRatio < 0.58)
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (travelableNodes[i] != null && travelableNodes[i].PointType != MapPointType.Elite)
+                            {
+                                vetoElites = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            int bestNode = -1;
+            double bestAvg = -1.0;
+            for (int i = 0; i < n; i++)
+            {
+                if (vetoElites && travelableNodes[i] != null && travelableNodes[i].PointType == MapPointType.Elite) continue;
+                double avg = sumProbs[i] / voterCount;
+                if (avg > bestAvg)
+                {
+                    bestAvg = avg;
+                    bestNode = i;
+                }
+            }
+            if (bestNode < 0)
+            {
+                bestNode = 0;
+                bestAvg = sumProbs[0] / voterCount;
+            }
+
+            float[] sumProbsF = new float[n];
+            for (int i = 0; i < n; i++) sumProbsF[i] = (float)(sumProbs[i] / voterCount);
+
+            MacroDecisionResult consensus = new MacroDecisionResult();
+            consensus.Success = true;
+            consensus.ChosenIndex = bestNode;
+            consensus.ChosenLogit = bestAvg;
+            consensus.StateValue = sumValue / voterCount;
+            consensus.FrameOovCount = totalOov;
+            consensus.AllLogits = sumProbsF;
+            consensus.ChosenLabel = travelableNodes[bestNode] != null ? travelableNodes[bestNode].PointType.ToString() : "unknown";
+            consensusSummary = string.Format(CultureInfo.InvariantCulture, "voters={0}{1} [{2}]",
+                voterCount,
+                vetoElites ? string.Format(CultureInfo.InvariantCulture, " act1_low_hp_elite_guard(hp={0:F2})", teamAvgHpRatio) : "",
+                string.Join(", ", voterLogs.ToArray()));
+            if (firstVoter != null) SetLastAttribution(firstVoter, consensus);
+            return consensus;
+        }
+
+        public static MacroDecisionResult EvaluateEvent(
+            Player player,
+            RunState runState,
+            EventModel ev,
+            IReadOnlyList<EventOption> options)
+        {
+            if (ev == null) return Fail("null-event-model");
+            if (options == null || options.Count == 0) return Fail("empty-event-options");
+            if (!AlphaDefectSessionManager.IsEventCanaryEnabled()) return Fail("event-canary-disabled");
+            if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+            AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
+            if (loaded == null) return Fail("session-unavailable");
+
+            List<int> unlockedOrig = new List<int>();
+            int unlockedNonProceed = 0;
+            for (int i = 0; i < options.Count; i++)
+            {
+                EventOption opt = options[i];
+                if (opt == null || opt.IsLocked) continue;
+                if (string.Equals(opt.TextKey, "TRIAL.pages.REJECT.options.DOUBLE_DOWN", StringComparison.Ordinal)) continue;
+                unlockedOrig.Add(i);
+                if (!opt.IsProceed && !string.Equals(opt.TextKey, "PROCEED", StringComparison.Ordinal))
+                {
+                    unlockedNonProceed++;
+                }
+            }
+            if (unlockedOrig.Count == 0) return Fail("no-unlocked-options");
+
+            MacroEncodedFrame frame = AlphaDefectMacroObs.BuildEventFrame(player, runState, ev, options, loaded.Vocab, loaded.ObsFormat);
+            bool isAncient = ev is AncientEventModel;
+            if (!isAncient && unlockedNonProceed > 0 && frame.FrameOovCount >= unlockedNonProceed && !(ev is MegaCrit.Sts2.Core.Models.Events.TheArchitect) && !(ev is MegaCrit.Sts2.Core.Models.Events.DollRoom))
+            {
+                return Fail("unmapped-coop-or-oov-event:" + (ev.Id != null ? ev.Id.Entry : ev.GetType().Name));
+            }
+
+            MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+            if (!raw.Success) return raw;
+
+            int bestCand = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int c = 0; c < unlockedOrig.Count && c < raw.AllLogits.Length; c++)
+            {
+                if (raw.AllLogits[c] > bestLogit)
+                {
+                    bestLogit = raw.AllLogits[c];
+                    bestCand = c;
+                }
+            }
+            if (bestCand < 0) return Fail("no-valid-event-cand");
+
+            raw.ChosenIndex = unlockedOrig[bestCand];
+            raw.IsSkip = false;
+            raw.ChosenLogit = bestLogit;
+            EventOption picked = options[raw.ChosenIndex];
+            raw.ChosenLabel = (picked != null && !string.IsNullOrEmpty(picked.TextKey)) ? picked.TextKey : ("opt_" + raw.ChosenIndex);
+
+            SetLastAttribution(player, raw);
+            return raw;
+        }
+
+        private static bool IsMendRestOption(RestSiteOption ro)
+        {
+            if (ro == null) return false;
+            if (ro is MendRestSiteOption) return true;
+            return string.Equals(ClassifyRestOptionKind(ro), "mend", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryFindInjuredTeammateHpRatio(Player self, RunState runState, out double minAllyHpRatio)
+        {
+            minAllyHpRatio = 1.0;
+            bool found = false;
+            if (runState == null || runState.Players == null) return false;
+            for (int i = 0; i < runState.Players.Count; i++)
+            {
+                Player p = runState.Players[i];
+                if (p == null) continue;
+                if (self != null && (object.ReferenceEquals(p, self) || p.NetId == self.NetId)) continue;
+                if (p.Creature == null || !p.Creature.IsAlive || p.Creature.MaxHp <= 0) continue;
+                double ratio = (double)p.Creature.CurrentHp / (double)p.Creature.MaxHp;
+                if (!found || ratio < minAllyHpRatio)
+                {
+                    minAllyHpRatio = ratio;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        private static string ClassifyRestOptionKind(RestSiteOption ro)
+        {
+            if (ro == null) return "other";
+            if (ro is HealRestSiteOption) return "heal";
+            if (ro is SmithRestSiteOption) return "smith";
+            string id = ro.OptionId != null ? ro.OptionId.Trim().ToLowerInvariant() : "";
+            return string.IsNullOrEmpty(id) ? ro.GetType().Name.ToLowerInvariant() : id;
+        }
+
+        // ================================================================ Raw ONNX Execution
+
+        public static MacroDecisionResult EvaluateFrame(AlphaDefectSessionManager.LoadedSession loaded, MacroEncodedFrame frame)
+        {
+            OrtNativeBootstrap.EnsureManagedAssemblyResolverRegistered();
+            if (loaded == null || loaded.RawSession == null) return Fail("session-null");
+            if (frame == null || frame.NumCands <= 0 || frame.NumTokens <= 0) return Fail("empty-frame");
+
+            try
+            {
+                float[] logits;
+                float[] stateValArr;
+                OrtEvalBridge.RunNoInline(loaded, frame, out logits, out stateValArr);
+
+                if (logits == null || logits.Length < frame.NumCands || stateValArr == null || stateValArr.Length < 1)
+                {
+                    return Fail("output-shape-mismatch");
+                }
+
+                double stateVal = stateValArr[0];
+                if (double.IsNaN(stateVal) || double.IsInfinity(stateVal))
+                {
+                    return Fail("nan-state-value");
+                }
+
+                int bestIdx = 0;
+                double bestLogit = double.NegativeInfinity;
+                for (int i = 0; i < frame.NumCands; i++)
+                {
+                    float lg = logits[i];
+                    if (float.IsNaN(lg) || float.IsInfinity(lg))
+                    {
+                        return Fail("nan-cand-logit");
+                    }
+                    if (lg > bestLogit)
+                    {
+                        bestLogit = lg;
+                        bestIdx = i;
+                    }
+                }
+
+                MacroDecisionResult res = new MacroDecisionResult();
+                res.Success = true;
+                res.ChosenIndex = bestIdx;
+                res.ChosenLogit = bestLogit;
+                res.StateValue = stateVal;
+                res.FrameOovCount = frame.FrameOovCount;
+                res.AllLogits = logits;
+                res.ChosenLabel = (frame.CandidateLabels != null && bestIdx < frame.CandidateLabels.Length)
+                    ? frame.CandidateLabels[bestIdx]
+                    : ("cand_" + bestIdx);
+                return res;
+            }
+            catch (Exception ex)
+            {
+                string detail = ex.GetType().Name + ": " + ex.Message;
+                HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] EvaluateFrame error: " + detail);
+                return Fail("ort-run-error:" + detail);
+            }
+        }
+
+        private static class OrtEvalBridge
+        {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            public static void RunNoInline(AlphaDefectSessionManager.LoadedSession loaded, MacroEncodedFrame frame, out float[] logits, out float[] stateValArr)
+            {
+                logits = null;
+                stateValArr = null;
+                InferenceSession session = (loaded != null ? loaded.RawSession : null) as InferenceSession;
+                if (session == null) throw new InvalidOperationException("InferenceSession handle is null");
+
+                int tfStride = frame.TokFeatsStride > 0 ? frame.TokFeatsStride : AlphaDefectMacroObs.TokFeatsStride;
+                int cfStride = frame.CandFeatsStride > 0 ? frame.CandFeatsStride : AlphaDefectMacroObs.CandFeatsStride;
+
+                List<NamedOnnxValue> inputs = new List<NamedOnnxValue>(6);
+                inputs.Add(NamedOnnxValue.CreateFromTensor("header", new DenseTensor<long>(frame.Header, new int[] { 34 })));
+                inputs.Add(NamedOnnxValue.CreateFromTensor("tok_ints", new DenseTensor<long>(frame.TokInts, new int[] { frame.NumTokens, AlphaDefectMacroObs.TokIntsStride })));
+                inputs.Add(NamedOnnxValue.CreateFromTensor("tok_feats", new DenseTensor<float>(frame.TokFeats, new int[] { frame.NumTokens, tfStride })));
+                inputs.Add(NamedOnnxValue.CreateFromTensor("cand_ints", new DenseTensor<long>(frame.CandInts, new int[] { frame.NumCands, AlphaDefectMacroObs.CandIntsStride })));
+                inputs.Add(NamedOnnxValue.CreateFromTensor("cand_feats", new DenseTensor<float>(frame.CandFeats, new int[] { frame.NumCands, cfStride })));
+                if (loaded.RequiresContentFeats)
+                {
+                    AlphaDefectContentExtractor.CachedMatrix cm = loaded.ContentMatrix;
+                    if (cm == null || cm.Data == null || cm.VocabRows <= 0 || cm.FeatureCols <= 0)
+                    {
+                        throw new InvalidOperationException("content_feats matrix unavailable for dynamic AlphaDefect model");
+                    }
+                    inputs.Add(NamedOnnxValue.CreateFromTensor("content_feats", new DenseTensor<float>(cm.Data, new int[] { cm.VocabRows, cm.FeatureCols })));
+                }
+
+                string[] outputNames = new string[] { "cand_logits", "state_value" };
+                RunOptions runOpts = new RunOptions();
+                try
+                {
+                    IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs = session.Run(inputs, outputNames, runOpts);
+                    try
+                    {
+                        foreach (DisposableNamedOnnxValue outVal in outputs)
+                        {
+                            if (outVal == null) continue;
+                            if (outVal.Name == "cand_logits") logits = ExtractFloatArray(outVal);
+                            else if (outVal.Name == "state_value") stateValArr = ExtractFloatArray(outVal);
+                        }
+                    }
+                    finally
+                    {
+                        if (outputs != null) outputs.Dispose();
+                    }
+                }
+                finally
+                {
+                    runOpts.Dispose();
+                }
+            }
+
+            private static float[] ExtractFloatArray(DisposableNamedOnnxValue val)
+            {
+                Tensor<float> tensor = val.AsTensor<float>();
+                if (tensor == null) return new float[0];
+                List<float> list = new List<float>((int)tensor.Length);
+                foreach (float x in tensor) list.Add(x);
+                return list.ToArray();
+            }
+        }
+
+        private static AlphaDefectSessionManager.LoadedSession GetSessionForPlayer(Player player)
+        {
+            if (player == null || player.Character == null || player.Character.Id == null) return null;
+            return AlphaDefectSessionManager.GetOrLoadForCharacter(player.Character.Id.Entry);
+        }
+
+        private static MacroDecisionResult Fail(string reason)
+        {
+            MacroDecisionResult r = new MacroDecisionResult();
+            r.Success = false;
+            r.ChosenIndex = -1;
+            r.FallbackReason = reason;
+            return r;
+        }
+    }
+}

@@ -18,6 +18,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using AiTeammate.AlphaDefect;
 
 namespace AiTeammate
 {
@@ -55,6 +56,148 @@ namespace AiTeammate
                 }
             }
         }
+        // ------------------------------------------------------------------ #5.188 Task 3
+
+        /// <summary>Card ids offered by a live card-reward screen, in display order.</summary>
+        private static List<string> ScreenCardIds(NCardRewardSelectionScreen screen)
+        {
+            var ids = new List<string>();
+            try
+            {
+                if (screen == null || !GodotObject.IsInstanceValid(screen)) return ids;
+                FieldInfo fOpts = AccessTools.Field(typeof(NCardRewardSelectionScreen), "_options");
+                object raw = fOpts != null ? fOpts.GetValue(screen) : null;
+                System.Collections.IEnumerable opts = raw as System.Collections.IEnumerable;
+                if (opts == null) return ids;
+                foreach (object o in opts)
+                {
+                    if (o == null) continue;
+                    PropertyInfo pCard = AccessTools.Property(o.GetType(), "Card");
+                    CardModel c = pCard != null ? pCard.GetValue(o, null) as CardModel : null;
+                    ids.Add(c != null && c.Id != null ? c.Id.ToString() : "");
+                }
+            }
+            catch { }
+            return ids;
+        }
+
+        private static List<string> RewardCardIds(CardReward reward)
+        {
+            var ids = new List<string>();
+            try
+            {
+                if (reward == null) return ids;
+                FieldInfo fCards = AccessTools.Field(typeof(CardReward), "_cards");
+                System.Collections.IEnumerable cards = fCards != null ? fCards.GetValue(reward) as System.Collections.IEnumerable : null;
+                if (cards == null) return ids;
+                foreach (object o in cards)
+                {
+                    if (o == null) { ids.Add(""); continue; }
+                    // `_cards` is List<CardCreationResult> in this build, NOT List<CardModel>.
+                    // Reading it as CardModel silently yielded an empty id list, which made the
+                    // attribution below always fail and fell back to the broken FIFO order.
+                    CardModel c = o as CardModel;
+                    if (c == null)
+                    {
+                        PropertyInfo pCardInner = AccessTools.Property(o.GetType(), "Card");
+                        if (pCardInner != null) c = pCardInner.GetValue(o, null) as CardModel;
+                    }
+                    ids.Add(c != null && c.Id != null ? c.Id.ToString() : "");
+                }
+            }
+            catch { }
+            return ids;
+        }
+
+        private static int CountIdOverlap(List<string> a, List<string> b)
+        {
+            if (a == null || b == null || a.Count == 0 || b.Count == 0) return 0;
+            int n = 0;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (string.IsNullOrEmpty(a[i])) continue;
+                for (int j = 0; j < b.Count; j++)
+                {
+                    if (string.Equals(a[i], b[j], StringComparison.Ordinal)) { n++; break; }
+                }
+            }
+            return n;
+        }
+
+        /// <summary>
+        /// #5.188 Task 3: which CardReward owns this screen? Attribution used to rely purely on
+        /// FIFO dequeue order, but `CardReward.OnSelect` is async — a P1 reward could enqueue and
+        /// yield before its screen appeared, so P2's screen consumed P1's reward. The result was
+        /// the P2 "skip" flow removing P1's live selection screen, cancelling `OptionSelected`
+        /// (TaskCanceledException) and destroying the reward. Matching the offered card ids makes
+        /// attribution deterministic; ties stay ambiguous on purpose (fall back to queue order).
+        /// </summary>
+        private static CardReward MatchRewardToScreen(NCardRewardSelectionScreen screen, out int overlap)
+        {
+            overlap = 0;
+            try
+            {
+                List<string> screenIds = ScreenCardIds(screen);
+                if (screenIds.Count == 0) return null;
+
+                var candidates = new List<CardReward>();
+                lock (CardRewardLock) { candidates.AddRange(PendingCardRewards); }
+                if (SelectingCard != null && !candidates.Contains(SelectingCard)) candidates.Add(SelectingCard);
+                if (candidates.Count == 0) return null;
+
+                CardReward best = null;
+                int bestScore = 0;
+                bool tie = false;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    CardReward cand = candidates[i];
+                    if (cand == null) continue;
+                    int sc = CountIdOverlap(screenIds, RewardCardIds(cand));
+                    if (sc > bestScore) { bestScore = sc; best = cand; tie = false; }
+                    else if (sc == bestScore && sc > 0) { tie = true; }
+                }
+                if (bestScore <= 0) return null;
+                if (tie && bestScore < 2) return null;   // ambiguous single-card overlap
+                overlap = bestScore;
+                return best;
+            }
+            catch { return null; }
+        }
+
+        private static bool ScreenBelongsToReward(NCardRewardSelectionScreen screen, CardReward reward, out int overlap)
+        {
+            overlap = 0;
+            try
+            {
+                List<string> screenIds = ScreenCardIds(screen);
+                List<string> rewardIds = RewardCardIds(reward);
+                if (screenIds.Count == 0 || rewardIds.Count == 0) return true;  // unreadable -> keep legacy behaviour
+                overlap = CountIdOverlap(screenIds, rewardIds);
+                return overlap > 0;
+            }
+            catch { return true; }
+        }
+
+        /// <summary>#5.188: read-only diagnostic (test seam) - how many screens are attributed.</summary>
+        public static int CardScreenBindingCount() { try { return CardScreens.Count; } catch { return -1; } }
+
+        private static bool RemovePendingCardReward(CardReward reward)
+        {
+            if (reward == null) return false;
+            lock (CardRewardLock)
+            {
+                if (!PendingCardRewards.Contains(reward)) return false;
+                var keep = new List<CardReward>();
+                while (PendingCardRewards.Count > 0)
+                {
+                    CardReward r = PendingCardRewards.Dequeue();
+                    if (!object.ReferenceEquals(r, reward)) keep.Add(r);
+                }
+                for (int i = 0; i < keep.Count; i++) PendingCardRewards.Enqueue(keep[i]);
+                return true;
+            }
+        }
+
         private sealed class SetRegistration
         {
             public RewardsSet Set;
@@ -99,7 +242,7 @@ namespace AiTeammate
             if (rewards != null && IsManagedScreen(rewards)) return ScreenSet(rewards).Player.NetId == TurnCoordinator.GetPlayer1NetId() || Object.ReferenceEquals(ScreenSet(rewards), ActiveOwnerSet);
             CardReward card;
             ulong p2Net = TurnCoordinator.GetPlayer2NetId();
-            return screen is NCardRewardSelectionScreen && ((SelectingCard != null && (Owns(SelectingCard) || (p2Net != 0 && SelectingCard.Player != null && SelectingCard.Player.NetId == p2Net))) || (CardScreens.TryGetValue((NCardRewardSelectionScreen)screen, out card) && (Owns(card) || (p2Net != 0 && card.Player != null && card.Player.NetId == p2Net))));
+            return screen is NCardRewardSelectionScreen && ((SelectingCard != null && (Owns(SelectingCard) || (SelectingCard.Player != null && TurnCoordinator.IsManagedBotNetId(SelectingCard.Player.NetId)))) || (CardScreens.TryGetValue((NCardRewardSelectionScreen)screen, out card) && (Owns(card) || (card.Player != null && TurnCoordinator.IsManagedBotNetId(card.Player.NetId)))));
         }
 
         public static void Install(Harmony harmony)
@@ -107,22 +250,35 @@ namespace AiTeammate
             MethodInfo actual = AccessTools.Method(typeof(CombatRoom), "OfferRoomEndRewards", Type.EmptyTypes);
             if (actual == null) throw new MissingMethodException("CombatRoom.OfferRoomEndRewards()");
             harmony.Patch(actual, new HarmonyMethod(typeof(RewardBackendFlow), "RoomOfferPrefix") { priority = Priority.First });
-            Type actualDra = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.CombatRoomOfferRewardsPatch");
-            MethodInfo draPrefix = actualDra == null ? null : AccessTools.Method(actualDra, "Prefix");
-            if (draPrefix == null) throw new MissingMethodException("CombatRoomOfferRewardsPatch.Prefix(CombatRoom, ref Task)");
-            // Patch the DRA prefix itself too: ordering of foreign Harmony prefixes cannot
-            // revive the old producer. Both entry points join the same room preparation task.
-            harmony.Patch(draPrefix, new HarmonyMethod(typeof(RewardBackendFlow), "DraRoomOfferPrefix"));
-            Type dra = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.RewardsSetPatch");
-            MethodInfo merged = dra != null ? AccessTools.Method(dra, "OfferMergedCombatRewards", new Type[] { typeof(CombatRoom) }) : null;
-            if (merged == null) throw new MissingMethodException("DRA OfferMergedCombatRewards(CombatRoom)");
-            harmony.Patch(merged, new HarmonyMethod(typeof(RewardBackendFlow), "MergedOfferPrefix"));
+            MethodInfo draPrefix = null;
+            if (LocalDuoHost.IsThirdPartyMultiControlLoaded())
+            {
+                Type actualDra = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.CombatRoomOfferRewardsPatch");
+                draPrefix = actualDra == null ? null : AccessTools.Method(actualDra, "Prefix");
+                if (draPrefix != null)
+                {
+                    // Patch the DRA prefix itself too: ordering of foreign Harmony prefixes cannot
+                    // revive the old producer. Both entry points join the same room preparation task.
+                    harmony.Patch(draPrefix, new HarmonyMethod(typeof(RewardBackendFlow), "DraRoomOfferPrefix"));
+                }
+                Type dra = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.RewardsSetPatch");
+                MethodInfo merged = dra != null ? AccessTools.Method(dra, "OfferMergedCombatRewards", new Type[] { typeof(CombatRoom) }) : null;
+                if (merged != null)
+                {
+                    harmony.Patch(merged, new HarmonyMethod(typeof(RewardBackendFlow), "MergedOfferPrefix"));
+                }
+            }
             MethodInfo getReward = AccessTools.Method(typeof(NRewardButton), "GetReward");
             harmony.Patch(getReward, new HarmonyMethod(typeof(RewardBackendFlow), "ButtonPrefix") { priority = Priority.First });
-            Type legacyButton = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.NRewardButtonMergedRewardSelectPatch");
-            MethodInfo legacyPrefix = legacyButton == null ? null : AccessTools.Method(legacyButton, "Prefix");
-            if (legacyPrefix == null) throw new MissingMethodException("DRA merged reward button prefix");
-            harmony.Patch(legacyPrefix, new HarmonyMethod(typeof(RewardBackendFlow), "LegacyButtonPrefix"));
+            if (LocalDuoHost.IsThirdPartyMultiControlLoaded())
+            {
+                Type legacyButton = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.NRewardButtonMergedRewardSelectPatch");
+                MethodInfo legacyPrefix = legacyButton == null ? null : AccessTools.Method(legacyButton, "Prefix");
+                if (legacyPrefix != null)
+                {
+                    harmony.Patch(legacyPrefix, new HarmonyMethod(typeof(RewardBackendFlow), "LegacyButtonPrefix"));
+                }
+            }
             harmony.Patch(AccessTools.Method(typeof(NRewardsScreen), "_Ready"), new HarmonyMethod(typeof(RewardBackendFlow), "ScreenReadyPrefix") { priority = Priority.First });
             harmony.Patch(AccessTools.Method(typeof(NRewardsScreen), "_Ready"), null, new HarmonyMethod(typeof(RewardBackendFlow), "ScreenReadyPostfix"));
             harmony.Patch(AccessTools.Method(typeof(NRewardsScreen), "ShowScreen"), null, new HarmonyMethod(typeof(RewardBackendFlow), "ShowRewardsPostfix"));
@@ -137,10 +293,15 @@ namespace AiTeammate
             harmony.Patch(AccessTools.Method(typeof(NCardRewardSelectionScreen), "OptionSelected"), null, new HarmonyMethod(typeof(RewardBackendFlow), "OptionSelectedPostfix"));
             // DRA's vote Postfix writes other players' votes directly and can call MoveToMapCoord
             // even when the original vote Prefix was skipped. Gate this producer as well.
-            Type mapPatch = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.MapSelectionSynchronizerPatch");
-            MethodInfo mapPost = mapPatch != null ? AccessTools.Method(mapPatch, "Postfix") : null;
-            if (mapPost == null) throw new MissingMethodException("DRA MapSelectionSynchronizerPatch.Postfix");
-            harmony.Patch(mapPost, new HarmonyMethod(typeof(RewardBackendFlow), "DraMapProducerPrefix"));
+            if (LocalDuoHost.IsThirdPartyMultiControlLoaded())
+            {
+                Type mapPatch = AccessTools.TypeByName("LocalMultiControl.Scripts.Patch.MapSelectionSynchronizerPatch");
+                MethodInfo mapPost = mapPatch != null ? AccessTools.Method(mapPatch, "Postfix") : null;
+                if (mapPost != null)
+                {
+                    harmony.Patch(mapPost, new HarmonyMethod(typeof(RewardBackendFlow), "DraMapProducerPrefix"));
+                }
+            }
             Type sync = AccessTools.TypeByName("MegaCrit.Sts2.Core.Multiplayer.Game.MapSelectionSynchronizer");
             harmony.Patch(AccessTools.Method(sync, "MoveToMapCoord"), new HarmonyMethod(typeof(RewardBackendFlow), "MapMoveProducerPrefix"));
             Type queueSync = AccessTools.TypeByName("MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSynchronizer");
@@ -153,17 +314,20 @@ namespace AiTeammate
 
         private static bool Enabled()
         {
+            if (!LocalDuoHost.IsThirdPartyMultiControlLoaded()) return false;
             Type context = AccessTools.TypeByName("LocalMultiControl.Scripts.Runtime.LocalSelfCoopContext");
             return context != null && (bool)AccessTools.Property(context, "IsEnabled").GetValue(null, null) && (bool)AccessTools.Property(context, "UseSingleAdventureMode").GetValue(null, null) && FlowCoordinator.GetPlayer2() != null;
         }
         public static bool RoomOfferPrefix(CombatRoom __instance, ref Task __result, MethodBase __originalMethod)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (!Enabled()) return true;
             __result = EnterOffer(__instance, __originalMethod.DeclaringType.FullName + "." + __originalMethod.Name);
             return false;
         }
         public static bool DraRoomOfferPrefix(object[] __args, ref bool __result)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (!Enabled()) return true;
             __args[1] = EnterOffer((CombatRoom)__args[0], "LocalMultiControl.Scripts.Patch.CombatRoomOfferRewardsPatch.Prefix");
             __result = false;
@@ -184,11 +348,13 @@ namespace AiTeammate
         }
 
         public static void FinishedCombatPrefix(CombatRoom __instance)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             if (ActiveRoom != null) RetireTransaction("FinishedCombat-restart");
         }
         public static void RetireForRoomLoad()
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             SkipOutstandingP1RewardSets("room-load-or-cleanup");
             if (ActiveRoom != null) RetireTransaction("room-load-or-cleanup");
         }
@@ -223,7 +389,8 @@ namespace AiTeammate
         }
 
         public static bool MergedOfferPrefix(CombatRoom combatRoom, ref Task __result)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (!Enabled()) return true;
             __result = EnterOffer(combatRoom, "LocalMultiControl.Scripts.Patch.RewardsSetPatch.OfferMergedCombatRewards");
             return false;
@@ -321,7 +488,8 @@ namespace AiTeammate
         }
 
         public static void ScreenReadyPrefix(NRewardsScreen __instance)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             RegisterScreen(__instance);
             LogScreen("_Ready-enter", __instance, !RetiredScreens.Contains(__instance));
         }
@@ -336,7 +504,8 @@ namespace AiTeammate
             FlowCoordinator.TrackRewardScreen(screen);
         }
         public static void ScreenReadyPostfix(NRewardsScreen __instance)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             RegisterScreen(__instance);
             LogScreen("_Ready-complete", __instance, !RetiredScreens.Contains(__instance));
             if (!IsManagedScreen(__instance) || !AutoStartedScreens.Add(__instance)) return;
@@ -347,7 +516,7 @@ namespace AiTeammate
         {
             try
             {
-                if (ScreenSet(screen).Player.NetId != TurnCoordinator.GetPlayer2NetId()) return;
+                if (!TurnCoordinator.IsManagedBotNetId(ScreenSet(screen).Player.NetId)) return;
                 IList buttons = AccessTools.Field(typeof(NRewardsScreen), "_rewardButtons").GetValue(screen) as IList;
                 var rawSnapshot = new List<NRewardButton>();
                 if (buttons != null)
@@ -387,9 +556,11 @@ namespace AiTeammate
             catch (OperationCanceledException) { }
             catch (Exception ex) { GD.PrintErr("[AiTeammate][Flow] managed-reward-autoclaim-failed current-reward-manual=true exception=" + ex); }
         }
-        public static void ShowRewardsPostfix(NRewardsScreen __result) { RegisterScreen(__result); LogScreen("ShowScreen", __result, true); }
+        public static void ShowRewardsPostfix(NRewardsScreen __result) {    if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+ RegisterScreen(__result); LogScreen("ShowScreen", __result, true); }
         public static bool OverlayPushPrefix(object screen)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (!(screen is NRewardsScreen) && !(screen is NCardRewardSelectionScreen)) return true;
             if (screen is NRewardsScreen) RegisterScreen((NRewardsScreen)screen);
             bool allow = !RetiredScreens.Contains(screen);
@@ -398,7 +569,8 @@ namespace AiTeammate
             return allow;
         }
         public static void OverlayRemovePrefix(object screen)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             if (screen is NRewardsScreen || screen is NCardRewardSelectionScreen)
             {
                 LogScreen("Remove", screen, true);
@@ -407,7 +579,8 @@ namespace AiTeammate
         }
 
         public static bool UpdateStatePrefix(NRewardsScreen __instance)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (!IsManagedScreen(__instance)) return true;
             RewardsSet set = AccessTools.Field(typeof(NRewardsScreen), "_rewardsSet").GetValue(__instance) as RewardsSet;
             IList buttons = AccessTools.Field(typeof(NRewardsScreen), "_rewardButtons").GetValue(__instance) as IList;
@@ -422,11 +595,21 @@ namespace AiTeammate
         }
 
         public static bool ButtonPrefix(NRewardButton __instance, ref Task __result)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             Reward reward = __instance.Reward;
             ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-            bool isP2 = reward != null && reward.Player != null && p2Id != 0 && reward.Player.NetId == p2Id;
+            bool isP2 = reward != null && reward.Player != null && TurnCoordinator.IsManagedBotNetId(reward.Player.NetId);
             if (!Owns(reward) && !isP2) return true;
+            // Directive #5.101: P1 potion rewards stay 100% native. The managed
+            // programmatic SelectRewardForPlayer bypassed the native full-slot
+            // replace/discard UI, procured false, then button.Enable() re-lit the
+            // row forever with no exit except Skip (reward lost).
+            if (!isP2 && reward is PotionReward)
+            {
+                GD.Print("[AiTeammate][Flow] p1-potion-native-pass-through fingerprint=" + FlowCoordinator.RewardFingerprint(reward));
+                return true;
+            }
             if (reward is CardReward && !FlowCoordinator.AutoCardRewardEnabled)
             {
                 GD.Print("[AiTeammate][Flow] p2-card-reward-auto-disabled native-manual=true");
@@ -454,7 +637,8 @@ namespace AiTeammate
         }
 
         public static bool LegacyButtonPrefix(object[] __args, ref bool __result)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             NRewardButton button = __args[0] as NRewardButton;
             if (button == null || !Owns(button.Reward)) return true;
             Task task = null;
@@ -544,7 +728,7 @@ namespace AiTeammate
         {
             if (reward == null || reward.Player == null) return false;
             ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-            if (p2Id == 0 || reward.Player.NetId != p2Id) return false;
+            if (!TurnCoordinator.IsManagedBotNetId(reward.Player.NetId)) return false;
             object sync = RunManager.Instance != null ? RunManager.Instance.RewardsSetSynchronizer : null;
             if (sync == null) return false;
             object setState = FindSetStateForReward(reward);
@@ -557,8 +741,8 @@ namespace AiTeammate
             GD.Print("[AiTeammate][Flow] p2-potion-native-select owner=P2 potion=" + potionId + " source=" + (source ?? "unknown"));
             ulong? previous = LocalContext.NetId;
             Task<bool> task;
-            try { LocalContext.NetId = reward.Player.NetId; task = (Task<bool>)select.Invoke(sync, new object[] { setState, reward }); }
-            finally { LocalContext.NetId = previous; }
+            try { if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = reward.Player.NetId; } task = (Task<bool>)select.Invoke(sync, new object[] { setState, reward }); }
+            finally { if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = previous; } }
             if (task == null) return false;
             Selections[reward] = task;
             Task completed = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(2.0)));
@@ -638,7 +822,7 @@ namespace AiTeammate
             {
                 if (reward == null || reward.Player == null) return false;
                 ulong p2NetId = TurnCoordinator.GetPlayer2NetId();
-                if (reward.Player.NetId != p2NetId) return false;
+                if (!TurnCoordinator.IsManagedBotNetId(reward.Player.NetId)) return false;
 
                 bool isManaged = Owns(reward);
                 GD.Print(string.Format("[AiTeammate][Flow] p2-card-reward-backend-select owner=P2 managed={0} source={1}", isManaged, source ?? "unknown"));
@@ -725,7 +909,7 @@ namespace AiTeammate
                 if (select == null) throw new MissingMethodException("SelectRewardForPlayer(RewardsSetState, Reward)");
                 Task<bool> task;
                 ulong p2IdCheck = TurnCoordinator.GetPlayer2NetId();
-                bool isP2RewardCheck = p2IdCheck != 0 && reward.Player != null && reward.Player.NetId == p2IdCheck;
+                bool isP2RewardCheck = reward.Player != null && TurnCoordinator.IsManagedBotNetId(reward.Player.NetId);
                 PotionReward p2PotEarly = reward as PotionReward;
                 if (p2PotEarly != null && isP2RewardCheck)
                 {
@@ -742,13 +926,13 @@ namespace AiTeammate
                 {
                     // A synchronous identity scope only, no DRA foreground/UI switch. DRA's
                     // native SyncLocalChoice patch realigns sender when the awaited choice resumes.
-                    LocalContext.NetId = reward.Player.NetId;
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = reward.Player.NetId; }
                     SelectingCard = reward as CardReward;
                     CardReward selCr = reward as CardReward;
                     if (selCr != null) EnqueuePendingCardReward(selCr);
                     task = (Task<bool>)select.Invoke(sync, new object[] { setState, reward });
                 }
-                finally { SelectingCard = previousCard; LocalContext.NetId = previous; }
+                finally { SelectingCard = previousCard; if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = previous; } }
                 await AwaitCurrent(task, generation, cancellation);
                 bool claimed = await task;
                 ulong p2Id = TurnCoordinator.GetPlayer2NetId();
@@ -986,7 +1170,7 @@ namespace AiTeammate
                 RewardsSet unmanagedSet = ScreenSet(screen);
                 if (unmanagedSet == null || unmanagedSet.Player == null) return;
                 ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-                if (p2Id == 0 || unmanagedSet.Player.NetId != p2Id) return;
+                if (!TurnCoordinator.IsManagedBotNetId(unmanagedSet.Player.NetId)) return;
                 if (!RunManager.Instance.RewardsSetSynchronizer.IsRewardsSetCompleted(unmanagedSet)) return;
                 bool inStack = IsScreenInOverlayStack(screen);
                 bool complete = false;
@@ -1138,19 +1322,34 @@ namespace AiTeammate
         }
 
         public static void ShowCardScreenPostfix(NCardRewardSelectionScreen __result)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             if (__result != null)
             {
                 CardReward reward = null;
-                lock (CardRewardLock)
+                // #5.188 Task 3: identify the owner from the cards on screen BEFORE trusting
+                // FIFO order (async OnSelect can interleave P1/P2 enqueues).
+                int matchedOverlap = 0;
+                CardReward matched = MatchRewardToScreen(__result, out matchedOverlap);
+                if (matched != null)
                 {
-                    while (PendingCardRewards.Count > 0)
+                    reward = matched;
+                    if (!object.ReferenceEquals(matched, SelectingCard)) RemovePendingCardReward(matched);
+                    GD.Print(string.Format("[AiTeammate][Flow] p2-card-screen-attribution owner={0} overlap={1} fingerprint={2}",
+                        (matched.Player != null ? matched.Player.NetId.ToString() : "null"), matchedOverlap, FlowCoordinator.RewardFingerprint(matched)));
+                }
+                if (reward == null)
+                {
+                    lock (CardRewardLock)
                     {
-                        var candidate = PendingCardRewards.Dequeue();
-                        if (candidate != null && !ResolvedRewards.Contains(candidate))
+                        while (PendingCardRewards.Count > 0)
                         {
-                            reward = candidate;
-                            break;
+                            var candidate = PendingCardRewards.Dequeue();
+                            if (candidate != null && !ResolvedRewards.Contains(candidate))
+                            {
+                                reward = candidate;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1177,7 +1376,8 @@ namespace AiTeammate
         }
 
         public static void OptionSelectedPostfix(NCardRewardSelectionScreen __instance, Task<int?> __result)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+
             CardReward reward;
             if (!CardScreens.TryGetValue(__instance, out reward))
             {
@@ -1198,7 +1398,7 @@ namespace AiTeammate
 
             if (reward == null || reward.Player == null) return;
             ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-            if (p2Id == 0 || reward.Player.NetId != p2Id)
+            if (!TurnCoordinator.IsManagedBotNetId(reward.Player.NetId))
             {
                 // P1's CardReward: MUST be chosen manually by human player!
                 return;
@@ -1253,6 +1453,25 @@ namespace AiTeammate
                     CardModel card;
                     int index;
                     FlowCoordinator.EvaluateCardReward(reward.Player, options, out id, out card, out source, out index, out error, out scores);
+                    if (source == "skip" || (index < 0 && card == null && source != "circuit-open"))
+                    {
+                        // #5.136 / #5.248: explicit skip decision - release only this card, keep the set intact.
+                        bool refusedMismatch = false;
+                        if (SkipP2CardRewardSingle(screen, reward, source, out refusedMismatch)) return;
+                        if (refusedMismatch)
+                        {
+                            // We were handed a screen that offers other cards (P1's live selection
+                            // on 22-11). Wait a beat for our own screen instead of tearing it down.
+                            if (attempt < 3)
+                            {
+                                await Task.Delay(150);
+                                continue;
+                            }
+                            ReleaseP2CardRewardBackendOnly(reward, source);
+                            return;
+                        }
+                        throw new InvalidOperationException("Card skip could not be released safely");
+                    }
                     if (source == "circuit-open" || index < 0 || index >= options.Count || card == null)
                     {
                         throw new InvalidOperationException("Card decision unavailable: " + source);
@@ -1269,6 +1488,25 @@ namespace AiTeammate
 
                     CardDecisions[reward] = "pick=" + index + " reason=" + source + " scores=" + scores + " card=" + id;
                     GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-submit owner=P2 pick={0} card={1}", index, id ?? "unknown"));
+                    try
+                    {
+                        List<string> macroCands = new List<string>();
+                        for (int ci = 0; ci < options.Count; ci++)
+                        {
+                            CardModel mc = options[ci].Card;
+                            macroCands.Add(mc != null && mc.Id != null ? mc.Id.ToString() : "unknown");
+                        }
+                        string attrExtra = null;
+                        try
+                        {
+                            attrExtra = (source == "alphadefect_onnx")
+                                ? AlphaDefectMacroEngine.GetLastAttributionJson(reward != null ? reward.Player : null)
+                                : DeckSynergyEvaluator.GetLastDraftAttributionJson(reward != null ? reward.Player : null);
+                        }
+                        catch { }
+                        MacroTraceRecorder.RecordDecision("P2", "card_reward", macroCands, id ?? "unknown", source ?? "core", attrExtra);
+                    }
+                    catch { }
 
                     Player p2 = reward.Player;
                     Player p1 = FlowCoordinator.GetPlayer1();
@@ -1319,6 +1557,168 @@ namespace AiTeammate
                         return;
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// #5.136: release exactly ONE P2 CardReward as skipped.
+        /// The native screen's own _skipButton is preferred (it completes the screen's
+        /// _completionSource and calls CardReward.OnSkipped internally). Only when the button is
+        /// unavailable do we mirror that flow by hand. SkipRewardsSet is NEVER called here: doing so
+        /// would wipe every still-unclaimed gold/relic reward that shares the same RewardsSet.
+        /// </summary>
+        public static bool SkipP2CardRewardSingle(NCardRewardSelectionScreen screen, CardReward reward, string source)
+        {
+            bool refusedMismatch;
+            return SkipP2CardRewardSingle(screen, reward, source, out refusedMismatch);
+        }
+
+        /// <summary>
+        /// #5.188 Task 3: <paramref name="refusedMismatch"/> tells the caller the release was refused
+        /// because the screen/reward pair did not belong together - a "wait for the right screen"
+        /// condition, not a hard failure.
+        /// </summary>
+        public static bool SkipP2CardRewardSingle(NCardRewardSelectionScreen screen, CardReward reward, string source, out bool refusedMismatch)
+        {
+            refusedMismatch = false;
+            if (reward == null) return false;
+            try
+            {
+                // #5.188 Task 3: never release a screen that is not provably this reward's.
+                // Removing P1's live selection screen cancels its `OptionSelected` await
+                // (NCardRewardSelectionScreen._ExitTree -> SetException(TaskCanceledException)).
+                ulong p2NetGuard = TurnCoordinator.GetPlayer2NetId();
+                ulong rewardOwnerGuard = 0;
+                bool ownerKnownGuard = false;
+                try
+                {
+                    ownerKnownGuard = reward.Player != null;
+                    if (ownerKnownGuard) rewardOwnerGuard = reward.Player.NetId;
+                }
+                catch { ownerKnownGuard = false; }
+                int screenOverlapGuard = 0;
+                bool screenVerifiedGuard = screen == null || !GodotObject.IsInstanceValid(screen)
+                    || ScreenBelongsToReward(screen, reward, out screenOverlapGuard);
+                if (CardSkipPolicy.ShouldRefuseSkip(p2NetGuard, rewardOwnerGuard, ownerKnownGuard, screenVerifiedGuard))
+                {
+                    string why = (p2NetGuard == 0 || !ownerKnownGuard || rewardOwnerGuard != p2NetGuard)
+                        ? "owner-mismatch" : "screen-mismatch";
+                    string ownerDesc = ownerKnownGuard ? rewardOwnerGuard.ToString() : "null";
+                    GD.Print("[AiTeammate][Flow] p2-card-skip-refused reason=" + why
+                        + " rewardOwner=" + ownerDesc + " p2=" + p2NetGuard
+                        + " overlap=" + screenOverlapGuard + " type=" + reward.GetType().Name
+                        + " p1Pending=" + (FlowCoordinator.IsP1CardSelectionPending() ? "1" : "0"));
+                    refusedMismatch = string.Equals(why, "screen-mismatch", StringComparison.Ordinal);
+                    return false;
+                }
+                CardDecisions[reward] = "skip reason=" + (source ?? "skip");
+                try { Decided.Add(reward); } catch { }
+                try { ResolvedRewards.Add(reward); } catch { }
+
+                string reason = "local-skip";
+                bool nativeReleased = false;
+                object skipBtn = null;
+                try
+                {
+                    if (screen != null && GodotObject.IsInstanceValid(screen))
+                    {
+                        FieldInfo fSkip = AccessTools.Field(typeof(NCardRewardSelectionScreen), "_skipButton")
+                            ?? AccessTools.Field(typeof(NCardRewardSelectionScreen), "_skip")
+                            ?? AccessTools.Field(typeof(NCardRewardSelectionScreen), "_skipCardButton");
+                        skipBtn = fSkip != null ? fSkip.GetValue(screen) : null;
+                        if (skipBtn != null)
+                        {
+                            MethodInfo mRel = AccessTools.Method(skipBtn.GetType(), "OnRelease");
+                            if (mRel != null)
+                            {
+                                mRel.Invoke(skipBtn, null);
+                                nativeReleased = true;
+                                reason = "native-skip-button";
+                            }
+                        }
+                    }
+                }
+                catch (Exception exBtn)
+                {
+                    reason = "skip-button-error:" + exBtn.Message;
+                }
+
+                if (!nativeReleased)
+                {
+                    try { reward.OnSkipped(); } catch { }
+                    if (screen != null && GodotObject.IsInstanceValid(screen))
+                    {
+                        FieldInfo fComp = AccessTools.Field(typeof(NCardRewardSelectionScreen), "_completionSource");
+                        var cs = fComp != null ? fComp.GetValue(screen) : null;
+                        if (cs != null)
+                        {
+                            MethodInfo trySet = AccessTools.Method(cs.GetType(), "TrySetResult");
+                            if (trySet != null) trySet.Invoke(cs, new object[] { null });
+                        }
+                        var overlay = NOverlayStack.Instance;
+                        if (overlay != null && GodotObject.IsInstanceValid(overlay)) overlay.Remove(screen);
+                    }
+                }
+
+                FlowCoordinator.MarkRewardBackendConfirmed(reward, "P2-skip");
+
+                List<string> cands = new List<string>();
+                try
+                {
+                    FieldInfo fOpts = AccessTools.Field(typeof(NCardRewardSelectionScreen), "_options");
+                    var opts = fOpts != null ? fOpts.GetValue(screen) as IReadOnlyList<CardCreationResult> : null;
+                    if (opts != null)
+                    {
+                        for (int i = 0; i < opts.Count; i++)
+                        {
+                            CardModel mc = opts[i].Card;
+                            cands.Add(mc != null && mc.Id != null ? mc.Id.ToString() : "unknown");
+                        }
+                    }
+                }
+                catch { }
+                try
+                {
+                    string attrExtra = (source == "alphadefect_onnx")
+                        ? AlphaDefectMacroEngine.GetLastAttributionJson(reward != null ? reward.Player : null)
+                        : DeckSynergyEvaluator.GetLastDraftAttributionJson(reward != null ? reward.Player : null);
+                    MacroTraceRecorder.RecordDecision("P2", "card_reward", cands, "SKIP", source ?? "skip", attrExtra);
+                }
+                catch { }
+
+                GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-skip owner=P2 reward={0} reason={1} setPreserved=true",
+                    reward.GetType().Name, reason));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr("[AiTeammate][Flow] p2-card-choice-skip-failed owner=P2 error=" + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// #5.188 Task 3: last-resort release for a P2 card reward whose own screen never showed up.
+        /// Completes the reward in the backend (OnSkipped + confirm) WITHOUT touching the overlay
+        /// stack, so a foreign (P1) selection screen is never torn down and the rewards set can
+        /// still complete. This replaces the previous "remove whatever screen we were given" path.
+        /// </summary>
+        public static void ReleaseP2CardRewardBackendOnly(CardReward reward, string source)
+        {
+            if (reward == null) return;
+            try
+            {
+                CardDecisions[reward] = "skip reason=backend-only-" + (source ?? "skip");
+                try { Decided.Add(reward); } catch { }
+                try { ResolvedRewards.Add(reward); } catch { }
+                try { reward.OnSkipped(); } catch (Exception exSkip) { GD.PrintErr("[AiTeammate][Flow] p2-card-skip-backend-only onskipped-failed: " + exSkip.Message); }
+                try { FlowCoordinator.MarkRewardBackendConfirmed(reward, "P2-skip-backend-only"); } catch { }
+                GD.Print("[AiTeammate][Flow] p2-card-skip-backend-only owner=P2 source=" + (source ?? "skip")
+                    + " reason=no-own-screen setPreserved=true");
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr("[AiTeammate][Flow] p2-card-skip-backend-only failed: " + ex.Message);
             }
         }
 
@@ -1396,11 +1796,36 @@ namespace AiTeammate
                 if (options == null || options.Count == 0) throw new InvalidOperationException("Native card reward options empty");
                 string id, source, error, scores; CardModel card; int index;
                 FlowCoordinator.EvaluateCardReward(reward.Player, options, out id, out card, out source, out index, out error, out scores);
+                if (source == "skip" || (index < 0 && card == null && source != "circuit-open"))
+                {
+                    // #5.136 / #5.248: explicit skip decision - release only this card, keep the set intact.
+                    if (SkipP2CardRewardSingle(screen, reward, source)) return;
+                    throw new InvalidOperationException("Card skip could not be released safely");
+                }
                 if (source == "circuit-open" || index < 0 || index >= options.Count || card == null) throw new InvalidOperationException("Card decision unavailable: " + source);
                 var holder = screen.GetCardHolder(card);
                 if (holder == null) throw new InvalidOperationException("Selected native card holder missing");
                 CardDecisions[reward] = "pick=" + index + " reason=" + source + " scores=" + scores + " card=" + id;
                 GD.Print("[AiTeammate][Flow] p2-card-choice-submit owner=P2 " + CardDecisions[reward] + " native=true");
+                try
+                {
+                    List<string> macroCands = new List<string>();
+                    for (int ci = 0; ci < options.Count; ci++)
+                    {
+                        CardModel mc = options[ci].Card;
+                        macroCands.Add(mc != null && mc.Id != null ? mc.Id.ToString() : "unknown");
+                    }
+                    string attrExtra = null;
+                    try
+                    {
+                        attrExtra = (source == "alphadefect_onnx")
+                            ? AlphaDefectMacroEngine.GetLastAttributionJson(reward != null ? reward.Player : null)
+                            : DeckSynergyEvaluator.GetLastDraftAttributionJson(reward != null ? reward.Player : null);
+                    }
+                    catch { }
+                    MacroTraceRecorder.RecordDecision("P2", "card_reward", macroCands, id ?? "unknown", source ?? "core", attrExtra);
+                }
+                catch { }
 
                 Player p2 = reward.Player;
                 Player p1 = FlowCoordinator.GetPlayer1();
@@ -1440,7 +1865,10 @@ namespace AiTeammate
                 if (retries < 3)
                 {
                     SubmittedScreens.Remove(screen);
-                    GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-retry-scheduled owner=P2 attempt={0} error={1}", retries, ex.Message));
+                    Exception retryRoot = ex;
+                    while (retryRoot.InnerException != null) retryRoot = retryRoot.InnerException;
+                    GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-retry-scheduled owner=P2 attempt={0} error={1} inner={2}: {3}",
+                        retries, ex.Message, retryRoot.GetType().Name, retryRoot.Message));
                 }
                 else
                 {
@@ -1520,7 +1948,8 @@ namespace AiTeammate
         }
 
         public static bool ProceedPrefix(NRewardsScreen __instance)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             RewardsSet set = ScreenSet(__instance);
             ulong p2Id = TurnCoordinator.GetPlayer2NetId();
             ulong p1Id = TurnCoordinator.GetPlayer1NetId();
@@ -1727,14 +2156,16 @@ namespace AiTeammate
         }
 
         public static bool DraMapProducerPrefix()
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             // AiTeammate owns the P2 follow vote in this local mode. Avoid the DRA
             // Postfix filling the vote list behind the shared vote/gate/dedup path.
             if (FlowCoordinator.GetPlayer2() != null && FlowCoordinator.AutoRouteFollowEnabled) return false;
             return !FlowCoordinator.IsRewardGateActive();
         }
         public static bool MapMoveProducerPrefix(object __instance)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (FlowCoordinator.IsRewardGateActive())
             {
                 FlowCoordinator.DeferMapMoveProducer(__instance);
@@ -1760,7 +2191,8 @@ namespace AiTeammate
         }
 
         public static bool MoveEnqueuePrefix(object __instance, object[] __args, MethodBase __originalMethod)
-        {
+        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+
             if (__args == null || __args.Length != 1 || __args[0] == null || __args[0].GetType().FullName != "MegaCrit.Sts2.Core.GameActions.MoveToMapCoordAction") return true;
             string generation = FlowCoordinator.CurrentRunGeneration();
             ResetMoveGeneration(generation);

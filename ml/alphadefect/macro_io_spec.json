@@ -1,0 +1,111 @@
+{
+  "spec_version": "1.0.0",
+  "character": "IRONCLAD",
+  "checkpoint": {
+    "filename": "ironclad_ema_v24782.pt",
+    "version": 24782,
+    "obs_format": 28,
+    "catalog_version": "v0.113.1",
+    "vocab_size": 4096,
+    "vocab_n": 2557,
+    "sha256": "78ba58312335b1a49823fdaf6aa263ee46f9dae46b5d4753bc609eb671588f20"
+  },
+  "mode": {
+    "name": "MODE_RUN_MACRO",
+    "mode_id": 1,
+    "in_combat": 0,
+    "macro_attend": false,
+    "recycle": true
+  },
+  "inputs": [
+    {
+      "name": "header",
+      "dtype": "int64",
+      "shape": [34],
+      "description": "34-element Obs header int vector (Observation.Header, protocol HEADER_INTS=34). Reads indices 0 (fmt=28), 1 (DecisionKind), 11 (in_combat=0), 16:18 (act boss1/2 vocab ids), 18:21 (normal/elite/weak-left), 21:23 (last normal/elite vocab ids), 24:26 (bosses won/left), 26:28 (combat draw flags), 28:30 (shop removals/price), 30:32 (unclaimed card rewards/next draw), 32:34 (turn stay/actual draw)."
+    },
+    {
+      "name": "tok_ints",
+      "dtype": "int64",
+      "shape": ["N_records", 5],
+      "columns": ["kind", "vocab_id", "zone", "owner_idx", "aux_id"],
+      "description": "Entity token integer columns. owner_idx is 0-based local index within tok_ints or -1 if none."
+    },
+    {
+      "name": "tok_feats",
+      "dtype": "float32",
+      "shape": ["N_records", 22],
+      "description": "Raw (un-squashed) v28 entity numeric features. Columns 20:22 (hand gold/red glow) are 0.0 out of combat. Internal graph applies features.squash(x) = sign(x)*log1p(min(|x|, 1e4)) after extracting raw gain_id = round(tok_feats[:, 15]) for OPTION tokens."
+    },
+    {
+      "name": "cand_ints",
+      "dtype": "int64",
+      "shape": ["N_candidates", 5],
+      "columns": ["action_kind", "tok_a_idx", "tok_b_idx", "vocab_id", "reserved"],
+      "description": "Candidate integer columns. tok_a_idx and tok_b_idx are 0-based local indices into tok_ints or -1 if unreferenced."
+    },
+    {
+      "name": "cand_feats",
+      "dtype": "float32",
+      "shape": ["N_candidates", 14],
+      "description": "Raw (un-squashed) v28 candidate numeric features [F0, F1, F2, SphereClears, 4:8 (Shop Member/Dig), 8:12 (combat survival=0), 12:14 (combat energy/draw=0)]. Internal graph applies features.squash(x)."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "cand_logits",
+      "dtype": "float32",
+      "shape": ["N_candidates"],
+      "description": "Unnormalized policy logits over the N_candidates choices (greedy action = argmax, or merged_argmax over equivalent candidates)."
+    },
+    {
+      "name": "state_value",
+      "dtype": "float32",
+      "shape": [1],
+      "description": "Macro value head estimate from value_mlp_m([g, priv_proj.bias])."
+    }
+  ],
+  "dynamic_axes": {
+    "tok_ints": { "0": "N_records" },
+    "tok_feats": { "0": "N_records" },
+    "cand_ints": { "0": "N_candidates" },
+    "cand_feats": { "0": "N_candidates" },
+    "cand_logits": { "0": "N_candidates" }
+  },
+  "stripped_modules": [
+    "cand_mlp (combat policy head)",
+    "value_mlp (combat scalar value head)",
+    "value_hl / value_hl_m / hl_beta (hl_beta == 0.0 in ironclad_ema_v24782.pt)",
+    "value_aux (combat_aux training head)",
+    "fh_pred / fh_res (future_head, combat-only; zeroed when macro=True)",
+    "fut_emb / fut_slot / fut_in / fut_out (future_content privileged value encoder)",
+    "priv_enc / priv_roll (privileged encounter/roll encoders; zeroed at inference)",
+    "phi_mlp (diagnostic deck_score head)",
+    "content_proj matmul replaced by pre-baked float32[4096, 256] baked_content lookup"
+  ],
+  "enums": {
+    "DecisionKind": {
+      "STUCK": 0, "COMBAT": 1, "CARD_SELECT": 2, "CARD_REWARD": 3, "BUNDLE": 4,
+      "REWARDS": 5, "EVENT": 6, "REST_SITE": 7, "SHOP": 8, "TREASURE": 9,
+      "MINIGAME": 10, "MAP": 11, "GAME_OVER": 12
+    },
+    "ActionKind": {
+      "NONE": 0, "END_TURN": 1, "PLAY_CARD": 2, "USE_POTION": 3, "DISCARD_POTION": 4,
+      "SELECT_CARD": 5, "CONFIRM_SELECTION": 6, "PICK_CARD_REWARD": 7, "CARD_REWARD_ALT": 8,
+      "PICK_BUNDLE": 9, "TAKE_REWARD": 10, "LEAVE": 11, "EVENT_OPTION": 12, "REST_OPTION": 13,
+      "BUY": 14, "MAP_MOVE": 15, "PICK_RELIC": 16, "SKIP_RELIC": 17, "MINIGAME_CELL": 18
+    },
+    "TokenKind": {
+      "PAD": 0, "GLOBAL": 1, "CREATURE": 2, "POWER": 3, "CARD": 4, "RELIC": 5,
+      "POTION": 6, "ORB": 7, "MAP_NODE": 8, "OPTION": 9, "MOVE": 10,
+      "SPHERE_CELL": 11, "SELECT_PROMPT": 12, "SELECTED_CARD": 13, "ROUTE_SUMMARY": 14,
+      "COMBAT_STAT": 15, "ENCOUNTER_POOL": 16, "FUTURE_CONTENT": 17, "ORACLE": 20
+    },
+    "Zone": {
+      "NONE": 0, "ALLY": 1, "ENEMY": 2, "HAND": 3, "DRAW": 4, "DISCARD": 5,
+      "EXHAUST": 6, "DECK": 7, "OFFER": 8, "PLAY": 9, "PACK1": 10, "PACK2": 11,
+      "UPGRADE_PREVIEW": 12, "REWARD_GROUP1": 13, "REWARD_GROUP2": 14, "REWARD_GROUP3": 15,
+      "DRAW_TOP1": 16, "DRAW_TOP2": 17, "DRAW_TOP3": 18
+    }
+  }
+}

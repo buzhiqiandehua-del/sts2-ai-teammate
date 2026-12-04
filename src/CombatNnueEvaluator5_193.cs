@@ -1,0 +1,541 @@
+// Directive #5.193 Task 1 - zero-dependency, allocation-free NNUE residual leaf evaluator.
+//
+// Network: 48 -> Linear(48->64) -> ClipReLU(0,1) -> Linear(64->32) -> ClipReLU(0,1)
+//          -> Linear(32->1) -> tanh. 5,249 parameters, exported by scripts/rl_worker/train_nnue_value.py.
+// Weights live at mods/AiTeammate/nnue_value_weights.json; a missing/corrupt/version-mismatched
+// file disables the evaluator (returns 0.0) with ONE warning. No external ML runtime is used.
+
+using System;
+using System.Globalization;
+using System.IO;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
+
+namespace AiTeammate
+{
+    public static class CombatNnueEvaluator5_193
+    {
+        public const int Version = 1;
+        public const int InputDim = 48;
+        public const int Hidden1 = 64;
+        public const int Hidden2 = 32;
+        public const int WeightCount = 5249;
+        public const double MaxResidual = 15.0;
+
+        public static readonly string[] FeatureNames = new string[]
+        {
+            "self_hp_ratio", "self_max_hp_norm", "self_block_norm", "self_energy_norm",
+            "self_str", "self_dex", "self_focus", "self_osty_hp_norm",
+            "self_osty_max_hp_norm", "self_orb_count_norm", "self_stars_norm", "self_hand_n",
+            "self_draw_n", "self_discard_n", "self_exhaust_n", "self_deck_size_norm",
+            "ally_alive", "ally_hp_ratio", "ally_block_norm", "team_hp_ratio",
+            "team_min_hp_ratio", "party_size_norm",
+            "enemies_alive_norm", "enemies_total_hp_norm", "enemy_min_hp_norm", "net_incoming_dmg_norm",
+            "raw_incoming_dmg_norm", "is_lethal_incoming", "is_lethal_available", "enemy_max_str",
+            "enemy_total_block_norm", "enemy_vuln_any", "enemy_weak_any", "enemy_poison_norm", "enemy_doom_ratio",
+            "enemy_slippery_norm", "enemy_hive_norm", "enemy_burrowed_block_norm", "enemy_skittish_any",
+            "enemy_illusion_any", "enemy_asleep_any", "enemy_hard_to_kill_any",
+            "turn_norm", "act_norm", "room_is_elite", "room_is_boss", "potions_held_norm", "sim_cards_played_norm"
+        };
+
+        static float[] _w1, _b1, _w2, _b2, _w3, _b3, _mean, _std;
+        static double _alpha = 15.0, _scale = 1.0;
+        static bool _loaded, _warned;
+        static string _loadedPath = "";
+        static long _lastProbeTick;
+        static object _loadLock = new object();
+        static long _lastWriteUtc;
+
+        [ThreadStatic] static float[] _raw;
+        [ThreadStatic] static float[] _norm;
+        [ThreadStatic] static float[] _h1;
+        [ThreadStatic] static float[] _h2;
+
+        static float[] W1 { get { if (_w1 == null) _w1 = new float[InputDim * Hidden1]; return _w1; } }
+        static float[] B1 { get { if (_b1 == null) _b1 = new float[Hidden1]; return _b1; } }
+        static float[] W2 { get { if (_w2 == null) _w2 = new float[Hidden2 * Hidden1]; return _w2; } }
+        static float[] B2 { get { if (_b2 == null) _b2 = new float[Hidden2]; return _b2; } }
+        static float[] W3 { get { if (_w3 == null) _w3 = new float[Hidden2]; return _w3; } }
+        static float[] B3 { get { if (_b3 == null) _b3 = new float[1]; return _b3; } }
+
+        static void EnsureBuffers()
+        {
+            if (_raw == null) _raw = new float[InputDim];
+            if (_norm == null) _norm = new float[InputDim];
+            if (_h1 == null) _h1 = new float[Hidden1];
+            if (_h2 == null) _h2 = new float[Hidden2];
+        }
+
+        static void Warn(string reason)
+        {
+            if (_warned) return;
+            _warned = true;
+            try { BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] disabled fail-open reason=" + reason); }
+            catch { }
+        }
+
+        /// <summary>Any rejected file disables the residual immediately; the handcrafted scorer stays intact.</summary>
+        static void Disable(string reason)
+        {
+            _loaded = false;
+            _loadedPath = "";
+            Warn(reason);
+        }
+
+        public static bool IsLoaded { get { return _loaded; } }
+        public static string LoadedPath { get { return _loadedPath; } }
+
+        /// <summary>Candidate paths: game root/mods/AiTeammate plus an explicit STS2_ROOT override.</summary>
+        public static string DefaultPath()
+        {
+            try
+            {
+                string env = Environment.GetEnvironmentVariable("AITEAMMATE_NNUE_PATH");
+                if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+                string root = Environment.GetEnvironmentVariable("STS2_ROOT");
+                if (!string.IsNullOrEmpty(root))
+                {
+                    string p = Path.Combine(root, "mods", "AiTeammate", "nnue_value_weights.json");
+                    if (File.Exists(p)) return p;
+                }
+                string bd = AppDomain.CurrentDomain.BaseDirectory;
+                string[] rel = new string[]
+                {
+                    Path.Combine("mods", "AiTeammate", "nnue_value_weights.json"),
+                    Path.Combine("..", "mods", "AiTeammate", "nnue_value_weights.json"),
+                    Path.Combine("..", "..", "mods", "AiTeammate", "nnue_value_weights.json"),
+                    Path.Combine("..", "..", "..", "mods", "AiTeammate", "nnue_value_weights.json")
+                };
+                for (int i = 0; i < rel.Length; i++)
+                {
+                    string p = Path.GetFullPath(Path.Combine(bd, rel[i]));
+                    if (File.Exists(p)) return p;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>Throttled hot-reload check; safe to call once per leaf evaluation.</summary>
+        public static void MaybeReload()
+        {
+            long now = Environment.TickCount;
+            if (now - _lastProbeTick < 2000 && _lastProbeTick != 0) return;
+            _lastProbeTick = now;
+            string p = DefaultPath();
+            if (string.IsNullOrEmpty(p)) return;
+            try
+            {
+                long w = File.GetLastWriteTimeUtc(p).Ticks;
+                if (_loaded && w == _lastWriteUtc && string.Equals(p, _loadedPath, StringComparison.OrdinalIgnoreCase)) return;
+                LoadFromPath(p, true);
+            }
+            catch { }
+        }
+
+        public static bool LoadFromPath(string path, bool force)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                if (force) Disable("missing-weights");
+                return false;
+            }
+            lock (_loadLock)
+            {
+                try
+                {
+                    long write = File.GetLastWriteTimeUtc(path).Ticks;
+                    if (!force && _loaded && write == _lastWriteUtc
+                        && string.Equals(path, _loadedPath, StringComparison.OrdinalIgnoreCase)) return true;
+                    string json = File.ReadAllText(path);
+                    int version = ReadInt(json, "nnue_version", -1);
+                    if (version != Version) { Disable("version-mismatch"); return false; }
+                    float[] mn = ReadFloatArray(json, "mean", InputDim);
+                    float[] sd = ReadFloatArray(json, "std", InputDim);
+                    if (mn == null || sd == null) { Disable("mean-std-mismatch"); return false; }
+                    float[] a1 = ReadFloatArray(json, "w1", InputDim * Hidden1);
+                    float[] c1 = ReadFloatArray(json, "b1", Hidden1);
+                    float[] a2 = ReadFloatArray(json, "w2", Hidden2 * Hidden1);
+                    float[] c2 = ReadFloatArray(json, "b2", Hidden2);
+                    float[] a3 = ReadFloatArray(json, "w3", Hidden2);
+                    float[] c3 = ReadFloatArray(json, "b3", 1);
+                    if (a1 == null || c1 == null || a2 == null || c2 == null || a3 == null || c3 == null)
+                    { Disable("weight-shape-mismatch"); return false; }
+                    for (int i = 0; i < sd.Length; i++) if (!(sd[i] > 0.0001f)) sd[i] = 1.0f;
+                    _mean = mn; _std = sd;
+                    _w1 = a1; _b1 = c1; _w2 = a2; _b2 = c2; _w3 = a3; _b3 = c3;
+                    _alpha = ReadDouble(json, "alpha", 15.0);
+                    _scale = ReadDouble(json, "scale", 1.0);
+                    _loaded = true;
+                    _loadedPath = path;
+                    _lastWriteUtc = write;
+                    try { BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] loaded " + path
+                        + " version=" + Version + " params=" + WeightCount); }
+                    catch { }
+                    return true;
+                }
+                catch (Exception ex) { Disable("json-error:" + ex.GetType().Name); return false; }
+            }
+        }
+
+        public static bool Reload()
+        {
+            string p = DefaultPath();
+            if (string.IsNullOrEmpty(p)) { Disable("missing-weights"); return false; }
+            // Non-forced: a repeated startup/settings reload with unchanged write time is a no-op.
+            return LoadFromPath(p, false);
+        }
+
+        // ------------------------------------------------------------------------------------
+        //  Minimal JSON reader - only flat numeric keys/arrays are needed; no external library.
+        // ------------------------------------------------------------------------------------
+        static int FindKey(string json, string key)
+        {
+            string needle = "\"" + key + "\"";
+            int at = json.IndexOf(needle, StringComparison.Ordinal);
+            return at < 0 ? -1 : at + needle.Length;
+        }
+
+        static int ReadInt(string json, string key, int fallback)
+        {
+            int at = FindKey(json, key);
+            if (at < 0) return fallback;
+            int c = json.IndexOf(':', at);
+            if (c < 0) return fallback;
+            int i = c + 1;
+            while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+            int j = i;
+            while (j < json.Length && (char.IsDigit(json[j]) || json[j] == '-' || json[j] == '+')) j++;
+            int v;
+            return int.TryParse(json.Substring(i, j - i), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : fallback;
+        }
+
+        static double ReadDouble(string json, string key, double fallback)
+        {
+            int at = FindKey(json, key);
+            if (at < 0) return fallback;
+            int c = json.IndexOf(':', at);
+            if (c < 0) return fallback;
+            int i = c + 1;
+            while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+            int j = i;
+            while (j < json.Length && (char.IsDigit(json[j]) || json[j] == '-' || json[j] == '+' || json[j] == '.' || json[j] == 'e' || json[j] == 'E')) j++;
+            double v;
+            return double.TryParse(json.Substring(i, j - i), NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : fallback;
+        }
+
+        static float[] ReadFloatArray(string json, string key, int expected)
+        {
+            int at = FindKey(json, key);
+            if (at < 0) return null;
+            int open = json.IndexOf('[', at);
+            if (open < 0) return null;
+            int close = json.IndexOf(']', open + 1);
+            if (close < 0) return null;
+            string body = json.Substring(open + 1, close - open - 1);
+            string[] parts = body.Split(',');
+            if (parts.Length != expected) return null;
+            float[] arr = new float[expected];
+            for (int i = 0; i < expected; i++)
+            {
+                float v;
+                if (!float.TryParse(parts[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return null;
+                if (float.IsNaN(v) || float.IsInfinity(v)) return null;
+                arr[i] = v;
+            }
+            return arr;
+        }
+
+        // ------------------------------------------------------------------------------------
+        //  Forward pass. `input` is ALREADY normalised; zero heap allocation in the hot path.
+        // ------------------------------------------------------------------------------------
+        public static bool ForwardNormalized(float[] input, out double value)
+        {
+            value = 0.0;
+            if (!_loaded || input == null || input.Length < InputDim) return false;
+            EnsureBuffers();
+            try
+            {
+                for (int o = 0; o < Hidden1; o++)
+                {
+                    float acc = B1[o];
+                    int baseAt = o * InputDim;
+                    for (int i = 0; i < InputDim; i++) acc += W1[baseAt + i] * input[i];
+                    _h1[o] = acc < 0f ? 0f : (acc > 1f ? 1f : acc);
+                }
+                for (int o = 0; o < Hidden2; o++)
+                {
+                    float acc = B2[o];
+                    int baseAt = o * Hidden1;
+                    for (int i = 0; i < Hidden1; i++) acc += W2[baseAt + i] * _h1[i];
+                    _h2[o] = acc < 0f ? 0f : (acc > 1f ? 1f : acc);
+                }
+                float last = B3[0];
+                for (int i = 0; i < Hidden2; i++) last += W3[i] * _h2[i];
+                double v = Math.Tanh((double)last);
+                if (double.IsNaN(v) || double.IsInfinity(v)) { Warn("nan-inference"); return false; }
+                value = v;
+                return true;
+            }
+            catch (Exception ex) { Warn("inference-error:" + ex.GetType().Name); return false; }
+        }
+
+        public static bool ForwardRaw(float[] raw, out double value)
+        {
+            value = 0.0;
+            if (!_loaded || raw == null || raw.Length < InputDim) return false;
+            EnsureBuffers();
+            for (int i = 0; i < InputDim; i++)
+            {
+                float x = (raw[i] - _mean[i]) / _std[i];
+                _norm[i] = x < -5f ? -5f : (x > 5f ? 5f : x);
+                if (float.IsNaN(_norm[i])) { Warn("nan-feature"); return false; }
+            }
+            return ForwardNormalized(_norm, out value);
+        }
+
+        // ------------------------------------------------------------------------------------
+        //  48-dim feature extraction (raw, unnormalised). Python trainer uses the same order.
+        // ------------------------------------------------------------------------------------
+        public static void ExtractFeatures(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim,
+            int energy, double netIncoming, double rawIncoming, bool boardCleared, bool killAvailable, float[] dst)
+        {
+            if (dst == null || dst.Length < InputDim) return;
+            for (int i = 0; i < InputDim; i++) dst[i] = 0f;
+            int party = 0, allyAlive = 0;
+            float allyHp = 0f, allyMax = 1f, allyBlock = 0f;
+            float selfHp = 0f, selfMax = 1f, selfBlock = 0f;
+            int hand = 0, draw = 0, disc = 0, exh = 0, deck = 0, potions = 0;
+            int turn = 1, played = 0;
+            try
+            {
+                if (actor != null)
+                {
+                    if (actor.Creature != null)
+                    {
+                        selfMax = Math.Max(1f, actor.Creature.MaxHp);
+                        selfHp = Math.Max(0f, actor.Creature.CurrentHp);
+                        selfBlock = Math.Max(0f, actor.Creature.Block);
+                    }
+                    if (sim != null) selfBlock += Math.Max(0, sim.SimActorBlock);
+                    if (actor.PlayerCombatState != null)
+                    {
+                        var pcs = actor.PlayerCombatState;
+                        if (pcs.Hand != null && pcs.Hand.Cards != null) hand = pcs.Hand.Cards.Count;
+                        if (pcs.DrawPile != null && pcs.DrawPile.Cards != null) draw = pcs.DrawPile.Cards.Count;
+                        if (pcs.DiscardPile != null && pcs.DiscardPile.Cards != null) disc = pcs.DiscardPile.Cards.Count;
+                        if (pcs.ExhaustPile != null && pcs.ExhaustPile.Cards != null) exh = pcs.ExhaustPile.Cards.Count;
+                        turn = Math.Max(1, pcs.TurnNumber);
+                        if (pcs.OrbQueue != null && pcs.OrbQueue.Orbs != null) dst[9] = pcs.OrbQueue.Orbs.Count;
+                    }
+                    if (actor.Deck != null && actor.Deck.Cards != null) deck = actor.Deck.Cards.Count;
+                    if (actor.PotionSlots != null) potions = actor.PotionSlots.Count;
+                    if (sim != null) played = Math.Max(0, sim.SimCardsPlayedThisTurn);
+                }
+            }
+            catch { }
+            if (cs != null && cs.Players != null)
+            {
+                party = cs.Players.Count;
+                float teamHp = 0f, teamMax = 0f, minRatio = 1f;
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player pl = cs.Players[i];
+                    if (pl == null || pl.Creature == null) continue;
+                    float mx = Math.Max(1f, pl.Creature.MaxHp);
+                    float hp = Math.Max(0f, pl.Creature.CurrentHp);
+                    teamHp += hp; teamMax += mx;
+                    if (mx > 0) minRatio = Math.Min(minRatio, hp / mx);
+                    if (object.ReferenceEquals(pl, actor)) continue;
+                    if (pl.Creature.IsAlive && hp > 0f)
+                    {
+                        allyAlive = 1;
+                        allyHp = hp; allyMax = mx;
+                        allyBlock = Math.Max(0f, pl.Creature.Block);
+                        if (sim != null)
+                        {
+                            int add = 0;
+                            if (sim.SimEnemyAddedBlock.TryGetValue(pl.Creature, out add)) allyBlock += add;
+                        }
+                    }
+                }
+                dst[19] = teamMax > 0f ? teamHp / teamMax : 0f;
+                dst[20] = minRatio;
+            }
+            float enemiesAlive = 0f, enemyHp = 0f, enemyBlock = 0f, maxStr = 0f, poison = 0f, doom = 0f, minHp = 0f;
+            int vuln = 0, weak = 0, slippery = 0, hive = 0, burrowBlock = 0, skittish = 0, illusion = 0, asleep = 0, hard = 0;
+            try
+            {
+                if (cs != null && cs.Enemies != null)
+                {
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        Creature e = cs.Enemies[i];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        enemiesAlive++;
+                        enemyHp += Math.Max(0, e.CurrentHp);
+                        if (minHp <= 0f || e.CurrentHp < minHp) minHp = Math.Max(0, e.CurrentHp);
+                        int b = Math.Max(0, e.Block);
+                        int add = 0, dealt = 0;
+                        if (sim != null)
+                        {
+                            if (sim.SimEnemyAddedBlock.TryGetValue(e, out add)) b += add;
+                            if (sim.SimExtraDamage.TryGetValue(e, out dealt)) b -= dealt;
+                        }
+                        enemyBlock += Math.Max(0, b);
+                        int str = LearnedValueStore.GetPowerAmount(e, "STRENGTH") + LearnedValueStore.GetPowerAmount(e, "STR");
+                        if (sim != null)
+                        {
+                            int sd = 0;
+                            if (sim.SimEnemyStrengthDelta.TryGetValue(e, out sd)) str += sd;
+                        }
+                        if (str > maxStr) maxStr = str;
+                        if (LearnedValueStore.HasPowerExact(e, "VULNERABLE", "VulnerablePower")) vuln = 1;
+                        if (LearnedValueStore.HasPowerExact(e, "WEAK", "WeakPower")) weak = 1;
+                        if (LearnedValueStore.HasPowerExact(e, "SKITTISH_POWER", "SkittishPower")) skittish = 1;
+                        if (LearnedValueStore.HasPowerExact(e, "ILLUSION_POWER", "IllusionPower")) illusion = 1;
+                        if (LearnedValueStore.HasPowerExact(e, "ASLEEP_POWER", "AsleepPower")) asleep = 1;
+                        if (LearnedValueStore.HasPowerExact(e, "HARD_TO_KILL_POWER", "HardToKillPower")) hard = 1;
+                        if (LearnedValueStore.HasPowerExact(e, "BURROWED_POWER", "BurrowedPower")) burrowBlock += Math.Max(0, b);
+                        slippery = Math.Max(slippery, LearnedValueStore.GetSlipperyStacks(e, sim));
+                        hive = Math.Max(hive, LearnedValueStore.GetPowerAmountExact(e, "PERSONAL_HIVE_POWER", "PersonalHivePower"));
+                        poison += Math.Max(0, LearnedValueStore.EstimatePoisonDamageNextTurn(e, sim));
+                        doom += Math.Max(0, LearnedValueStore.GetCreatureTotalDoom(e, sim));
+                    }
+                }
+            }
+            catch { }
+            int act = ReadAct();
+            float roomElite = 0f, roomBoss = 0f;
+            ReadRoomFlags(ref roomElite, ref roomBoss);
+
+            dst[0] = selfMax > 0f ? selfHp / selfMax : 0f;
+            dst[1] = selfMax / 100f;
+            dst[2] = selfBlock / 60f;
+            dst[3] = (float)Math.Max(0, energy) / 6f;
+            try
+            {
+                if (actor != null && actor.Creature != null)
+                {
+                    dst[4] = LearnedValueStore.GetPowerAmount(actor.Creature, "STRENGTH") + (sim != null ? sim.SimStrengthDelta : 0);
+                    dst[5] = LearnedValueStore.GetPowerAmount(actor.Creature, "DEXTERITY") + (sim != null ? sim.SimDexterityDelta : 0);
+                    dst[6] = LearnedValueStore.GetPowerAmount(actor.Creature, "FOCUS") + (sim != null ? sim.SimFocusDelta : 0);
+                }
+            }
+            catch { }
+            dst[7] = LearnedValueStore.GetActorOstyHp(actor, sim) / 60f;
+            dst[8] = LearnedValueStore.GetActorOstyMaxHp(actor, sim) / 60f;
+            dst[9] = dst[9] / 6f;
+            dst[10] = LearnedValueStore.GetActorAvailableStars(actor, sim) / 6f;
+            dst[11] = hand / 10f;
+            dst[12] = draw / 30f;
+            dst[13] = disc / 30f;
+            dst[14] = exh / 20f;
+            dst[15] = deck / 30f;
+            dst[16] = allyAlive;
+            dst[17] = allyAlive > 0 ? allyHp / Math.Max(1f, allyMax) : 0f;
+            dst[18] = allyBlock / 60f;
+            dst[21] = party / 2f;
+            dst[22] = enemiesAlive / 4f;
+            dst[23] = enemyHp / 200f;
+            dst[24] = minHp / 100f;
+            dst[25] = (float)Math.Max(0.0, netIncoming) / 60f;
+            dst[26] = (float)Math.Max(0.0, rawIncoming) / 60f;
+            dst[27] = (!boardCleared && netIncoming >= selfHp && selfHp > 0f) ? 1f : 0f;
+            dst[28] = killAvailable || boardCleared ? 1f : 0f;
+            dst[29] = maxStr / 20f;
+            dst[30] = enemyBlock / 80f;
+            dst[31] = vuln;
+            dst[32] = weak;
+            dst[33] = poison / 40f;
+            dst[34] = enemyHp > 0f ? doom / enemyHp : 0f;
+            dst[35] = slippery / 10f;
+            dst[36] = hive / 5f;
+            dst[37] = burrowBlock / 80f;
+            dst[38] = skittish;
+            dst[39] = illusion;
+            dst[40] = asleep;
+            dst[41] = hard;
+            dst[42] = turn / 15f;
+            dst[43] = act / 3f;
+            dst[44] = roomElite;
+            dst[45] = roomBoss;
+            dst[46] = potions / 5f;
+            dst[47] = played / 12f;
+        }
+
+        static int ReadAct()
+        {
+            try
+            {
+                object rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+                if (rs == null) return 0;
+                System.Reflection.PropertyInfo p = rs.GetType().GetProperty("Act");
+                if (p != null) return Convert.ToInt32(p.GetValue(rs, null));
+            }
+            catch { }
+            return 0;
+        }
+
+        static void ReadRoomFlags(ref float elite, ref float boss)
+        {
+            try
+            {
+                object rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+                if (rs == null) return;
+                System.Reflection.PropertyInfo rp = rs.GetType().GetProperty("CurrentRoom");
+                object room = rp != null ? rp.GetValue(rs, null) : null;
+                if (room == null) return;
+                System.Reflection.PropertyInfo tp = room.GetType().GetProperty("RoomType");
+                string s = tp != null && tp.GetValue(room, null) != null ? tp.GetValue(room, null).ToString() : "";
+                if (s.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0) elite = 1f;
+                if (s.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0) boss = 1f;
+                if (elite < 0.5f && boss < 0.5f)
+                {
+                    System.Reflection.PropertyInfo ep = room.GetType().GetProperty("Encounter");
+                    object enc = ep != null ? ep.GetValue(room, null) : null;
+                    if (enc != null)
+                    {
+                        System.Reflection.PropertyInfo etp = enc.GetType().GetProperty("RoomType");
+                        string ets = etp != null && etp.GetValue(enc, null) != null ? etp.GetValue(enc, null).ToString() : "";
+                        System.Reflection.PropertyInfo eip = enc.GetType().GetProperty("Id");
+                        string eis = eip != null && eip.GetValue(enc, null) != null ? eip.GetValue(enc, null).ToString() : "";
+                        string comb = ets + " " + eis;
+                        if (comb.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0) boss = 1f;
+                        else if (comb.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0) elite = 1f;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Safe residual for a Beam leaf. Hard survival / hard-veto lines are never overwritten.
+        /// </summary>
+        public static double TerminalResidual(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim,
+            int energy, double netIncoming, double rawIncoming, bool boardCleared, bool killAvailable, double currentScore)
+        {
+            MaybeReload();
+            if (!_loaded) return 0.0;
+            if (currentScore <= -900.0) return 0.0;   // hard "never play" verdict
+            try
+            {
+                if (!boardCleared && actor != null && actor.Creature != null && actor.Creature.CurrentHp > 0
+                    && netIncoming >= actor.Creature.CurrentHp
+                    && !LearnedValueStore.HasPowerExact(actor.Creature, "INTANGIBLE_POWER", "IntangiblePower")
+                    && (sim == null || !sim.SimActorIntangible)
+                    && LearnedValueStore.GetPowerAmountExact(actor.Creature, "BUFFER_POWER", "BufferPower") <= 0)
+                    return 0.0;                       // never soften a lethal line
+            }
+            catch { return 0.0; }
+            EnsureBuffers();
+            ExtractFeatures(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _raw);
+            double v;
+            if (!ForwardRaw(_raw, out v)) return 0.0;
+            double r = _alpha * _scale * v;
+            if (double.IsNaN(r) || double.IsInfinity(r)) { Warn("nan-residual"); return 0.0; }
+            return Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+        }
+    }
+}

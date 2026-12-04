@@ -1,35 +1,54 @@
-# game files (copyrighted)
+# Game files & third-party DLLs (copyrighted / external)
 *.exe
 *.pck
 sts2.dll
+SpireStrategist.dll
+CombatSolver.dll
+STS2-RitsuLib.dll
+0Harmony.dll
 data_sts2_windows_x86_64/
 fmod*.dll
 libGodot*.dll
 libspine*.dll
 libsentry*.dll
 crashpad*
-# other people's mods
 CombatSolver*/
 SpireStrategist*/
 STS2-RitsuLib*/
-*.zip
-# build output / temp
+
+# ML weights & ONNX artifacts (download via GitHub Releases)
+*.onnx
+*.pt
+*.pth
+*.ckpt
+
+# Build output, packaged releases, & IDE temp files
+mod/AiTeammate.dll
+mod/onnxruntime*.dll
+mod/Microsoft.ML.OnnxRuntime.dll
 *.dll
-!mod/AiTeammate.dll
+dist/
+scratch/
+logs/
+bin/
+obj/
+*.user
+*.suo
 *.bak
 *.bak*
 *.il
-*.pyc
-__pycache__/
-bin/
-obj/
-.vs/
 **/decomp/
 *-backup-*/
 reward-probe-backups/
 test-profiles/
 reward-test-*/
-# saves / logs / personal
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Saves, logs, & personal
 *.save
 *.log
 *.png
@@ -40,4 +59,22 @@ reward-test-*/
 .gemini/
 push.bat
 
-scratch/
+# Internal dev reports & one-off probe/verify scripts
+REPORT-*.md
+docs/REPORT-*.md
+docs/HANDOFF.md
+src/_*.cs
+src/check_*.cs
+src/Test*.cs
+src/test_*.cs
+src/verify_*.cs
+src/Inspect*.cs
+src/cecil_inspect.cs
+src/decompile_*.cs
+src/disasm*.cs
+src/dra_patches.cs
+src/jit_checker.cs
+src/list_*.cs
+src/print_enum.cs
+src/scan_*.cs
+src/ResolveTokens.cs
