@@ -5780,22 +5780,36 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// #5.226 Task 4: Effective Beam expansion budget.
-        /// In 3P/4P rendered play with HighPerformanceCombatAi=false (流畅模式), tightens node and
-        /// beam width limits by 40% (4000 -> 2400, 28 -> 17).
+        /// #5.226 / #5.262b: Effective Beam expansion budget.
+        /// In rendered play with HighPerformanceCombatAi=false (流畅模式), tightens node and
+        /// beam width limits across ALL party sizes (2P/3P/4P: 4000 -> 600, 28 -> 10).
+        /// High Performance and Headless modes keep 4000 / 28 unchanged.
         /// </summary>
         public static void GetEffectiveBeamBudget(CombatState cs, out int maxNodes, out int maxBeamWidth)
         {
             maxNodes = 4000;
             maxBeamWidth = 28;
-            int playerCount = (cs != null && cs.Players != null) ? cs.Players.Count : 0;
             if (!FlowCoordinator.IsHighPerformanceCombatAiEffective()
-                && !HeadlessClimbRuntime.IsHeadlessActive
-                && playerCount >= 3)
+                && !HeadlessClimbRuntime.IsHeadlessActive)
             {
-                maxNodes = 2400;
-                maxBeamWidth = 17;
+                maxNodes = 600;
+                maxBeamWidth = 10;
             }
+        }
+
+        /// <summary>
+        /// #5.262b: Wall-clock cap (ms) for Beam expansion in rendered Smooth Mode.
+        /// Returns 25.0 ms when rendered Smooth Mode is active across 2P/3P/4P;
+        /// returns 0.0 (uncapped by Smooth-Mode budget) in High Performance or Headless mode.
+        /// </summary>
+        public static double GetEffectiveBeamTimeBudgetMs()
+        {
+            if (!FlowCoordinator.IsHighPerformanceCombatAiEffective()
+                && !HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                return 25.0;
+            }
+            return 0.0;
         }
 
         /// <summary>
@@ -6471,15 +6485,23 @@ namespace AiTeammate
                 int nodesEvaluated = 1;
                 int maxBeamNodes, maxBeamWidth;
                 GetEffectiveBeamBudget(cs, out maxBeamNodes, out maxBeamWidth);
+                double smoothTimeBudgetMs = GetEffectiveBeamTimeBudgetMs();
+                bool beamTimeBudgetHit = false;
                 int maxDepth = Math.Min(10, p2.PlayerCombatState.Hand.Cards.Count + (p2.PotionSlots != null ? p2.PotionSlots.Count : 0));
                 for (int depth = 0; depth < maxDepth; depth++)
                 {
-                    if (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes) break;
+                    if (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit) break;
+                    if (smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs) break;
                     var nextBeam = new List<BeamNode>();
                     for (int bi = 0; bi < beam.Count; bi++)
                     {
                         BeamNode node = beam[bi];
-                        if (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes) break;
+                        if (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit) break;
+                        if (smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                        {
+                            beamTimeBudgetHit = true;
+                            break;
+                        }
                         var cands = ExpandCandidates(cs, p2, node.Sim, node.Used, node.UsedPotionSlots, node.Steps.Count);
                         if (cands.Count == 0)
                         {
@@ -6685,9 +6707,14 @@ namespace AiTeammate
                                 bestCompleteTerminal = termChild;
                                 bestComplete = child;
                             }
+                            if (smoothTimeBudgetMs > 0.0 && (nodesEvaluated & 31) == 0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                            {
+                                beamTimeBudgetHit = true;
+                                break;
+                            }
                         }
                     }
-                    if (nextBeam.Count == 0) break;
+                    if (beamTimeBudgetHit || nextBeam.Count == 0) break;
                     nextBeam.Sort(delegate(BeamNode a, BeamNode b)
                     {
                         return EvaluateTerminalBeamScore(cs, p2, startEnergy, b)

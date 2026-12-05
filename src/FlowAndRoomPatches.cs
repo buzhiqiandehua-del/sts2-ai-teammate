@@ -2230,7 +2230,27 @@ namespace AiTeammate
 			return RewardScreenWaiters[screen].Task;
 		}
 
-		private static void ResetAbandonedRewardTransaction()
+		public static void ForceResetAbandonedRewardTransactionForReload()
+		{
+			RewardTransactionGeneration = null;
+			RewardBatchActive = false;
+			RewardGateActive = false;
+			RewardGateBackendCompleted = false;
+			RewardGateScreen = null;
+			RewardGateSet = null;
+			RewardGateExitReplay = false;
+			try
+			{
+				if (RewardGateReadyWaiter != null)
+				{
+					RewardGateReadyWaiter.TrySetResult(false);
+					RewardGateReadyWaiter = null;
+				}
+			}
+			catch { }
+		}
+
+		public static void ResetAbandonedRewardTransaction()
 		{
 			if (RewardTransactionGeneration == null || RewardTransactionGeneration == CurrentRunGeneration())
 			{
@@ -4619,18 +4639,29 @@ namespace AiTeammate
 			}
 			source = "fallback";
 			IRunState runState2 = GetRunState();
-			double[] staticBases, centeredNn, rawDs, rawCa;
-			double[] fallbackScores = RelicSemanticRegistry.ScoreRelicScreenCandidates(
-				relics, p2, runState2, "treasure", false,
-				out staticBases, out centeredNn, out rawDs, out rawCa);
-			int num5 = FlowPatches.TreasureVoteRetryPolicy5_237.PickPreferredRelicIndexExcludingTaken(fallbackScores, takenIndices);
-			double num4 = (num5 >= 0 && num5 < fallbackScores.Length) ? fallbackScores[num5] : 0.0;
-			relicModel = (num5 >= 0 && num5 < relics.Count) ? relics[num5] : null;
-			chosenIndex = ((relicModel != null && num5 >= 0) ? num5 : 0);
-			pickId = ((relicModel != null) ? relicModel.Id.ToString() : ((relics.Count > 0 && relics[0] != null) ? relics[0].Id.ToString() : "fallback-0"));
+			double[] staticBases = null, centeredNn = null, rawDs = null, rawCa = null;
+			double[] fallbackScores = null;
+			int num5 = -1;
 			try
 			{
-				if (num5 >= 0 && num5 < staticBases.Length)
+				fallbackScores = RelicSemanticRegistry.ScoreRelicScreenCandidates(
+					relics, p2, runState2, "treasure", false,
+					out staticBases, out centeredNn, out rawDs, out rawCa);
+				num5 = FlowPatches.TreasureVoteRetryPolicy5_237.PickPreferredRelicIndexExcludingTaken(fallbackScores, takenIndices);
+			}
+			catch (Exception fbEx)
+			{
+				GD.PrintErr("[AiTeammate][Flow] EvaluateRelicSelection fallback error: " + fbEx.Message);
+				num5 = FlowPatches.TreasureVoteRetryPolicy5_237.SelectFirstUnclaimedRelicIndex(relics != null ? relics.Count : 0, takenIndices);
+				fallbackScores = null;
+			}
+			double num4 = (fallbackScores != null && num5 >= 0 && num5 < fallbackScores.Length) ? fallbackScores[num5] : 0.0;
+			relicModel = (relics != null && num5 >= 0 && num5 < relics.Count) ? relics[num5] : null;
+			chosenIndex = ((relicModel != null && num5 >= 0) ? num5 : 0);
+			pickId = ((relicModel != null && relicModel.Id != null) ? relicModel.Id.ToString() : ((relics != null && relics.Count > 0 && relics[0] != null && relics[0].Id != null) ? relics[0].Id.ToString() : "fallback-0"));
+			try
+			{
+				if (staticBases != null && centeredNn != null && rawDs != null && rawCa != null && num5 >= 0 && num5 < staticBases.Length)
 				{
 					RelicSemanticRegistry.SetLastRelicAttribution(
 						staticBases[num5], centeredNn[num5], rawDs[num5], rawCa[num5], num4);
@@ -9610,6 +9641,13 @@ namespace AiTeammate
 			ResolvedTimestamps.Clear();
 			LogLines.Clear();
 		}
+
+		public static void ResetAll()
+		{
+			OfferCounts.Clear();
+			OpenCircuits.Clear();
+			ResolvedTimestamps.Clear();
+		}
 	}
 
 	public static class FlowPatches
@@ -9629,6 +9667,7 @@ namespace AiTeammate
 				if (!ObserverMode.IsObserverOnlyActive())
 				{
 					TurnCoordinator.ResetRunStartIdentityToP1("run-manager-launch");
+					try { ReloadGenerationWatchdog5_262.TickObserveLive(); } catch { }
 				}
 			}
 		}
@@ -10364,13 +10403,31 @@ namespace AiTeammate
 	{
 		public const double VoteRetryCooldownSeconds = 1.5;
 		public const double RenderedPollIntervalSeconds = 0.5;
-		public const int MaxAttemptsPerFloor = 8;
+		public const int DirectPickEscalationAttemptThreshold = 3;
 
 		private static readonly object _sync = new object();
 		private static int _lastFloor = -1;
 		private static readonly HashSet<ulong> _confirmedBots = new HashSet<ulong>();
 		private static readonly Dictionary<ulong, double> _lastAttemptSec = new Dictionary<ulong, double>();
 		private static readonly Dictionary<ulong, int> _attemptCount = new Dictionary<ulong, int>();
+
+		public static bool ShouldEscalateToDirectPick(int attemptNumber)
+		{
+			return attemptNumber >= DirectPickEscalationAttemptThreshold;
+		}
+
+		public static int SelectFirstUnclaimedRelicIndex(int relicCount, ICollection<int> takenIndices)
+		{
+			if (relicCount <= 0) return 0;
+			if (takenIndices != null)
+			{
+				for (int i = 0; i < relicCount; i++)
+				{
+					if (!takenIndices.Contains(i)) return i;
+				}
+			}
+			return 0;
+		}
 
 		public static void Reset()
 		{
@@ -10420,10 +10477,6 @@ namespace AiTeammate
 				_confirmedBots.Remove(botNetId);
 				int prevCount = 0;
 				_attemptCount.TryGetValue(botNetId, out prevCount);
-				if (prevCount >= MaxAttemptsPerFloor)
-				{
-					return false;
-				}
 				double lastSec;
 				if (prevCount > 0 && _lastAttemptSec.TryGetValue(botNetId, out lastSec) && (nowSec - lastSec) < VoteRetryCooldownSeconds)
 				{
@@ -10476,6 +10529,12 @@ namespace AiTeammate
 			private static int _lastHandledTreasureFloor = -1;
 
 			private static readonly HashSet<ulong> _pickedBotsThisRoom = new HashSet<ulong>();
+
+			public static void Reset()
+			{
+				_lastHandledTreasureFloor = -1;
+				_pickedBotsThisRoom.Clear();
+			}
 
 			public static void CheckAndPickP2TreasureRelic(object __instance, Player triggerPlayer)
 			{
@@ -10599,6 +10658,7 @@ namespace AiTeammate
 					}
 					string text = string.Join(",", list.ToArray());
 					double nowSec = Time.GetTicksMsec() / 1000.0;
+					bool emittedVoteThisTick = false;
 					for (int j = 0; j < managedBotPlayers.Count; j++)
 					{
 						Player player2 = managedBotPlayers[j];
@@ -10606,61 +10666,73 @@ namespace AiTeammate
 						{
 							continue;
 						}
-						bool voteReceived = false;
-						if (methodInfo != null)
+						try
 						{
-							object obj2 = methodInfo.Invoke(__instance, new object[1] { player2 });
-							if (obj2 != null)
+							bool voteReceived = false;
+							if (methodInfo != null)
 							{
-								FieldInfo fieldInfo3 = AccessTools.Field(obj2.GetType(), "voteReceived");
-								if (fieldInfo3 != null && (bool)fieldInfo3.GetValue(obj2))
+								object obj2 = methodInfo.Invoke(__instance, new object[1] { player2 });
+								if (obj2 != null)
 								{
-									voteReceived = true;
+									FieldInfo fieldInfo3 = AccessTools.Field(obj2.GetType(), "voteReceived");
+									if (fieldInfo3 != null && (bool)fieldInfo3.GetValue(obj2))
+									{
+										voteReceived = true;
+									}
 								}
 							}
+							if (voteReceived)
+							{
+								_pickedBotsThisRoom.Add(player2.NetId);
+								continue;
+							}
+							_pickedBotsThisRoom.Remove(player2.NetId);
+							if (emittedVoteThisTick)
+							{
+								continue;
+							}
+							int attemptNumber;
+							if (!TreasureVoteRetryPolicy5_237.ShouldAttemptVote(player2.NetId, num, false, nowSec, out attemptNumber))
+							{
+								continue;
+							}
+							string fingerprint = text + ":p" + player2.NetId + ":r" + attemptNumber;
+							if (attemptNumber <= 1 && !AutopilotFuse.TryBeginOffer("relic", fingerprint))
+							{
+								GD.Print("[AiTeammate][Flow] treasure relic circuit-open for P" + player2.NetId + ": skipping auto-pick");
+								continue;
+							}
+							GD.Print(string.Format("[AiTeammate][Flow] probe: TreasureRoomRelicSynchronizer votes={0} player={1} attempt={2} taken={3}", readOnlyList.Count, player2.NetId, attemptNumber, takenIndices.Count));
+							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=B owner=P{0} count={1} relics={2}", player2.NetId, readOnlyList.Count, text));
+							string pickId;
+							string source;
+							int chosenIndex;
+							string coreError;
+							string scoresStr;
+							RelicModel relicModel = FlowCoordinator.EvaluateRelicSelection(player2, readOnlyList, takenIndices, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+							int num2 = chosenIndex;
+							takenIndices.Add(num2);
+							if (attemptNumber <= 1)
+							{
+								AutopilotFuse.MarkResolved("relic", fingerprint);
+							}
+							if (source == "core")
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason=core scores={3} relic={4}", player2.NetId, pickId, num2, scoresStr ?? "none", pickId));
+							}
+							else
+							{
+								string text2 = "core-error:" + (coreError ?? "unknown") + " fallback=relic-score-highest";
+								GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason={3} scores=none relic={4}", player2.NetId, pickId, num2, text2, pickId));
+							}
+							string arg = LocalDuoHost.EnqueueP2RelicVote(player2, num2, __instance, attemptNumber);
+							GD.Print(string.Format("[AiTeammate][Flow] p2-relic-vote-enqueued path=B owner=P{0} mode={1} idx={2} attempt={3}", player2.NetId, arg, num2, attemptNumber));
+							emittedVoteThisTick = true;
 						}
-						if (voteReceived)
+						catch (Exception botEx)
 						{
-							_pickedBotsThisRoom.Add(player2.NetId);
-							continue;
+							GD.PrintErr("[AiTeammate][Flow] treasure relic per-bot P" + player2.NetId + " exception: " + botEx);
 						}
-						_pickedBotsThisRoom.Remove(player2.NetId);
-						int attemptNumber;
-						if (!TreasureVoteRetryPolicy5_237.ShouldAttemptVote(player2.NetId, num, false, nowSec, out attemptNumber))
-						{
-							continue;
-						}
-						string fingerprint = text + ":p" + player2.NetId + ":r" + attemptNumber;
-						if (attemptNumber <= 1 && !AutopilotFuse.TryBeginOffer("relic", fingerprint))
-						{
-							GD.Print("[AiTeammate][Flow] treasure relic circuit-open for P" + player2.NetId + ": skipping auto-pick");
-							continue;
-						}
-						GD.Print(string.Format("[AiTeammate][Flow] probe: TreasureRoomRelicSynchronizer votes={0} player={1} attempt={2} taken={3}", readOnlyList.Count, player2.NetId, attemptNumber, takenIndices.Count));
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=B owner=P{0} count={1} relics={2}", player2.NetId, readOnlyList.Count, text));
-						string pickId;
-						string source;
-						int chosenIndex;
-						string coreError;
-						string scoresStr;
-						RelicModel relicModel = FlowCoordinator.EvaluateRelicSelection(player2, readOnlyList, takenIndices, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
-						int num2 = chosenIndex;
-						takenIndices.Add(num2);
-						if (attemptNumber <= 1)
-						{
-							AutopilotFuse.MarkResolved("relic", fingerprint);
-						}
-						if (source == "core")
-						{
-							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason=core scores={3} relic={4}", player2.NetId, pickId, num2, scoresStr ?? "none", pickId));
-						}
-						else
-						{
-							string text2 = "core-error:" + (coreError ?? "unknown") + " fallback=relic-score-highest";
-							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason={3} scores=none relic={4}", player2.NetId, pickId, num2, text2, pickId));
-						}
-						string arg = LocalDuoHost.EnqueueP2RelicVote(player2, num2, __instance);
-						GD.Print(string.Format("[AiTeammate][Flow] p2-relic-vote-enqueued path=B owner=P{0} mode={1} idx={2} attempt={3}", player2.NetId, arg, num2, attemptNumber));
 					}
 				}
 				catch (Exception ex)

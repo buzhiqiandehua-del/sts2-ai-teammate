@@ -1021,6 +1021,24 @@ namespace AiTeammate
             AppendEvent(sb.ToString());
         }
 
+        public static void AbortActiveTraceForReload()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    _isRecording = false;
+                    _disabledThisBattle = false;
+                    _buffer.Length = 0;
+                    _eventCount = 0;
+                    _cardsPlayedThisTurnByActor.Clear();
+                    BattleTraceCardPlayPatch.ClearPending();
+                    BattleTracePotionPatch.ClearPending();
+                }
+                catch { }
+            }
+        }
+
         public static void EndBattle(string defaultResult, CombatState state)
         {
             try { TurnCoordinator.ResetHoldKillForCombatEnd("end-battle:" + (defaultResult ?? "unknown")); } catch { }

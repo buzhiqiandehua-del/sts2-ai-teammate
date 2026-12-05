@@ -808,6 +808,7 @@ namespace AiTeammate
 
         public static void Tick()
         {
+            try { ReloadGenerationWatchdog5_262.TickObserveLive(); } catch { }
             try { SimWorkerServer.ProcessMainThreadQueue(); } catch { }
             // #5.187: headless batch supervisor (stall watchdog + run budget + clean exit).
             // No-op unless HeadlessClimbRuntime.IsHeadlessActive, so rendered play is untouched.
@@ -1002,24 +1003,80 @@ namespace AiTeammate
 
         public static string EnqueueP2RelicVote(Player p2Treas, int chosenIdx2, object treasSync)
         {
+            return EnqueueP2RelicVote(p2Treas, chosenIdx2, treasSync, 1);
+        }
+
+        public static string EnqueueP2RelicVote(Player p2Treas, int chosenIdx2, object treasSync, int attemptNumber)
+        {
             if (p2Treas == null) return "null-player";
+            int roundIndex = 0;
+            if (treasSync != null)
+            {
+                try
+                {
+                    FieldInfo fRound = AccessTools.Field(treasSync.GetType(), "_currentRound");
+                    if (fRound != null)
+                    {
+                        object rObj = fRound.GetValue(treasSync);
+                        if (rObj is int) roundIndex = (int)rObj;
+                    }
+                }
+                catch { }
+            }
             ulong? prevNetId2 = LocalContext.NetId;
             try
             {
                 if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2Treas.NetId; }
+
+                // Escalate at attempt >= 3 when ActionQueueSynchronizer silently dropped earlier attempts
+                if (FlowPatches.TreasureVoteRetryPolicy5_237.ShouldEscalateToDirectPick(attemptNumber) && treasSync != null)
+                {
+                    try
+                    {
+                        MethodInfo mPickLocally = AccessTools.Method(treasSync.GetType(), "PickRelicLocally", new Type[] { typeof(Nullable<int>) });
+                        if (mPickLocally != null)
+                        {
+                            mPickLocally.Invoke(treasSync, new object[] { (int?)chosenIdx2 });
+                            MethodInfo mVoteCheck = AccessTools.Method(treasSync.GetType(), "GetPlayerVote", new Type[] { typeof(Player) });
+                            bool received = false;
+                            if (mVoteCheck != null)
+                            {
+                                object vObj = mVoteCheck.Invoke(treasSync, new object[] { p2Treas });
+                                if (vObj != null)
+                                {
+                                    FieldInfo fRec = AccessTools.Field(vObj.GetType(), "voteReceived");
+                                    if (fRec != null && (bool)fRec.GetValue(vObj)) received = true;
+                                }
+                            }
+                            if (received) return "pick_relic_locally_escalated";
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        MethodInfo mOnPicked3 = AccessTools.Method(treasSync.GetType(), "OnPicked", new Type[] { typeof(Player), typeof(Nullable<int>), typeof(int) });
+                        if (mOnPicked3 != null)
+                        {
+                            mOnPicked3.Invoke(treasSync, new object[] { p2Treas, (int?)chosenIdx2, roundIndex });
+                            return "on_picked_escalated";
+                        }
+                    }
+                    catch { }
+                }
+
                 var aqs = RunManager.Instance != null ? RunManager.Instance.ActionQueueSynchronizer : null;
                 if (aqs != null)
                 {
-                    var pickAct = new MegaCrit.Sts2.Core.GameActions.PickRelicAction(p2Treas, (int?)chosenIdx2, 0);
+                    var pickAct = new MegaCrit.Sts2.Core.GameActions.PickRelicAction(p2Treas, (int?)chosenIdx2, roundIndex);
                     aqs.RequestEnqueue(pickAct);
-                    return "action_queue";
+                    return "action_queue_r" + roundIndex;
                 }
                 if (treasSync != null)
                 {
-                    MethodInfo mOnPicked = AccessTools.Method(treasSync.GetType(), "OnPicked", new Type[] { typeof(Player), typeof(Nullable<int>) });
-                    if (mOnPicked != null)
+                    MethodInfo mOnPicked3 = AccessTools.Method(treasSync.GetType(), "OnPicked", new Type[] { typeof(Player), typeof(Nullable<int>), typeof(int) });
+                    if (mOnPicked3 != null)
                     {
-                        mOnPicked.Invoke(treasSync, new object[] { p2Treas, (int?)chosenIdx2 });
+                        mOnPicked3.Invoke(treasSync, new object[] { p2Treas, (int?)chosenIdx2, roundIndex });
                         return "on_picked_fallback";
                     }
                 }
@@ -7904,6 +7961,61 @@ namespace AiTeammate
             }
             _p1PendingShopTask = null;
             _lastShopPurchaseError = null;
+        }
+
+        public static void ResetTransientStateForReload(string reason)
+        {
+            try
+            {
+                _lastOpenedTreasureFloor = -1;
+                _lastTreasureProceedFloor = -1;
+                _p2LastTreasureVoteFloor = -1;
+                _p2LastTreasureVoteAt = 0.0;
+                _lastRenderedTreasurePollAt = 0.0;
+                _lastShopFloorVisited = -1;
+                _shopRoomSettleFloor = -1;
+                _restAttemptFloor = -1;
+                _p1PendingShopTask = null;
+                _handledRewardsSetIds.Clear();
+                _cachedEnemyTurnAction = null;
+                _cachedEnemyTurnRound = -1;
+                _p2BlockedCardInstance = null;
+                _p2BlockedCardRound = -1;
+                _p2BlockedCardCount = 0;
+                lock (P2EndTurnBackoffLock)
+                {
+                    foreach (var kv in _p2EndTurnGuardByBot) kv.Value.Reset();
+                    _p2EndTurnGuardByBot.Clear();
+                    _p2EndTurnBackoffUntilByBot.Clear();
+                    _p2EndTurnBackoffReportedAtByBot.Clear();
+                }
+                InvalidateBotCombatPlans(reason ?? "fast-sl-reload");
+            }
+            catch { }
+        }
+
+        public static void RebindBotProxiesForReload(RunState rs)
+        {
+            if (rs == null || rs.Players == null) return;
+            try
+            {
+                if (_activeHost == null || !_activeHost.IsConnected) return;
+                for (int i = 0; i < rs.Players.Count; i++)
+                {
+                    Player pl = rs.Players[i];
+                    if (pl == null || pl.NetId < 2UL) continue;
+                    try
+                    {
+                        if (pl.Character != null)
+                        {
+                            _activeHost.SetBotCharacter(pl.NetId, pl.Character);
+                            SetSelectedBotCharacter(pl.NetId, pl.Character);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
         }
 
         // #5.137: per-run reset of auto-test shop state (new run / return to main menu).
