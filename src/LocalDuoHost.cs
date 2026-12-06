@@ -51,6 +51,171 @@ using MegaCrit.Sts2.Core.Unlocks;
 
 namespace AiTeammate
 {
+    public sealed class PendingCombatSyncRetryItem
+    {
+        public ulong BotNetId;
+        public int CapturedRunGen;
+        public int CapturedRoomGen;
+        public double EnqueuedAtSec;
+        public double NextRetryAtSec;
+        public int AttemptCount;
+    }
+
+    /// <summary>
+    /// Directive #5.264 Task 1.1:
+    /// Pure-logic per-bot delayed retry queue for SyncPlayerDataMessage requests arriving before
+    /// RunState or RunState.Players[bot] finishes hydrating on Floor 0 / room load.
+    /// Deduplicates by BotNetId, throttles retries every 150ms up to 15.0s, and invalidates stale
+    /// items whenever RunGen changes.
+    /// </summary>
+    public sealed class PendingCombatSyncRetryQueue
+    {
+        public const double InitialDelaySec = 0.12;
+        public const double RetryIntervalSec = 0.15;
+        public const double MaxWindowSec = 15.0;
+
+        private readonly object _lock = new object();
+        private readonly Dictionary<ulong, PendingCombatSyncRetryItem> _items = new Dictionary<ulong, PendingCombatSyncRetryItem>();
+
+        public int Count
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _items.Count;
+                }
+            }
+        }
+
+        public bool HasPending(ulong botNetId)
+        {
+            lock (_lock)
+            {
+                return _items.ContainsKey(botNetId);
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _items.Clear();
+            }
+        }
+
+        public void Remove(ulong botNetId)
+        {
+            lock (_lock)
+            {
+                _items.Remove(botNetId);
+            }
+        }
+
+        public bool TryGetItemSnapshot(ulong botNetId, out PendingCombatSyncRetryItem snapshot)
+        {
+            lock (_lock)
+            {
+                PendingCombatSyncRetryItem item;
+                if (_items.TryGetValue(botNetId, out item) && item != null)
+                {
+                    snapshot = new PendingCombatSyncRetryItem
+                    {
+                        BotNetId = item.BotNetId,
+                        CapturedRunGen = item.CapturedRunGen,
+                        CapturedRoomGen = item.CapturedRoomGen,
+                        EnqueuedAtSec = item.EnqueuedAtSec,
+                        NextRetryAtSec = item.NextRetryAtSec,
+                        AttemptCount = item.AttemptCount
+                    };
+                    return true;
+                }
+                snapshot = null;
+                return false;
+            }
+        }
+
+        public void EnqueueOrKeep(ulong botNetId, int runGen, int roomGen, double nowSec)
+        {
+            if (botNetId == 0UL) return;
+            lock (_lock)
+            {
+                PendingCombatSyncRetryItem existing;
+                if (_items.TryGetValue(botNetId, out existing) && existing != null)
+                {
+                    if (existing.CapturedRunGen == runGen)
+                    {
+                        // Deduplicate same-run retry entry; preserve EnqueuedAtSec and schedule.
+                        existing.CapturedRoomGen = roomGen;
+                        return;
+                    }
+                }
+                _items[botNetId] = new PendingCombatSyncRetryItem
+                {
+                    BotNetId = botNetId,
+                    CapturedRunGen = runGen,
+                    CapturedRoomGen = roomGen,
+                    EnqueuedAtSec = nowSec,
+                    NextRetryAtSec = nowSec + InitialDelaySec,
+                    AttemptCount = 0
+                };
+            }
+        }
+
+        public List<PendingCombatSyncRetryItem> CollectDueAndPrune(
+            double nowSec,
+            int currentRunGen,
+            out List<ulong> expiredBotIds,
+            out List<ulong> staleRunGenBotIds)
+        {
+            expiredBotIds = new List<ulong>();
+            staleRunGenBotIds = new List<ulong>();
+            List<PendingCombatSyncRetryItem> due = new List<PendingCombatSyncRetryItem>();
+            lock (_lock)
+            {
+                if (_items.Count == 0) return due;
+                List<ulong> keys = new List<ulong>(_items.Keys);
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    ulong botId = keys[i];
+                    PendingCombatSyncRetryItem item = _items[botId];
+                    if (item == null)
+                    {
+                        _items.Remove(botId);
+                        continue;
+                    }
+                    if (item.CapturedRunGen != currentRunGen)
+                    {
+                        _items.Remove(botId);
+                        staleRunGenBotIds.Add(botId);
+                        continue;
+                    }
+                    if ((nowSec - item.EnqueuedAtSec) > MaxWindowSec)
+                    {
+                        _items.Remove(botId);
+                        expiredBotIds.Add(botId);
+                        continue;
+                    }
+                    if (nowSec + 1e-9 >= item.NextRetryAtSec)
+                    {
+                        item.AttemptCount++;
+                        item.NextRetryAtSec = nowSec + RetryIntervalSec;
+                        due.Add(new PendingCombatSyncRetryItem
+                        {
+                            BotNetId = item.BotNetId,
+                            CapturedRunGen = item.CapturedRunGen,
+                            CapturedRoomGen = item.CapturedRoomGen,
+                            EnqueuedAtSec = item.EnqueuedAtSec,
+                            NextRetryAtSec = item.NextRetryAtSec,
+                            AttemptCount = item.AttemptCount
+                        });
+                    }
+                }
+            }
+            return due;
+        }
+    }
+
     /// <summary>
     /// Clean-Room in-process NetHost built on sts2.dll AbstractTestNetHost / NetHost.
     /// Hosts P1 locally on HostNetId (default 1) and simulates 1..3 AI bots on BotNetIds (2..4)
@@ -63,6 +228,8 @@ namespace AiTeammate
         private readonly List<ulong> _botNetIds = new List<ulong>();
         private readonly List<ulong> _peerIds = new List<ulong>();
         private readonly Queue<QueuedBotMessage> _outboundBotToHost = new Queue<QueuedBotMessage>();
+        private readonly PendingCombatSyncRetryQueue _pendingCombatSyncRetries = new PendingCombatSyncRetryQueue();
+        private static readonly System.Diagnostics.Stopwatch _hostClock = System.Diagnostics.Stopwatch.StartNew();
         private readonly PacketWriter _botWriter = new PacketWriter();
         private readonly object _queueLock = new object();
 
@@ -197,6 +364,7 @@ namespace AiTeammate
         public void DrainBotOutbound()
         {
             if (!_isConnected || _service == null) return;
+            DrainPendingCombatSyncRetries(GetHostNowSec());
             NetMessageBus bus = GetMessageBus();
             if (bus == null) return;
 
@@ -286,6 +454,7 @@ namespace AiTeammate
             {
                 _outboundBotToHost.Clear();
             }
+            _pendingCombatSyncRetries.Clear();
             _repliedReadyEnemyTurnKeys.Clear();
             _repliedActVoteKeys.Clear();
             _testReadySeq = 0;
@@ -328,7 +497,7 @@ namespace AiTeammate
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][LocalDuo] HandleHostBytesToBot error: " + ex.Message);
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] HandleHostBytesToBot error: " + ex.Message);
             }
         }
 
@@ -434,8 +603,35 @@ namespace AiTeammate
                         LocalDuoHost.LogInfo(string.Format("[AiTeammate][LocalDuo] Bot {0} mirrored NetVoteToMoveToNextActAction(act={1})", botId, actIdx));
                     }
                 }
+                else
+                {
+                    string modDiagLog;
+                    ModCompatModalAndVoteGuard.TryAutoRespondModVoteMessage(
+                        botId,
+                        msg,
+                        typeof(NetHostGameService).Assembly,
+                        delegate(ulong targetBot, object replyObj)
+                        {
+                            INetMessage nm = replyObj as INetMessage;
+                            if (nm != null) EnqueueBotMessage(targetBot, nm);
+                        },
+                        Godot.Time.GetTicksMsec() / 1000.0,
+                        out modDiagLog);
+                }
                 return;
             }
+            string unhandledDiagLog;
+            ModCompatModalAndVoteGuard.TryAutoRespondModVoteMessage(
+                botId,
+                msg,
+                typeof(NetHostGameService).Assembly,
+                delegate(ulong targetBot, object replyObj)
+                {
+                    INetMessage nm = replyObj as INetMessage;
+                    if (nm != null) EnqueueBotMessage(targetBot, nm);
+                },
+                Godot.Time.GetTicksMsec() / 1000.0,
+                out unhandledDiagLog);
         }
 
         public void NotifyPlayerTurnStarted()
@@ -578,31 +774,126 @@ namespace AiTeammate
             return !object.ReferenceEquals(roundIdentity, lastRoundIdentity);
         }
 
+        private static double GetHostNowSec()
+        {
+            return _hostClock.Elapsed.TotalSeconds;
+        }
+
+        internal void ClearPendingCombatSyncRetriesForReload()
+        {
+            _pendingCombatSyncRetries.Clear();
+        }
+
+        public static Player ResolveBotPlayerForSync(RunState runState, ulong botId)
+        {
+            if (runState == null) return null;
+            Player botPlayer = null;
+            try { botPlayer = runState.GetPlayer(botId); } catch { botPlayer = null; }
+            if (botPlayer == null && runState.Players != null)
+            {
+                IReadOnlyList<Player> players = runState.Players;
+                for (int i = 0; i < players.Count; i++)
+                {
+                    Player cand = players[i];
+                    if (cand != null && cand.NetId == botId)
+                    {
+                        botPlayer = cand;
+                        break;
+                    }
+                }
+                if (botPlayer == null && botId >= 2UL)
+                {
+                    int slotIdx = (int)(botId - 1UL);
+                    if (slotIdx >= 0 && slotIdx < players.Count)
+                    {
+                        botPlayer = players[slotIdx];
+                    }
+                }
+            }
+            return botPlayer;
+        }
+
+        public void DrainPendingCombatSyncRetries(double nowSec)
+        {
+            if (_pendingCombatSyncRetries.Count == 0) return;
+            if (!_isConnected)
+            {
+                _pendingCombatSyncRetries.Clear();
+                return;
+            }
+            try
+            {
+                List<ulong> expiredBotIds;
+                List<ulong> staleRunGenBotIds;
+                int currentRunGen = ReloadGenerationWatchdog5_262.RunGen;
+                List<PendingCombatSyncRetryItem> due = _pendingCombatSyncRetries.CollectDueAndPrune(
+                    nowSec, currentRunGen, out expiredBotIds, out staleRunGenBotIds);
+                for (int i = 0; i < expiredBotIds.Count; i++)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][LocalDuo] Warning: SyncPlayerDataMessage retry timed out after 15.0s for Bot {0}",
+                        expiredBotIds[i]));
+                }
+                if (due.Count == 0) return;
+
+                RunState runState = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                if (runState == null) return;
+                for (int i = 0; i < due.Count; i++)
+                {
+                    PendingCombatSyncRetryItem item = due[i];
+                    Player botPlayer = ResolveBotPlayerForSync(runState, item.BotNetId);
+                    if (botPlayer == null) continue;
+                    if (!ShouldReplyCombatSyncRound(null, null)) continue;
+                    _pendingCombatSyncRetries.Remove(item.BotNetId);
+                    EnqueueBotMessage(item.BotNetId, new SyncPlayerDataMessage
+                    {
+                        player = botPlayer.ToSerializable()
+                    });
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][LocalDuo] Bot {0} replied SyncPlayerDataMessage (retry #{1}) for floor={2}",
+                        item.BotNetId, item.AttemptCount, runState.TotalFloor));
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] DrainPendingCombatSyncRetries error: " + ex.Message);
+            }
+        }
+
         private void HandleCombatSyncRequest(ulong botId)
         {
             try
             {
                 RunState runState = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
-                if (runState == null) return;
-                Player botPlayer = runState.GetPlayer(botId);
-                if (botPlayer == null && botId == 2UL)
+                Player botPlayer = ResolveBotPlayerForSync(runState, botId);
+                if (runState == null || botPlayer == null)
                 {
-                    IReadOnlyList<Player> players = runState.Players;
-                    if (players != null && players.Count > 1) botPlayer = players[1];
+                    double nowSec = GetHostNowSec();
+                    int runGen = ReloadGenerationWatchdog5_262.RunGen;
+                    int roomGen = ReloadGenerationWatchdog5_262.RoomGen;
+                    bool alreadyPending = _pendingCombatSyncRetries.HasPending(botId);
+                    _pendingCombatSyncRetries.EnqueueOrKeep(botId, runGen, roomGen, nowSec);
+                    if (!alreadyPending)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][LocalDuo] Queued delayed SyncPlayerDataMessage retry for Bot {0} (runStateNull={1}, runGen={2}, roomGen={3})",
+                            botId, runState == null ? 1 : 0, runGen, roomGen));
+                    }
+                    return;
                 }
-                if (botPlayer == null) return;
 
+                _pendingCombatSyncRetries.Remove(botId);
                 if (!ShouldReplyCombatSyncRound(null, null)) return;
 
                 EnqueueBotMessage(botId, new SyncPlayerDataMessage
                 {
                     player = botPlayer.ToSerializable()
                 });
-                GD.Print(string.Format("[AiTeammate][LocalDuo] Bot {0} replied SyncPlayerDataMessage for floor={1}", botId, runState.TotalFloor));
+                BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][LocalDuo] Bot {0} replied SyncPlayerDataMessage for floor={1}", botId, runState.TotalFloor));
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][LocalDuo] HandleCombatSyncRequest error: " + ex);
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] HandleCombatSyncRequest error: " + ex);
             }
         }
     }
@@ -814,7 +1105,13 @@ namespace AiTeammate
             // No-op unless HeadlessClimbRuntime.IsHeadlessActive, so rendered play is untouched.
             try { HeadlessClimbRuntime.Tick(HeadlessClimbRuntime.NowSeconds()); } catch { }
             // #5.176: pure observer mode = zero AI/automation intrusion. Trace hooks stay read-only.
-            if (AiTeammate.ObserverMode.IsObserverOnlyActive()) return;
+            if (AiTeammate.ObserverMode.IsObserverOnlyActive())
+            {
+                try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
+                return;
+            }
+            TickLocalRoomRestartSl();
+            try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
             if (_activeHost != null && _activeHost.IsConnected)
             {
                 double nowSec = Time.GetTicksMsec() / 1000.0;
@@ -825,6 +1122,10 @@ namespace AiTeammate
                 }
                 CheckEndTurnPhaseOneWatchdog();
                 PollRenderedTreasureRoomRelicPick(nowSec);
+                if (!HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active)
+                {
+                    ModCompatModalAndVoteGuard.TickObserveUi(nowSec);
+                }
                 // #5.214: In normal rendered play (human P1, non-AutoClimb), drive Bot 2 -> Bot 3 -> Bot 4
                 // via the multi-bot serial engine TickP2NativeCombat regardless of useNativeCombatEngine.
                 if (!IsAutoClimbP1Active && TurnCoordinator.ShouldUseMultiBotSerialEngine())
@@ -4243,28 +4544,86 @@ namespace AiTeammate
             return false;
         }
 
+        private static CombatBotStateFingerprint BuildCombatBotStateFingerprint(CombatState cs, Player bot)
+        {
+            var fp = new CombatBotStateFingerprint();
+            try
+            {
+                fp.EnemyHpSum = SumAliveEnemyHp(cs);
+                if (bot != null)
+                {
+                    if (bot.Creature != null)
+                    {
+                        fp.BotBlock = Math.Max(0, bot.Creature.Block);
+                        if (bot.Creature.Powers != null)
+                        {
+                            int pCnt = 0;
+                            int pSum = 0;
+                            for (int i = 0; i < bot.Creature.Powers.Count; i++)
+                            {
+                                var pw = bot.Creature.Powers[i];
+                                if (pw == null || pw.Amount == 0) continue;
+                                pCnt++;
+                                pSum += pw.Amount;
+                            }
+                            fp.BotPowerCount = pCnt;
+                            fp.BotPowerStackSum = pSum;
+                        }
+                    }
+                    var pcs = bot.PlayerCombatState;
+                    if (pcs != null)
+                    {
+                        fp.Energy = pcs.Energy;
+                        fp.Stars = pcs.Stars;
+                        if (pcs.Hand != null && pcs.Hand.Cards != null)
+                        {
+                            fp.HandCount = pcs.Hand.Cards.Count;
+                            fp.HandInstanceHash = CombatBotStateFingerprint.ComputeHandInstanceHash(pcs.Hand.Cards as System.Collections.IList);
+                        }
+                        if (pcs.DiscardPile != null && pcs.DiscardPile.Cards != null)
+                        {
+                            fp.DiscardCount = pcs.DiscardPile.Cards.Count;
+                        }
+                        if (pcs.ExhaustPile != null && pcs.ExhaustPile.Cards != null)
+                        {
+                            fp.ExhaustCount = pcs.ExhaustPile.Cards.Count;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return fp;
+        }
+
+        private static bool IsP1ChoiceOrDragActiveSafe()
+        {
+            try
+            {
+                if (TurnCoordinator.IsPlayer1InChoiceScreen()) return true;
+                var hand = MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand.Instance;
+                if (hand != null && TurnCoordinator.IsPlayer1HandBusy(hand)) return true;
+            }
+            catch { }
+            return false;
+        }
+
         private static void UpdateP2BlockedCardTracking(CombatState cs, Player p2)
         {
             try
             {
                 if (cs == null || p2 == null) return;
-                CardModel last = _p2LastPlayedCardInstance;
-                if (last == null) return;
-                if (_p2LastPlayedCardRound != cs.RoundNumber) return;
-                // Still in hand => the enqueue was rejected/cancelled and never resolved.
-                if (!IsInstanceInHand(p2, last)) return;
-                if (!object.ReferenceEquals(_p2BlockedCardInstance, last) || _p2BlockedCardRound != cs.RoundNumber)
+                int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+                CombatBotStateFingerprint nowFp = BuildCombatBotStateFingerprint(cs, p2);
+                object newlyBlacklisted;
+                int failCount;
+                CardModel last = CombatCardBlacklistAndWatchdog.GetPendingCardForBot(p2.NetId, cs.RoundNumber, combatGen) as CardModel;
+                bool lastInHand = (last != null && IsInstanceInHand(p2, last));
+                if (CombatCardBlacklistAndWatchdog.ObserveBeforeNextDecision(
+                    p2.NetId, cs.RoundNumber, combatGen, lastInHand, nowFp, out newlyBlacklisted, out failCount))
                 {
-                    _p2BlockedCardInstance = last;
-                    _p2BlockedCardRound = cs.RoundNumber;
-                    _p2BlockedCardCount = 0;
-                }
-                _p2BlockedCardCount++;
-                if (_p2BlockedCardCount == P2BlockedCardLimit && _p2BlockedCardLoggedRound != cs.RoundNumber)
-                {
-                    _p2BlockedCardLoggedRound = cs.RoundNumber;
-                    LogInfo(string.Format("[AiTeammate][LocalDuo] p2-card-blocked card={0} round={1} attempts={2} -> backing-off-this-round",
-                        last.Id != null ? last.Id.Entry : "unknown", cs.RoundNumber, _p2BlockedCardCount));
+                    CardModel blkCard = newlyBlacklisted as CardModel;
+                    LogInfo(string.Format("[AiTeammate][LocalDuo] bot-card-blacklisted owner=P{0} card={1} round={2} attempts={3}",
+                        p2.NetId, blkCard != null && blkCard.Id != null ? blkCard.Id.Entry : "unknown", cs.RoundNumber, failCount));
                 }
             }
             catch { }
@@ -4272,7 +4631,17 @@ namespace AiTeammate
 
         private static bool IsP2CardBlocked(CardModel card, int round)
         {
+            return IsP2CardBlockedForBot(0UL, card, round);
+        }
+
+        private static bool IsP2CardBlockedForBot(ulong botNetId, CardModel card, int round)
+        {
             if (card == null) return false;
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            if (botNetId != 0UL)
+            {
+                if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(botNetId, card, round, combatGen)) return true;
+            }
             if (_p2BlockedCardRound != round) return false;
             if (_p2BlockedCardCount < P2BlockedCardLimit) return false;
             return object.ReferenceEquals(card, _p2BlockedCardInstance);
@@ -4360,6 +4729,19 @@ namespace AiTeammate
                 var e = cs.Enemies[i];
                 if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
                 total += LearnedValueStore.GetPowerAmountExact(e, "WEAK_POWER", "WeakPower");
+            }
+            return total;
+        }
+
+        private static int ComputeTotalEnemyVulnerableStacks(CombatState cs)
+        {
+            if (cs == null || cs.Enemies == null) return 0;
+            int total = 0;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                var e = cs.Enemies[i];
+                if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                total += LearnedValueStore.GetPowerAmountExact(e, "VULNERABLE_POWER", "VulnerablePower");
             }
             return total;
         }
@@ -4453,7 +4835,7 @@ namespace AiTeammate
                 }
                 if (!TurnCoordinator.CheckIsPlayable(c)) continue;
                 if (!TurnCoordinator.IsAffordable(c, bot)) continue;
-                if (IsP2CardBlocked(c, round)) continue;
+                if (IsP2CardBlockedForBot(bot.NetId, c, round)) continue;
                 if (inCooldownWindow && object.ReferenceEquals(c, cooldownCard))
                 {
                     if (firstCooldownOnlyPlayable == null) firstCooldownOnlyPlayable = c;
@@ -4490,7 +4872,7 @@ namespace AiTeammate
                 if (step.Action.Kind != "play_card" || step.CardModel == null) continue;
                 if (!BotHandContainsCard(p2, step.CardModel)) continue;
                 if (!TurnCoordinator.CheckIsPlayable(step.CardModel) || !TurnCoordinator.IsAffordable(step.CardModel, p2)) continue;
-                if (IsP2CardBlocked(step.CardModel, cs.RoundNumber)) continue;
+                if (IsP2CardBlockedForBot(p2.NetId, step.CardModel, cs.RoundNumber)) continue;
                 if (object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance)
                     && _p2LastPlayedCardRound == cs.RoundNumber
                     && (nowTicks - _p2LastPlayedCardTicks) < 1200)
@@ -4544,6 +4926,8 @@ namespace AiTeammate
 
             if (nextPlay.Action.Kind == "play_card" && nextPlay.CardModel != null)
             {
+                int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+                CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, p2);
                 ulong? prevNetId = LocalContext.NetId;
                 try
                 {
@@ -4552,10 +4936,20 @@ namespace AiTeammate
                     RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(action);
                     NativeTacticalRlEngine.MarkStepExecuted("P2");
                 }
+                catch (Exception exPlay)
+                {
+                    int exFailCnt = CombatCardBlacklistAndWatchdog.RecordDispatchException(p2.NetId, nextPlay.CardModel, cs.RoundNumber, combatGen);
+                    InvalidateBotCombatPlans("play-card-exception");
+                    _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.25 : 0.12);
+                    LogInfo(string.Format("[AiTeammate][LocalDuo] play-card-exception owner=P{0} card={1} failCount={2} ex={3}: {4}",
+                        p2.NetId, nextPlay.CardModel.Id != null ? nextPlay.CardModel.Id.Entry : "unknown", exFailCnt, exPlay.GetType().Name, exPlay.Message));
+                    return false;
+                }
                 finally
                 {
                     if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
                 }
+                CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(p2.NetId, nextPlay.CardModel, cs.RoundNumber, combatGen, beforeFp);
                 _p2LastPlayedCardInstance = nextPlay.CardModel;
                 _p2LastPlayedCardRound = cs.RoundNumber;
                 _p2LastPlayedCardTicks = nowTicks;
@@ -4625,6 +5019,8 @@ namespace AiTeammate
             public int EndTurnEnergy;
             public int EndTurnHandCount;
             public int EndTurnStars;
+            public int EndTurnEnemyVulnStacks;
+            public bool P1WasReadyAtEnd;
             public int UndoCountThisRound;
             public long LastUndoTicks;
         }
@@ -4651,6 +5047,49 @@ namespace AiTeammate
             if (undoCountThisRound >= 2) return false;
             if (!hasPlayableCard) return false;
             return energyNow > energyAtEnd || handNow > handAtEnd || starsNow > starsAtEnd;
+        }
+
+        /// <summary>
+        /// v1.1.0 Sync-mode cooperative undo check: also triggers when P1 applies new Vulnerable
+        /// AND the bot actually holds a playable Attack card (anti-churn debounce), or when P1 clicks UndoEndTurn.
+        /// </summary>
+        public static bool ShouldBotUndoEndTurnV110(
+            bool botReadyToEnd,
+            bool otherAliveNotReady,
+            int undoCountThisRound,
+            int energyNow,
+            int energyAtEnd,
+            int handNow,
+            int handAtEnd,
+            int starsNow,
+            int starsAtEnd,
+            bool hasPlayableCard,
+            bool waitForHumanFirst,
+            int enemyVulnNow,
+            int enemyVulnAtEnd,
+            bool hasPlayableAttackCard,
+            bool p1WasReadyAtEnd,
+            bool p1ReadyNow)
+        {
+            if (!botReadyToEnd || !otherAliveNotReady) return false;
+            if (undoCountThisRound >= 2) return false;
+            if (!hasPlayableCard) return false;
+            if (energyNow > energyAtEnd || handNow > handAtEnd || starsNow > starsAtEnd)
+            {
+                return true;
+            }
+            if (!waitForHumanFirst)
+            {
+                if (enemyVulnNow > enemyVulnAtEnd && hasPlayableAttackCard)
+                {
+                    return true;
+                }
+                if (p1WasReadyAtEnd && !p1ReadyNow)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static void ReadBotCombatResources(Player bot, out int energy, out int handCount, out int stars)
@@ -4680,12 +5119,23 @@ namespace AiTeammate
             if (bot == null || cs == null) return;
             int e, h, s;
             ReadBotCombatResources(bot, out e, out h, out s);
+            int vuln = ComputeTotalEnemyVulnerableStacks(cs);
+            bool p1Ready = false;
+            try
+            {
+                CombatManager cm = CombatManager.Instance;
+                Player p1 = (cs.Players != null && cs.Players.Count > 0) ? cs.Players[0] : null;
+                p1Ready = cm != null && p1 != null && cm.IsPlayerReadyToEndTurn(p1);
+            }
+            catch { }
             BotEndTurnSnapshot snap;
             if (_botEndTurnSnapshots.TryGetValue(bot.NetId, out snap) && snap != null && snap.RoundNumber == cs.RoundNumber)
             {
                 snap.EndTurnEnergy = e;
                 snap.EndTurnHandCount = h;
                 snap.EndTurnStars = s;
+                snap.EndTurnEnemyVulnStacks = vuln;
+                snap.P1WasReadyAtEnd = p1Ready;
             }
             else
             {
@@ -4695,10 +5145,38 @@ namespace AiTeammate
                     EndTurnEnergy = e,
                     EndTurnHandCount = h,
                     EndTurnStars = s,
+                    EndTurnEnemyVulnStacks = vuln,
+                    P1WasReadyAtEnd = p1Ready,
                     UndoCountThisRound = 0,
                     LastUndoTicks = 0
                 };
             }
+        }
+
+        private static bool HasBotPlayableAttackCardForUndo(Player bot, int round)
+        {
+            if (bot == null) return false;
+            try
+            {
+                var pcs = bot.PlayerCombatState;
+                if (pcs == null || pcs.Hand == null || pcs.Hand.Cards == null) return false;
+                var hand = pcs.Hand.Cards;
+                for (int i = 0; i < hand.Count; i++)
+                {
+                    CardModel hc = hand[i];
+                    if (hc == null || hc.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack) continue;
+                    if (IsP2CardBlockedForBot(bot.NetId, hc, round)) continue;
+                    if (!TurnCoordinator.CheckIsPlayable(hc, false)) continue;
+                    int eCost = Math.Max(0, TurnCoordinator.GetCardEnergyCost(hc) + AfflictionSemanticRegistry.GetEffectiveCostDelta(hc));
+                    if (eCost > pcs.Energy) continue;
+                    int sCost = 0;
+                    try { sCost = Math.Max(0, hc.CurrentStarCost); } catch { }
+                    if (sCost > pcs.Stars) continue;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         private static bool HasBotPlayableCardForUndo(Player bot)
@@ -4734,6 +5212,9 @@ namespace AiTeammate
                 return false;
             }
             long nowTicks = (long)Time.GetTicksMsec();
+            int enemyVulnNow = ComputeTotalEnemyVulnerableStacks(cs);
+            Player p1Check = (cs.Players != null && cs.Players.Count > 0) ? cs.Players[0] : null;
+            bool p1ReadyNow = p1Check != null && cm.IsPlayerReadyToEndTurn(p1Check);
             for (int i = 0; i < cs.Players.Count; i++)
             {
                 Player bot = cs.Players[i];
@@ -4752,6 +5233,8 @@ namespace AiTeammate
                         EndTurnEnergy = energyNow,
                         EndTurnHandCount = handNow,
                         EndTurnStars = starsNow,
+                        EndTurnEnemyVulnStacks = enemyVulnNow,
+                        P1WasReadyAtEnd = p1ReadyNow,
                         UndoCountThisRound = 0,
                         LastUndoTicks = 0
                     };
@@ -4778,13 +5261,19 @@ namespace AiTeammate
                 if (!canUnEnd) continue;
 
                 bool hasPlayable = HasBotPlayableCardForUndo(bot);
-                if (!ShouldBotUndoEndTurn(
+                bool hasPlayableAttack = (enemyVulnNow > snap.EndTurnEnemyVulnStacks) && HasBotPlayableAttackCardForUndo(bot, cs.RoundNumber);
+                if (!ShouldBotUndoEndTurnV110(
                     true, otherAliveNotReady, snap.UndoCountThisRound,
                     energyNow, snap.EndTurnEnergy,
                     handNow, snap.EndTurnHandCount,
                     starsNow, snap.EndTurnStars,
-                    hasPlayable))
+                    hasPlayable,
+                    HumanFirstTurnGate.WaitForHumanFirstEnabled,
+                    enemyVulnNow, snap.EndTurnEnemyVulnStacks,
+                    hasPlayableAttack,
+                    snap.P1WasReadyAtEnd, p1ReadyNow))
                 {
+                    if (!p1ReadyNow && snap.P1WasReadyAtEnd) snap.P1WasReadyAtEnd = false;
                     continue;
                 }
 
@@ -4808,6 +5297,8 @@ namespace AiTeammate
                 snap.EndTurnEnergy = energyNow;
                 snap.EndTurnHandCount = handNow;
                 snap.EndTurnStars = starsNow;
+                snap.EndTurnEnemyVulnStacks = enemyVulnNow;
+                snap.P1WasReadyAtEnd = p1ReadyNow;
 
                 TurnCoordinator.ClearPerBotEndTurnStateForBot(bot.NetId, "bot-auto-undo-endturn");
                 lock (P2EndTurnBackoffLock)
@@ -4950,12 +5441,15 @@ namespace AiTeammate
                 _cachedBotCombatPlans.Clear();
                 _botEndTurnSnapshots.Clear();
                 TurnCoordinator.ResetHoldKillForCombatEnd("tick-not-in-combat");
+                HumanFirstTurnGate.ResetAll("tick-not-in-combat");
+                CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
                 return false;
             }
             CombatState cs = cm.DebugOnlyGetState();
             if (cs == null || cs.CurrentSide != MegaCrit.Sts2.Core.Combat.CombatSide.Player)
             {
                 _playPhaseIdleSinceSec = 0.0;
+                HumanFirstTurnGate.Evaluate(HumanFirstTurnGate.WaitForHumanFirstEnabled, HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active, true, false, cs != null ? cs.RoundNumber : 0, ReloadGenerationWatchdog5_262.CombatGen, true, false);
                 return false;
             }
             int enemyWeakStacksNow = ComputeTotalEnemyWeakStacks(cs);
@@ -4977,6 +5471,24 @@ namespace AiTeammate
             }
             if (FlowCoordinator.CheckCombatReviewPause(cs)) return false;
 
+            bool isHeadlessOrAutoP1 = HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active;
+            bool p1AliveForGate = p1Gate != null && p1Gate.Creature != null && p1Gate.Creature.IsAlive;
+            bool p1ReadyForGate = p1Gate != null && cm.IsPlayerReadyToEndTurn(p1Gate);
+            HumanFirstTurnGate.GateState gateState = HumanFirstTurnGate.Evaluate(
+                HumanFirstTurnGate.WaitForHumanFirstEnabled,
+                isHeadlessOrAutoP1,
+                true,
+                true,
+                cs.RoundNumber,
+                ReloadGenerationWatchdog5_262.CombatGen,
+                p1AliveForGate,
+                p1ReadyForGate);
+            if (gateState == HumanFirstTurnGate.GateState.WaitingForP1)
+            {
+                _playPhaseIdleSinceSec = 0.0;
+                return false;
+            }
+
             if (TryAutoUndoEndTurnForBots(now, cm, cs)) return true;
 
             if (TrySoloSurvivorIdleRecovery(now, cm, cs)) return true;
@@ -4986,8 +5498,61 @@ namespace AiTeammate
             // #5.188 T4.5 + #5.213: honor the stale-turn backoff of THIS bot only.
             if (now < GetP2EndTurnBackoffUntil(p2.NetId)) return false;
 
-            // Directive #5.170 Task 1.4: update the per-round blocked-card counter before choosing.
+            // Directive #5.170 Task 1.4 & #5.263 Module 2.3: update expanded per-bot card failure blacklist.
             UpdateP2BlockedCardTracking(cs, p2);
+
+            // v1.1.0 Module 2.3: 8.0s turn stall watchdog (respects WaitForP1 and P1 choice/hand-drag).
+            double botStalledSec;
+            bool p1ChoiceOrDrag = !isHeadlessOrAutoP1 && IsP1ChoiceOrDragActiveSafe();
+            int curCombatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            if (CombatCardBlacklistAndWatchdog.ShouldForceEndTurnOnStall(
+                p2.NetId,
+                cs.RoundNumber,
+                curCombatGen,
+                false,
+                true,
+                RunManager.Instance.ActionQueueSet.IsEmpty,
+                p1ChoiceOrDrag,
+                true,
+                BuildCombatBotStateFingerprint(cs, p2),
+                now,
+                out botStalledSec))
+            {
+                LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "[AiTeammate][Watchdog] bot-turn-stall-force-endturn owner=P{0} round={1} gen={2} stalledSec={3:F1}",
+                    p2.NetId, cs.RoundNumber, curCombatGen, botStalledSec));
+                lock (P2EndTurnBackoffLock)
+                {
+                    _p2EndTurnBackoffUntilByBot.Remove(p2.NetId);
+                    _p2EndTurnBackoffReportedAtByBot.Remove(p2.NetId);
+                }
+                GetP2EndTurnGuard(p2.NetId).ClearCount();
+                _cachedBotCombatPlans.Remove(p2.NetId);
+                CoopPhaseScheduler5_232.ClearDeferState(p2.NetId);
+
+                string wdDedup;
+                if (ReloadGenerationWatchdog5_262.IsCombatGenCurrent(curCombatGen)
+                    && TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, "StallWatchdog8s", out wdDedup))
+                {
+                    int wdTurn = ResolvePlayerTurnNumber(p2, cs);
+                    ulong? prevWdNetId = LocalContext.NetId;
+                    try
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2.NetId; }
+                        var wdEndAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(p2, wdTurn);
+                        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(wdEndAct);
+                    }
+                    finally
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevWdNetId; }
+                    }
+                    RecordBotEndTurnSnapshot(p2, cs);
+                    InvalidateBotCombatPlans("watchdog-8s-endturn");
+                    TurnCoordinator.RefreshP1EndTurnButtonState("watchdog-8s-endturn");
+                    _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.5 : 0.18);
+                    return true;
+                }
+            }
 
             long nowTicks = (long)Time.GetTicksMsec();
             int enemyHpSum = SumAliveEnemyHp(cs);
@@ -5010,7 +5575,7 @@ namespace AiTeammate
                     BotHandContainsCard(p2, peek.CardModel) &&
                     TurnCoordinator.CheckIsPlayable(peek.CardModel) &&
                     TurnCoordinator.IsAffordable(peek.CardModel, p2) &&
-                    !IsP2CardBlocked(peek.CardModel, cs.RoundNumber))
+                    !IsP2CardBlockedForBot(p2.NetId, peek.CardModel, cs.RoundNumber))
                 {
                     plan = cachedPlan.Steps;
                     planStartIdx = cachedPlan.NextIdx;
@@ -5052,7 +5617,7 @@ namespace AiTeammate
                     break;
                 }
                 if (step.Action.Kind != "play_card" || step.CardModel == null) continue;
-                if (IsP2CardBlocked(step.CardModel, cs.RoundNumber)) continue;
+                if (IsP2CardBlockedForBot(p2.NetId, step.CardModel, cs.RoundNumber)) continue;
                 if (object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance) && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200)
                 {
                     continue;
@@ -5080,7 +5645,7 @@ namespace AiTeammate
                     {
                         var alt = plan[ni];
                         if (alt == null || alt.Action == null) continue;
-                        if (alt.Action.Kind == "play_card" && alt.CardModel != null && IsP2CardBlocked(alt.CardModel, cs.RoundNumber)) continue;
+                        if (alt.Action.Kind == "play_card" && alt.CardModel != null && IsP2CardBlockedForBot(p2.NetId, alt.CardModel, cs.RoundNumber)) continue;
                         if (!WouldStepKillEnemy(cs, p2, alt, holdKillNow, p1KillRewardDmg))
                         {
                             safeAlt = alt;
@@ -5134,7 +5699,7 @@ namespace AiTeammate
                         {
                             var alt = plan[ni];
                             if (alt == null || alt.Action == null || alt.Action.Kind != "play_card" || alt.CardModel == null) continue;
-                            if (IsP2CardBlocked(alt.CardModel, cs.RoundNumber)) continue;
+                            if (IsP2CardBlockedForBot(p2.NetId, alt.CardModel, cs.RoundNumber)) continue;
                             if (alt.CardModel.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack || IsDebuffOrSetupCard(alt.CardModel))
                             {
                                 nextPlay = alt;
@@ -5201,7 +5766,7 @@ namespace AiTeammate
                                 {
                                     var alt = replan[ni];
                                     if (alt == null || alt.Action == null) continue;
-                                    if (alt.Action.Kind == "play_card" && alt.CardModel != null && IsP2CardBlocked(alt.CardModel, cs.RoundNumber)) continue;
+                                    if (alt.Action.Kind == "play_card" && alt.CardModel != null && IsP2CardBlockedForBot(p2.NetId, alt.CardModel, cs.RoundNumber)) continue;
                                     if (!WouldStepKillEnemy(cs, p2, alt, holdKillNow, p1KillRewardDmg))
                                     {
                                         safeReplanAlt = alt;
@@ -5486,6 +6051,38 @@ namespace AiTeammate
 
                     FieldInfo fEv = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout), "_ancientEvent");
                     object ancientEv = fEv != null ? fEv.GetValue(ancientLayout) : null;
+
+                    // Directive #5.264 Task 5: Guard against clicking Act 1 Floor 0 Neow ancient dialogue.
+                    // Only allow advancing NAncientEventLayout in Act 3+ (CurrentActIndex >= 2) or TheArchitect.
+                    RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                    bool isAct3OrArchitect = (rs != null && rs.CurrentActIndex >= 2);
+                    if (!isAct3OrArchitect && ancientEv != null)
+                    {
+                        string evTypeName = ancientEv.GetType().Name;
+                        if (evTypeName.IndexOf("TheArchitect", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            isAct3OrArchitect = true;
+                        }
+                        else
+                        {
+                            try
+                            {
+                                PropertyInfo pId = ancientEv.GetType().GetProperty("Id");
+                                object evId = pId != null ? pId.GetValue(ancientEv, null) : null;
+                                string evIdStr = evId != null ? evId.ToString() : "";
+                                if (evIdStr.IndexOf("THE_ARCHITECT", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    isAct3OrArchitect = true;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    if (!isAct3OrArchitect)
+                    {
+                        return false;
+                    }
+
                     bool onLastLine = true;
                     if (ancientEv != null)
                     {
@@ -7963,10 +8560,20 @@ namespace AiTeammate
             _lastShopPurchaseError = null;
         }
 
+        public static void ClearPendingCombatSyncRetries()
+        {
+            try
+            {
+                if (_activeHost != null) _activeHost.ClearPendingCombatSyncRetriesForReload();
+            }
+            catch { }
+        }
+
         public static void ResetTransientStateForReload(string reason)
         {
             try
             {
+                ClearPendingCombatSyncRetries();
                 _lastOpenedTreasureFloor = -1;
                 _lastTreasureProceedFloor = -1;
                 _p2LastTreasureVoteFloor = -1;
@@ -9538,20 +10145,28 @@ namespace AiTeammate
             return null;
         }
 
+        private static int _thirdPartyMultiControlLoadedCache = -1;
+
         public static bool IsThirdPartyMultiControlLoaded()
         {
+            int cached = System.Threading.Volatile.Read(ref _thirdPartyMultiControlLoadedCache);
+            if (cached >= 0) return cached == 1;
+            bool detected = false;
             try
             {
                 var ctxType = AccessTools.TypeByName("LocalMultiControl.Scripts.Runtime.LocalSelfCoopContext");
-                if (ctxType == null) return false;
-                var svcType = AccessTools.TypeByName("LocalMultiControl.Scripts.Runtime.LocalLoopbackHostGameService");
-                if (svcType == null) return false;
-                return svcType.GetMethod("get_ConnectedPeers") != null;
+                if (ctxType != null)
+                {
+                    var svcType = AccessTools.TypeByName("LocalMultiControl.Scripts.Runtime.LocalLoopbackHostGameService");
+                    detected = svcType != null && svcType.GetMethod("get_ConnectedPeers") != null;
+                }
             }
             catch
             {
-                return false;
+                detected = false;
             }
+            System.Threading.Volatile.Write(ref _thirdPartyMultiControlLoadedCache, detected ? 1 : 0);
+            return detected;
         }
 
         /// <summary>
@@ -10169,6 +10784,274 @@ namespace AiTeammate
             return StartLoadedLocalDuoRunWithStack(stack, run);
         }
 
+        // ================================================================
+        // Directive #5.266 Task 2.3: Built-in Local "Restart Room (SL)" Pipeline
+        // ================================================================
+        private static volatile bool _pendingLocalSlReload = false;
+        private static int _pendingLocalSlPhase = 0; // 0=idle, 1=wait MainMenu, 2=wait LoadLobby ready->Embark, 3=wait Run in progress
+        private static double _pendingLocalSlStartedAtSec = 0.0;
+        private static double _pendingLocalSlNextPollAtSec = 0.0;
+
+        public static bool CanShowLocalRoomRestartUi()
+        {
+            try
+            {
+                if (HeadlessClimbRuntime.IsHeadlessActive) return false;
+                if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return false;
+                if (IsThirdPartyMultiControlLoaded()) return false;
+                if (!IsLocalDuoHostActive) return false;
+                RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                bool inProgress = rs != null && RunManager.Instance.IsInProgress && !RunManager.Instance.IsGameOver;
+                return LocalRoomRestartSlController.CanShowOrTrigger(
+                    true,
+                    false,
+                    false,
+                    false,
+                    inProgress);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool HasValidLocalSlSave()
+        {
+            try
+            {
+                if (SaveManager.Instance == null || !SaveManager.Instance.HasMultiplayerRunSave) return false;
+                var loadRes = SaveManager.Instance.LoadAndCanonicalizeMultiplayerRunSave(1UL);
+                return loadRes != null && loadRes.Success && loadRes.SaveData != null && IsLocalDuoSave(loadRes.SaveData);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryTriggerLocalRoomRestartSL(out string failReason)
+        {
+            failReason = null;
+            if (!CanShowLocalRoomRestartUi())
+            {
+                failReason = "mode-not-allowed";
+                return false;
+            }
+            if (!HasValidLocalSlSave())
+            {
+                failReason = "no-valid-save";
+                return false;
+            }
+            try
+            {
+                NGame game = NGame.Instance;
+                if (game == null)
+                {
+                    failReason = "ngame-null";
+                    return false;
+                }
+
+                // Purge all transient/async combat/room state BEFORE leaving the active run.
+                // NEVER call SaveManager.SaveRun(...) here so current_run_mp.save stays intact at room entry.
+                try { ReloadGenerationWatchdog5_262.ForceBumpForLocalReload("LocalDuoRoomRestartSL", true); } catch { }
+                try { HumanFirstTurnGate.ResetAll("LocalDuoRoomRestartSL"); } catch { }
+                try { CombatCardBlacklistAndWatchdog.ResetAll("LocalDuoRoomRestartSL"); } catch { }
+                try { TurnCoordinator.ResetState("LocalDuoRoomRestartSL"); } catch { }
+                try { if (_activeHost != null) _activeHost.ClearPendingCombatSyncRetriesForReload(); } catch { }
+                try { LocalSquadManager5_209.ResetCombatTurnPipeline(); } catch { }
+
+                double nowSec = LocalRoomRestartSlController.NowSeconds();
+                _pendingLocalSlReload = true;
+                _pendingLocalSlPhase = 1;
+                _pendingLocalSlStartedAtSec = nowSec;
+                _pendingLocalSlNextPollAtSec = nowSec + 0.15;
+
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] Triggering ReturnToMainMenu for local room restart (save preserved)");
+                game.ReturnToMainMenu();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _pendingLocalSlReload = false;
+                _pendingLocalSlPhase = 0;
+                failReason = ex.GetType().Name + ": " + ex.Message;
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] TryTriggerLocalRoomRestartSL error: " + failReason);
+                LocalRoomRestartSlController.NotifyReloadFailed(failReason);
+                return false;
+            }
+        }
+
+        private static void TickLocalRoomRestartSl()
+        {
+            if (!_pendingLocalSlReload) return;
+            try
+            {
+                if (HeadlessClimbRuntime.IsHeadlessActive
+                    || ObserverMode.IsObserverOnlyActive()
+                    || ObserverMode.IsVanillaSingleplayerSilent()
+                    || IsThirdPartyMultiControlLoaded())
+                {
+                    _pendingLocalSlReload = false;
+                    _pendingLocalSlPhase = 0;
+                    LocalRoomRestartSlController.NotifyReloadFailed("mode-changed");
+                    return;
+                }
+
+                double nowSec = LocalRoomRestartSlController.NowSeconds();
+                if ((nowSec - _pendingLocalSlStartedAtSec) > LocalRoomRestartSlController.ReloadTimeoutSec)
+                {
+                    _pendingLocalSlReload = false;
+                    _pendingLocalSlPhase = 0;
+                    BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] Pending room restart timed out after 15.0s");
+                    LocalRoomRestartSlController.NotifyReloadFailed("timeout-15s");
+                    return;
+                }
+
+                if (nowSec < _pendingLocalSlNextPollAtSec) return;
+                _pendingLocalSlNextPollAtSec = nowSec + 0.05;
+
+                NGame game = NGame.Instance;
+                if (game == null) return;
+
+                if (_pendingLocalSlPhase == 1)
+                {
+                    if (RunManager.Instance != null && (RunManager.Instance.IsInProgress || RunManager.Instance.DebugOnlyGetState() != null))
+                    {
+                        return;
+                    }
+                    NMainMenu mainMenu = game.MainMenu;
+                    NSubmenuStack stack = mainMenu != null ? mainMenu.SubmenuStack : null;
+                    if (mainMenu == null || !GodotObject.IsInstanceValid(mainMenu) || !mainMenu.IsVisibleInTree()
+                        || stack == null || !GodotObject.IsInstanceValid(stack))
+                    {
+                        return;
+                    }
+                    if (SaveManager.Instance == null || !SaveManager.Instance.HasMultiplayerRunSave)
+                    {
+                        _pendingLocalSlReload = false;
+                        _pendingLocalSlPhase = 0;
+                        LocalRoomRestartSlController.NotifyReloadFailed("save-missing-at-mainmenu");
+                        return;
+                    }
+                    if (SaveManager.Instance.CurrentRunSaveTask != null && !SaveManager.Instance.CurrentRunSaveTask.IsCompleted)
+                    {
+                        return;
+                    }
+                    var loadRes = SaveManager.Instance.LoadAndCanonicalizeMultiplayerRunSave(1UL);
+                    if (loadRes == null || !loadRes.Success || loadRes.SaveData == null || !IsLocalDuoSave(loadRes.SaveData))
+                    {
+                        _pendingLocalSlReload = false;
+                        _pendingLocalSlPhase = 0;
+                        LocalRoomRestartSlController.NotifyReloadFailed("save-invalid-at-mainmenu");
+                        return;
+                    }
+
+                    bool started = StartLoadedLocalDuoRunWithStack(stack, loadRes.SaveData);
+                    if (!started)
+                    {
+                        _pendingLocalSlReload = false;
+                        _pendingLocalSlPhase = 0;
+                        LocalRoomRestartSlController.NotifyReloadFailed("StartLoadedLocalDuoRunWithStack-failed");
+                        return;
+                    }
+                    _pendingLocalSlPhase = 2;
+                    _pendingLocalSlNextPollAtSec = nowSec + 0.08;
+                    BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] Loaded save pushed onto submenu stack; awaiting local AI bots ready");
+                    return;
+                }
+
+                if (_pendingLocalSlPhase == 2)
+                {
+                    object loadScreenObj = null;
+                    LoadRunLobby loadLobby = null;
+
+                    NMultiplayerLoadGameScreen mpLoad = FindNodeOfType<NMultiplayerLoadGameScreen>(game);
+                    if (mpLoad != null && GodotObject.IsInstanceValid(mpLoad) && mpLoad.IsVisibleInTree())
+                    {
+                        loadScreenObj = mpLoad;
+                        FieldInfo fLobby = typeof(NMultiplayerLoadGameScreen).GetField("_runLobby", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                        if (fLobby != null) loadLobby = fLobby.GetValue(mpLoad) as LoadRunLobby;
+                    }
+                    else
+                    {
+                        NCustomRunLoadScreen customLoad = FindNodeOfType<NCustomRunLoadScreen>(game);
+                        if (customLoad != null && GodotObject.IsInstanceValid(customLoad) && customLoad.IsVisibleInTree())
+                        {
+                            loadScreenObj = customLoad;
+                            FieldInfo fLobby = typeof(NCustomRunLoadScreen).GetField("_lobby", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                            if (fLobby != null) loadLobby = fLobby.GetValue(customLoad) as LoadRunLobby;
+                        }
+                        else
+                        {
+                            NDailyRunLoadScreen dailyLoad = FindNodeOfType<NDailyRunLoadScreen>(game);
+                            if (dailyLoad != null && GodotObject.IsInstanceValid(dailyLoad) && dailyLoad.IsVisibleInTree())
+                            {
+                                loadScreenObj = dailyLoad;
+                                FieldInfo fLobby = typeof(NDailyRunLoadScreen).GetField("_lobby", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                                if (fLobby != null) loadLobby = fLobby.GetValue(dailyLoad) as LoadRunLobby;
+                            }
+                        }
+                    }
+
+                    if (loadScreenObj == null || loadLobby == null) return;
+
+                    int expectedPlayers = (loadLobby.Run != null && loadLobby.Run.Players != null && loadLobby.Run.Players.Count >= 2)
+                        ? loadLobby.Run.Players.Count
+                        : 2;
+                    bool allBotsReady = loadLobby.Players != null && loadLobby.Players.Count >= expectedPlayers;
+                    if (allBotsReady)
+                    {
+                        for (int i = 0; i < loadLobby.Players.Count; i++)
+                        {
+                            var lp = loadLobby.Players[i];
+                            if (lp.id >= 2UL && !loadLobby.IsPlayerReady(lp.id))
+                            {
+                                allBotsReady = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (allBotsReady)
+                    {
+                        MethodInfo mEmbark = AccessTools.Method(loadScreenObj.GetType(), "OnEmbarkPressed", new Type[] { typeof(NButton) });
+                        if (mEmbark != null)
+                        {
+                            _pendingLocalSlPhase = 3;
+                            _pendingLocalSlNextPollAtSec = nowSec + 0.12;
+                            BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] LoadRunLobby bots ready -> invoking OnEmbarkPressed");
+                            mEmbark.Invoke(loadScreenObj, new object[] { null });
+                        }
+                    }
+                    return;
+                }
+
+                if (_pendingLocalSlPhase == 3)
+                {
+                    RunState rsNew = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                    if (rsNew != null && RunManager.Instance.IsInProgress && rsNew.CurrentRoom != null)
+                    {
+                        _pendingLocalSlReload = false;
+                        _pendingLocalSlPhase = 0;
+                        LocalRoomRestartSlController.NotifyReloadCompleted();
+                        try { AiTeammateUiToggleOverlay.UpdateButtons(); } catch { }
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][LocalSL] Room restart SL complete! floor={0} players={1}",
+                            rsNew.TotalFloor,
+                            rsNew.Players != null ? rsNew.Players.Count : 0));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _pendingLocalSlReload = false;
+                _pendingLocalSlPhase = 0;
+                string err = ex.GetType().Name + ": " + ex.Message;
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] TickLocalRoomRestartSl error: " + err);
+                LocalRoomRestartSlController.NotifyReloadFailed(err);
+            }
+        }
+
         public static bool StartLoadedLocalDuoRunWithStack(NSubmenuStack stack, SerializableRun run)
         {
             try
@@ -10563,7 +11446,7 @@ namespace AiTeammate
         }
 
         public static void BeginEventPostfix(EventSynchronizer __instance)
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;  // #5.184 P0 / #5.264 singleplayer silence
 
             try
             {
@@ -10580,6 +11463,7 @@ namespace AiTeammate
                 {
                     try
                     {
+                        if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;
                         if (RunManager.Instance == null || RunManager.Instance.EventSynchronizer == null) return;
                         FlowCoordinator.ResolveAllBotsPendingEvent(RunManager.Instance.EventSynchronizer);
                     }

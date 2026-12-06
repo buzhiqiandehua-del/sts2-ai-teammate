@@ -223,6 +223,18 @@ namespace AiTeammate
 
 		public static bool HighPerformanceCombatAi = true;
 
+		public static bool WaitForHumanFirst
+		{
+			get { return HumanFirstTurnGate.WaitForHumanFirstEnabled; }
+			set { HumanFirstTurnGate.WaitForHumanFirstEnabled = value; }
+		}
+
+		public static bool AutoAdvanceUnknownModModal
+		{
+			get { return ModCompatModalAndVoteGuard.AutoAdvanceUnknownModModal; }
+			set { ModCompatModalAndVoteGuard.AutoAdvanceUnknownModModal = value; }
+		}
+
 		public static bool IsHighPerformanceCombatAiEffective()
 		{
 			try
@@ -2109,17 +2121,28 @@ namespace AiTeammate
 			}
 			try
 			{
-				string path = Path.Combine("mods", "AiTeammate", "aiteammate_settings.json");
-				if (!File.Exists(path))
+				string path = ModEntry.ResolvedSettingsPath;
+				if (string.IsNullOrEmpty(path))
 				{
-					string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-					string text = Path.Combine(baseDirectory ?? "", "mods", "AiTeammate", "aiteammate_settings.json");
-					if (File.Exists(text))
+					string asmLoc = null;
+					try { asmLoc = typeof(FlowCoordinator).Assembly.Location; } catch { }
+					string curDir = null;
+					try { curDir = Directory.GetCurrentDirectory(); } catch { }
+					string[] candidates = ModEntry.ResolveSettingsPathCandidates(asmLoc, AppDomain.CurrentDomain.BaseDirectory, curDir);
+					for (int i = 0; i < candidates.Length; i++)
 					{
-						path = text;
+						if (File.Exists(candidates[i]))
+						{
+							path = candidates[i];
+							break;
+						}
+					}
+					if (string.IsNullOrEmpty(path) && candidates.Length > 0)
+					{
+						path = candidates[0];
 					}
 				}
-				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false");
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"autoAdvanceUnknownModModal\": {23}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false");
 				File.WriteAllText(path, contents);
 				GD.Print(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
 			}
@@ -7696,9 +7719,9 @@ namespace AiTeammate
 				if (!string.IsNullOrEmpty(text7))
 				{
 					string text10 = text7.ToLowerInvariant();
-					// #5.240 Task 3.2: High-HP (>=78%) P2 with upgradable cards must not allow SpireStrategist to
+					// #5.240 / #5.267: High-HP (>=75%) P2 with upgradable cards must not allow SpireStrategist to
 					// force Heal over Smith, and SpireStrategist must not erase a teammate-saving Mend choice.
-					bool healBlockedHighHp = text10 == "heal" && num5 >= 0.78 && num7 >= 0 && flag2;
+					bool healBlockedHighHp = text10 == "heal" && num5 >= 0.75 && num7 >= 0 && flag2;
 					bool mendLocked = string.Equals(chosenKind, "mend", StringComparison.OrdinalIgnoreCase) && num8 >= 0;
 					bool flag4 = !healBlockedHighHp && !mendLocked && ((text10 == "smith" && num7 >= 0) || (text10 == "heal" && num6 >= 0));
 					bool flag5 = string.IsNullOrEmpty(chosenKind) || chosenKind == "smith" || chosenKind == "heal" || chosenKind == "mend";
@@ -9656,7 +9679,7 @@ namespace AiTeammate
 		{
 			public static void RunManagerLaunchPrefix()
 			{
-				if (!ObserverMode.IsObserverOnlyActive())
+				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					TurnCoordinator.ResetRunStartIdentityState();
 				}
@@ -9664,7 +9687,7 @@ namespace AiTeammate
 
 			public static void RunManagerLaunchPostfix()
 			{
-				if (!ObserverMode.IsObserverOnlyActive())
+				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					TurnCoordinator.ResetRunStartIdentityToP1("run-manager-launch");
 					try { ReloadGenerationWatchdog5_262.TickObserveLive(); } catch { }
@@ -9676,7 +9699,7 @@ namespace AiTeammate
 		{
 			public static bool Prefix(NEndTurnButton __instance, ref object newState)
 			{
-				if (ObserverMode.IsObserverOnlyActive())
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					return true;
 				}
@@ -11127,20 +11150,36 @@ namespace AiTeammate
 		{
 			public static void Postfix(object __instance)
 			{
-				if (ObserverMode.IsObserverOnlyActive())
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					return;
 				}
 				try
 				{
-					if (FlowCoordinator.AutoEventEnabled && __instance != null && !FlowCoordinator.IsSubPageManualInteracting)
+					if (!FlowCoordinator.AutoEventEnabled || __instance == null || FlowCoordinator.IsSubPageManualInteracting)
 					{
-						Player player = FlowCoordinator.GetPlayer2();
-						if (player != null)
-						{
-							FlowCoordinator.ResolveAllBotsPendingEvent(__instance);
-						}
+						return;
 					}
+					int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+					Callable.From(delegate
+					{
+						try
+						{
+							if (!ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen)) return;
+							if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;
+							if (!FlowCoordinator.AutoEventEnabled || FlowCoordinator.IsSubPageManualInteracting) return;
+							if (RunManager.Instance == null || RunManager.Instance.EventSynchronizer == null) return;
+							Player player = FlowCoordinator.GetPlayer2();
+							if (player != null)
+							{
+								FlowCoordinator.ResolveAllBotsPendingEvent(RunManager.Instance.EventSynchronizer);
+							}
+						}
+						catch (Exception exInner)
+						{
+							GD.PrintErr("[AiTeammate][Flow] Deferred EventSynchronizerPendingProbePatch exception: " + exInner);
+						}
+					}).CallDeferred();
 				}
 				catch (Exception ex)
 				{
@@ -14983,7 +15022,7 @@ namespace AiTeammate
 				catch
 				{
 				}
-				if (ObserverMode.IsObserverOnlyActive())
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					return;
 				}
@@ -15017,7 +15056,7 @@ namespace AiTeammate
 		{
 			public static void Prefix(NEventRoom __instance)
 			{
-				if (ObserverMode.IsObserverOnlyActive())
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					return;
 				}
@@ -15074,9 +15113,9 @@ namespace AiTeammate
 
 			public static Exception Finalizer(Exception __exception, NEventRoom __instance)
 			{
-				if (ObserverMode.IsObserverOnlyActive())
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 				{
-					return null;
+					return __exception;
 				}
 				try
 				{
@@ -15101,7 +15140,7 @@ namespace AiTeammate
 
 			public static void Postfix(NEventRoom __instance)
 			{
-				if (ObserverMode.IsObserverOnlyActive())
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					return;
 				}
@@ -15147,7 +15186,7 @@ namespace AiTeammate
 				catch
 				{
 				}
-				if (!ObserverMode.IsObserverOnlyActive())
+				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					TurnCoordinator.CheckAndRecoverRunIdentity("RunManager.EnterRoom");
 					TurnCoordinator.GuardPendingChoicesBeforeLeave("RunManager.EnterRoom");
@@ -15157,7 +15196,7 @@ namespace AiTeammate
 
 			public static void RunManagerEnterRoomPostfix(AbstractRoom room)
 			{
-				if (!ObserverMode.IsObserverOnlyActive())
+				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					TurnCoordinator.OnRoomSettled("RunManager.EnterRoom");
 					if (room is MerchantRoom)
@@ -15179,7 +15218,7 @@ namespace AiTeammate
 				catch
 				{
 				}
-				if (!ObserverMode.IsObserverOnlyActive())
+				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					TurnCoordinator.GuardPendingChoicesBeforeLeave("AbstractRoom.Enter");
 					TurnCoordinator.OnRoomEnterBegin("AbstractRoom.Enter");
@@ -15188,7 +15227,7 @@ namespace AiTeammate
 
 			public static void AbstractRoomEnterPostfix(AbstractRoom __instance)
 			{
-				if (!ObserverMode.IsObserverOnlyActive())
+				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 				{
 					TurnCoordinator.OnRoomSettled("AbstractRoom.Enter");
 				}

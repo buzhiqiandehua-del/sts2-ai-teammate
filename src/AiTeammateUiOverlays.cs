@@ -166,6 +166,10 @@ namespace AiTeammate
 
 		private const string HotkeyHoldKillAction = "aiteammate_toggle_hold_kill_f9";
 
+		private const string HotkeyCoopSyncAction = "aiteammate_toggle_coop_sync_f10";
+
+		private const string HotkeyReleaseAiTurnAction = "aiteammate_release_ai_turn_f7";
+
 		private static AiTeammateUiToggleOverlay _instance;
 
 		private Control _root;
@@ -187,6 +191,22 @@ namespace AiTeammate
 		private Button _btnHoldKill;
 
 		private Button _btnPerfMode;
+
+		private Button _btnCoopSyncMode;
+
+		private Button _btnReleaseAiTurn;
+
+		private Button _btnLocalRoomRestart;
+
+		private Label _modCompatHintLabel;
+
+		private bool _lastWaitingForP1Ui = false;
+
+		private string _lastModCompatNoticeUi = "";
+
+		private LocalSlState _lastLocalSlStateUi = LocalSlState.Idle;
+
+		private bool _lastLocalSlVisibleUi = false;
 
 		private StyleBoxFlat _panelStyle;
 
@@ -238,7 +258,7 @@ namespace AiTeammate
 
 		private bool _isCollapsed = true;
 
-		public static readonly string[] SupportedToggleButtons = new string[2] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅" };
+		public static readonly string[] SupportedToggleButtons = new string[3] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅", "协同: 同步配合/等我先手 [F10]" };
 
 		public static bool IsReviewUiDebugEnabled()
 		{
@@ -393,6 +413,39 @@ namespace AiTeammate
 						_instance._btnPerfMode.TooltipText = "战斗算力模式：高性能(CrossAttn精排) / 流畅(低配省电，跳过精排并收紧40%搜索上限)";
 						_instance._btnPerfMode.Pressed += OnPerfModePressed;
 						_instance._vbox.AddChild(_instance._btnPerfMode, false, InternalMode.Disabled);
+						_instance._btnCoopSyncMode = new Button();
+						_instance._btnCoopSyncMode.CustomMinimumSize = new Vector2(185f, 28f);
+						_instance._btnCoopSyncMode.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnCoopSyncMode.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnCoopSyncMode.TooltipText = "协同节奏：同步配合 / 等我先手（每回合等人类打完或按 F7 / 结束回合再放行 AI）(F10)";
+						_instance._btnCoopSyncMode.Pressed += OnCoopSyncModePressed;
+						_instance._vbox.AddChild(_instance._btnCoopSyncMode, false, InternalMode.Disabled);
+						_instance._btnReleaseAiTurn = new Button();
+						_instance._btnReleaseAiTurn.CustomMinimumSize = new Vector2(185f, 28f);
+						_instance._btnReleaseAiTurn.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnReleaseAiTurn.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnReleaseAiTurn.Text = "放行 AI 行动 [F7]";
+						_instance._btnReleaseAiTurn.TooltipText = "在『等我先手』模式下立即放行全体 AI 队友执行本回合操作 (F7)";
+						_instance._btnReleaseAiTurn.Visible = false;
+						_instance._btnReleaseAiTurn.Pressed += OnReleaseAiTurnPressed;
+						_instance._vbox.AddChild(_instance._btnReleaseAiTurn, false, InternalMode.Disabled);
+						_instance._btnLocalRoomRestart = new Button();
+						_instance._btnLocalRoomRestart.CustomMinimumSize = new Vector2(185f, 28f);
+						_instance._btnLocalRoomRestart.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnLocalRoomRestart.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnLocalRoomRestart.Text = LocalRoomRestartSlController.LabelIdle;
+						_instance._btnLocalRoomRestart.TooltipText = "重载本房间入口存档并自动重连本地 AI 队友（需 2.5 秒内二次点击确认；仅本地 AI 联机生效）";
+						_instance._btnLocalRoomRestart.Visible = false;
+						_instance._btnLocalRoomRestart.Pressed += OnLocalRoomRestartPressed;
+						_instance._vbox.AddChild(_instance._btnLocalRoomRestart, false, InternalMode.Disabled);
+						_instance._modCompatHintLabel = new Label();
+						_instance._modCompatHintLabel.AddThemeFontSizeOverride("font_size", 11);
+						_instance._modCompatHintLabel.AddThemeColorOverride("font_color", new Color(1f, 0.85f, 0.35f, 0.98f));
+						_instance._modCompatHintLabel.MouseFilter = Control.MouseFilterEnum.Ignore;
+						_instance._modCompatHintLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+						_instance._modCompatHintLabel.CustomMinimumSize = new Vector2(185f, 0f);
+						_instance._modCompatHintLabel.Visible = false;
+						_instance._vbox.AddChild(_instance._modCompatHintLabel, false, InternalMode.Disabled);
 						_instance.ApplyCollapsedState();
 						if (debugSearchTree)
 						{
@@ -530,6 +583,20 @@ namespace AiTeammate
 					InputEventKey inputEventKey2 = new InputEventKey();
 					inputEventKey2.Keycode = Key.F9;
 					InputMap.ActionAddEvent("aiteammate_toggle_hold_kill_f9", inputEventKey2);
+					if (!InputMap.HasAction(HotkeyCoopSyncAction))
+					{
+						InputMap.AddAction(HotkeyCoopSyncAction);
+					}
+					InputEventKey inputEventKey3 = new InputEventKey();
+					inputEventKey3.Keycode = Key.F10;
+					InputMap.ActionAddEvent(HotkeyCoopSyncAction, inputEventKey3);
+					if (!InputMap.HasAction(HotkeyReleaseAiTurnAction))
+					{
+						InputMap.AddAction(HotkeyReleaseAiTurnAction);
+					}
+					InputEventKey inputEventKey4 = new InputEventKey();
+					inputEventKey4.Keycode = Key.F7;
+					InputMap.ActionAddEvent(HotkeyReleaseAiTurnAction, inputEventKey4);
 					_hotkeysRegistered = true;
 				}
 			}
@@ -571,13 +638,15 @@ namespace AiTeammate
 
 		private void ApplyCollapsedState()
 		{
+			bool waitingP1 = HumanFirstTurnGate.IsWaitingForP1;
+			string compatNotice = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
 			if (_btnFold != null)
 			{
 				_btnFold.Text = (_isCollapsed ? "[+]" : "[-]");
 			}
 			if (_titleLabel != null)
 			{
-				_titleLabel.Text = (_isCollapsed ? "AI" : "AI队友 UI 开关");
+				_titleLabel.Text = (_isCollapsed ? (waitingP1 ? "AI [等先手·F7]" : "AI") : "AI队友 UI 开关");
 			}
 			if (_panelStyle != null)
 			{
@@ -598,6 +667,24 @@ namespace AiTeammate
 			if (_btnPerfMode != null)
 			{
 				_btnPerfMode.Visible = !_isCollapsed;
+			}
+			if (_btnCoopSyncMode != null)
+			{
+				_btnCoopSyncMode.Visible = !_isCollapsed;
+			}
+			if (_btnReleaseAiTurn != null)
+			{
+				_btnReleaseAiTurn.Visible = waitingP1;
+			}
+			if (_btnLocalRoomRestart != null)
+			{
+				bool slAllowed = LocalDuoHost.CanShowLocalRoomRestartUi();
+				_btnLocalRoomRestart.Visible = !_isCollapsed && slAllowed;
+			}
+			if (_modCompatHintLabel != null)
+			{
+				_modCompatHintLabel.Text = compatNotice;
+				_modCompatHintLabel.Visible = !string.IsNullOrEmpty(compatNotice);
 			}
 			if (_panel != null)
 			{
@@ -748,6 +835,47 @@ namespace AiTeammate
 				_instance._btnPerfMode.Text = (hiPerf ? "算力: 高性能" : "算力: 流畅");
 				_instance._btnPerfMode.AddThemeColorOverride("font_color", hiPerf ? new Color(0.45f, 0.92f, 0.72f) : new Color(0.95f, 0.82f, 0.45f));
 			}
+			if (_instance._btnCoopSyncMode != null)
+			{
+				bool waitFirst = FlowCoordinator.WaitForHumanFirst;
+				_instance._btnCoopSyncMode.Text = (waitFirst ? "协同: 等我先手 [F10]" : "协同: 同步配合 [F10]");
+				_instance._btnCoopSyncMode.AddThemeColorOverride("font_color", waitFirst ? new Color(1f, 0.82f, 0.35f) : new Color(0.75f, 0.9f, 1f, 0.95f));
+			}
+			if (_instance._btnReleaseAiTurn != null)
+			{
+				bool waitingP1 = HumanFirstTurnGate.IsWaitingForP1;
+				_instance._btnReleaseAiTurn.Visible = waitingP1;
+				_instance._btnReleaseAiTurn.AddThemeColorOverride("font_color", new Color(0.45f, 1f, 0.55f));
+			}
+			if (_instance._btnLocalRoomRestart != null)
+			{
+				double nowSec = LocalRoomRestartSlController.NowSeconds();
+				bool slAllowed = LocalDuoHost.CanShowLocalRoomRestartUi();
+				LocalSlState slState = LocalRoomRestartSlController.State;
+				string slText = LocalRoomRestartSlController.GetButtonText(nowSec);
+				bool slDisabled = LocalRoomRestartSlController.IsButtonDisabled(nowSec);
+				slState = LocalRoomRestartSlController.State;
+				_instance._btnLocalRoomRestart.Visible = !_instance._isCollapsed && slAllowed;
+				_instance._btnLocalRoomRestart.Text = slText;
+				_instance._btnLocalRoomRestart.Disabled = slDisabled;
+				Color slColor = new Color(0.88f, 0.92f, 0.98f, 0.95f);
+				if (slState == LocalSlState.ArmedConfirm)
+				{
+					slColor = new Color(1f, 0.62f, 0.25f);
+				}
+				else if (slState == LocalSlState.NoSaveNotice)
+				{
+					slColor = new Color(1f, 0.45f, 0.45f);
+				}
+				else if (slState == LocalSlState.Reloading)
+				{
+					slColor = new Color(0.75f, 0.85f, 0.95f);
+				}
+				_instance._btnLocalRoomRestart.AddThemeColorOverride("font_color", slColor);
+				_instance._lastLocalSlStateUi = slState;
+				_instance._lastLocalSlVisibleUi = slAllowed;
+			}
+			_instance.ApplyCollapsedState();
 			if (_instance._treePanel != null)
 			{
 				_instance._treePanel.Visible = FlowCoordinator.ShowSearchTreeUi;
@@ -777,6 +905,68 @@ namespace AiTeammate
 		private static void OnPerfModePressed()
 		{
 			ToggleHighPerformanceCombatAi("click-perf-mode-btn");
+		}
+
+		public static void ToggleCoopWaitForHumanFirst(string source)
+		{
+			bool next = HumanFirstTurnGate.ToggleWaitForHumanFirst(source);
+			FlowCoordinator.SaveSettings(source);
+			GD.Print(string.Format("[AiTeammate][UI] coop-mode={0} source={1}", next ? "wait_for_human_first" : "sync", source));
+			UpdateButtons();
+		}
+
+		private static void OnCoopSyncModePressed()
+		{
+			ToggleCoopWaitForHumanFirst("click-coop-sync-btn");
+		}
+
+		public static void ReleaseHumanFirstAiTurn(string source)
+		{
+			int round = -1;
+			try
+			{
+				CombatManager cm = CombatManager.Instance;
+				CombatState cs = (cm != null) ? cm.DebugOnlyGetState() : null;
+				if (cs != null) round = cs.RoundNumber;
+			}
+			catch { }
+			int gen = ReloadGenerationWatchdog5_262.CombatGen;
+			bool changed = HumanFirstTurnGate.ReleaseForCurrentRound(round, gen, source ?? "manual-release");
+			GD.Print(string.Format("[AiTeammate][Coop] human-first-release round={0} gen={1} changed={2} source={3}", round, gen, changed, source ?? "unknown"));
+			UpdateButtons();
+		}
+
+		private static void OnReleaseAiTurnPressed()
+		{
+			ReleaseHumanFirstAiTurn("click-release-ai-turn-btn");
+		}
+
+		private static void OnLocalRoomRestartPressed()
+		{
+			try
+			{
+				double nowSec = LocalRoomRestartSlController.NowSeconds();
+				bool canTrigger = LocalDuoHost.CanShowLocalRoomRestartUi();
+				bool hasSave = canTrigger && LocalDuoHost.HasValidLocalSlSave();
+				string statusText;
+				bool shouldTrigger;
+				LocalRoomRestartSlController.OnClick(nowSec, canTrigger, hasSave, out statusText, out shouldTrigger);
+				if (shouldTrigger)
+				{
+					string failReason;
+					if (!LocalDuoHost.TryTriggerLocalRoomRestartSL(out failReason))
+					{
+						LocalRoomRestartSlController.NotifyReloadFailed(failReason ?? "trigger-failed");
+					}
+				}
+				UpdateButtons();
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] OnLocalRoomRestartPressed error: " + ex.Message);
+				LocalRoomRestartSlController.NotifyReloadFailed(ex.GetType().Name);
+				UpdateButtons();
+			}
 		}
 
 		public static void ToggleReviewPause(string source)
@@ -1340,6 +1530,40 @@ namespace AiTeammate
 			_lastRenderedSnapshotVersion = NativeTacticalRlEngine.SnapshotVersion;
 		}
 
+		private static double _lastLiveUiSyncAtSec = -1.0;
+
+		public static void TickLiveUiSync()
+		{
+			try
+			{
+				if (HeadlessClimbRuntime.IsHeadlessActive) return;
+				if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
+				double slNowSec = LocalRoomRestartSlController.NowSeconds();
+				if (_lastLiveUiSyncAtSec >= 0.0 && (slNowSec - _lastLiveUiSyncAtSec) < 0.1) return;
+				_lastLiveUiSyncAtSec = slNowSec;
+				bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
+				string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
+				bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
+				LocalSlState slStateNow = LocalRoomRestartSlController.State;
+				bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
+				if (waitingNow != _instance._lastWaitingForP1Ui
+					|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
+					|| slExpired
+					|| slStateNow != _instance._lastLocalSlStateUi
+					|| slVisibleNow != _instance._lastLocalSlVisibleUi)
+				{
+					_instance._lastWaitingForP1Ui = waitingNow;
+					_instance._lastModCompatNoticeUi = noticeNow;
+					_instance._lastLocalSlStateUi = slStateNow;
+					_instance._lastLocalSlVisibleUi = slVisibleNow;
+					UpdateButtons();
+				}
+			}
+			catch
+			{
+			}
+		}
+
 		public override void _Process(double delta)
 		{
 			base.Visible = true;
@@ -1370,6 +1594,32 @@ namespace AiTeammate
 			if (Input.IsActionJustPressed("aiteammate_toggle_hold_kill_f9"))
 			{
 				ToggleHoldKill("hotkey-F9");
+			}
+			if (Input.IsActionJustPressed(HotkeyCoopSyncAction))
+			{
+				ToggleCoopWaitForHumanFirst("hotkey-F10");
+			}
+			if (Input.IsActionJustPressed(HotkeyReleaseAiTurnAction))
+			{
+				ReleaseHumanFirstAiTurn("hotkey-F7");
+			}
+			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
+			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
+			double slNowSec = LocalRoomRestartSlController.NowSeconds();
+			bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
+			LocalSlState slStateNow = LocalRoomRestartSlController.State;
+			bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
+			if (waitingNow != _lastWaitingForP1Ui
+				|| !string.Equals(noticeNow, _lastModCompatNoticeUi, StringComparison.Ordinal)
+				|| slExpired
+				|| slStateNow != _lastLocalSlStateUi
+				|| slVisibleNow != _lastLocalSlVisibleUi)
+			{
+				_lastWaitingForP1Ui = waitingNow;
+				_lastModCompatNoticeUi = noticeNow;
+				_lastLocalSlStateUi = slStateNow;
+				_lastLocalSlVisibleUi = slVisibleNow;
+				UpdateButtons();
 			}
 			_treeRefreshAccum += delta;
 			if (_treeUiDirty || _lastRenderedSnapshotVersion != NativeTacticalRlEngine.SnapshotVersion || _treeRefreshAccum >= 0.1)

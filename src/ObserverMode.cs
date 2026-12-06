@@ -40,6 +40,11 @@ namespace AiTeammate
         /// the other side, so it must NEVER be treated as remote multiplayer.
         /// </summary>
         public bool IsLocalDuoHostActive;
+        /// <summary>
+        /// Directive #5.264 Task 4: TRUE when RunManager currently has an active RunState.
+        /// Distinguishes an active vanilla singleplayer run from main-menu/lobby idle screens.
+        /// </summary>
+        public bool HasRunState;
     }
 
     public static class ObserverMode
@@ -115,6 +120,39 @@ namespace AiTeammate
             int bit = 1 << Math.Max(0, rosterIndex);
             if ((aiSlots & bit) != 0) return "ai";
             return isLocalPlayer ? "human_local" : "human_remote";
+        }
+
+        /// <summary>
+        /// Directive #5.264 Task 4: PURE check deciding whether vanilla singleplayer silent mode is active.
+        /// Returns false in headless/AutoTest, when info is null, when LocalDuoHost is active,
+        /// or in any 2P+ / non-singleplayer run.
+        /// </summary>
+        public static bool IsVanillaSingleplayerSilent(ObserverRuntimeInfo info, bool isHeadlessOrAutoTest)
+        {
+            if (isHeadlessOrAutoTest) return false;
+            if (info == null) return false;
+            if (info.IsLocalDuoHostActive) return false;
+            if (info.HasNetService && info.NetGameType == 1 && info.PlayerCount <= 1) return true;
+            if (!info.HasNetService && info.IsSingleplayerOrFakeMultiplayer && info.PlayerCount == 1 && info.HasRunState) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Live wrapper for vanilla singleplayer silent mode. Fails closed (false) on any error.
+        /// </summary>
+        public static bool IsVanillaSingleplayerSilent()
+        {
+            try
+            {
+                bool isHeadlessOrAuto = HeadlessClimbRuntime.IsHeadlessActive || LocalDuoHost.IsDualAiTestEnv();
+                if (isHeadlessOrAuto) return false;
+                ObserverRuntimeInfo info = DetectRuntime();
+                return IsVanillaSingleplayerSilent(info, isHeadlessOrAuto);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>Live wrapper: reads current game state reflectively (never throws) and delegates to the pure decision.</summary>
@@ -277,6 +315,14 @@ namespace AiTeammate
                 var stProp = rmType.GetProperty("State",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 object state = stProp != null ? stProp.GetValue(rm, null) : null;
+                if (state == null)
+                {
+                    var stMethod = rmType.GetMethod("DebugOnlyGetState",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, Type.EmptyTypes, null);
+                    if (stMethod != null) state = stMethod.Invoke(rm, null);
+                }
+                info.HasRunState = state != null;
                 if (state != null)
                 {
                     var plProp = state.GetType().GetProperty("Players",

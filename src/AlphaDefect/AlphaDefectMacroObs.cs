@@ -50,6 +50,12 @@ namespace AiTeammate.AlphaDefect
             return (index >= 0 && index < _keys.Count) ? _keys[index] : "";
         }
 
+        public bool ContainsKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            return _ids.ContainsKey(key) || _aliases.ContainsKey(key);
+        }
+
         public IList<string> GetAliasNamesForId(int id)
         {
             List<string> list;
@@ -703,12 +709,14 @@ namespace AiTeammate.AlphaDefect
                 }
                 int healActual, healNominal, healExtra;
                 ComputeRestHealInfo(player, out healActual, out healNominal, out healExtra);
+                bool vocabHasRestore = vocab != null && vocab.ContainsKey("REST:RESTORE");
 
                 for (int i = 0; i < options.Count; i++)
                 {
                     RestSiteOption ro = options[i];
                     if (ro == null || !ro.IsEnabled) continue;
                     if (ro is MendRestSiteOption || string.Equals(ro.OptionId, "MEND", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!vocabHasRestore && (ro is RestoreRestSiteOption || string.Equals(ro.OptionId, "RESTORE", StringComparison.OrdinalIgnoreCase))) continue;
                     if (ro is HealRestSiteOption && canSmith && healActual == 0 && healExtra == 0) continue;
                     CandEntry ch = new CandEntry();
                     ch.Kind = ActionRestOption;
@@ -883,6 +891,14 @@ namespace AiTeammate.AlphaDefect
             FillHeader(s, me, decisionKind, unclaimedCardRewards);
         }
 
+        public static float SanitizeFeature(float v, float min, float max)
+        {
+            if (float.IsNaN(v) || float.IsInfinity(v)) return 0f;
+            if (v < min) return min;
+            if (v > max) return max;
+            return v;
+        }
+
         private void BeginToken()
         {
             Array.Clear(_f, 0, _f.Length);
@@ -923,9 +939,9 @@ namespace AiTeammate.AlphaDefect
             }
             catch { }
             _f[2] = ascLevel;
-            _f[3] = me != null ? me.Gold : 0;
-            _f[4] = (me != null && me.Creature != null) ? me.Creature.CurrentHp : 0;
-            _f[5] = (me != null && me.Creature != null) ? me.Creature.MaxHp : 0;
+            _f[3] = SanitizeFeature(me != null ? me.Gold : 0, 0f, 99999f);
+            _f[4] = SanitizeFeature((me != null && me.Creature != null) ? me.Creature.CurrentHp : 0, 0f, 9999f);
+            _f[5] = SanitizeFeature((me != null && me.Creature != null) ? me.Creature.MaxHp : 0, 0f, 9999f);
             // _f[6..10] = 0 out of combat
             _f[11] = (me != null && me.PotionSlots != null) ? me.PotionSlots.Count : 0;
             _f[12] = (me != null && me.Deck != null && me.Deck.Cards != null) ? me.Deck.Cards.Count : 0;
@@ -977,8 +993,8 @@ namespace AiTeammate.AlphaDefect
         {
             if (me == null) return;
             BeginToken();
-            _f[0] = me.Creature != null ? me.Creature.CurrentHp : 0;
-            _f[1] = me.Creature != null ? me.Creature.MaxHp : 0;
+            _f[0] = SanitizeFeature(me.Creature != null ? me.Creature.CurrentHp : 0, 0f, 9999f);
+            _f[1] = SanitizeFeature(me.Creature != null ? me.Creature.MaxHp : 0, 0f, 9999f);
             _f[3] = 1f;
             _f[5] = 1f;
             int charId = me.Character != null ? _vocab.IdModel(me.Character, ref _frameOov) : 0;
@@ -1001,18 +1017,18 @@ namespace AiTeammate.AlphaDefect
             {
                 if (c.EnergyCost != null)
                 {
-                    _f[0] = c.EnergyCost.CostsX ? 0f : (float)c.EnergyCost.GetWithModifiers(CostModifiers.Local);
+                    _f[0] = SanitizeFeature(c.EnergyCost.CostsX ? 0f : (float)c.EnergyCost.GetWithModifiers(CostModifiers.Local), -1f, 15f);
                     _f[1] = c.EnergyCost.CostsX ? 1f : 0f;
                 }
             }
             catch { }
             try
             {
-                _f[2] = c.CurrentStarCost;
+                _f[2] = SanitizeFeature(c.CurrentStarCost, 0f, 15f);
                 if (c.HasStarCostX) { _f[1] = 2f; _f[2] = 0f; }
             }
             catch { }
-            _f[3] = c.CurrentUpgradeLevel;
+            _f[3] = SanitizeFeature(c.CurrentUpgradeLevel, 0f, 99f);
             _f[4] = 0f; // not in hand
 
             int other = 0;
@@ -1029,18 +1045,18 @@ namespace AiTeammate.AlphaDefect
                         if (v == null) continue;
                         if (name == "Damage" || name == "CalculatedDamage" || name == "OstyDamage")
                         {
-                            if (pass) _f[5] = (float)v.BaseValue;
+                            if (pass) _f[5] = SanitizeFeature((float)v.BaseValue, 0f, 999f);
                         }
                         else if (name == "Block" || name == "CalculatedBlock")
                         {
-                            if (pass) _f[6] = (float)v.BaseValue;
+                            if (pass) _f[6] = SanitizeFeature((float)v.BaseValue, 0f, 999f);
                         }
                         else if (name == "CalculationBase" || name == "CalculationExtra")
                         {
                         }
                         else if (name != null && name.StartsWith("Calculated", StringComparison.Ordinal) == pass && other < 2)
                         {
-                            _f[7 + other++] = (float)v.BaseValue;
+                            _f[7 + other++] = SanitizeFeature((float)v.BaseValue, -999f, 999f);
                         }
                     }
                 }
@@ -1203,9 +1219,13 @@ namespace AiTeammate.AlphaDefect
         private void AddRelic(RelicModel r, Player me, int zone)
         {
             BeginToken();
-            _f[0] = r.DisplayAmount;
-            _f[1] = r.ShowCounter ? 1f : 0f;
-            _f[2] = r.IsUsedUp ? 1f : 0f;
+            try
+            {
+                _f[0] = SanitizeFeature(r.DisplayAmount, -99f, 999f);
+                _f[1] = r.ShowCounter ? 1f : 0f;
+                _f[2] = r.IsUsedUp ? 1f : 0f;
+            }
+            catch { }
             try
             {
                 _f[3] = r.IsWax ? 1f : 0f;
@@ -2485,9 +2505,19 @@ namespace AiTeammate.AlphaDefect
             MacroEncodedFrame frame = new MacroEncodedFrame();
             frame.Header = (long[])_header.Clone();
             frame.TokInts = _ti.ToArray();
-            frame.TokFeats = _tf.ToArray();
+            float[] tf = _tf.ToArray();
+            for (int i = 0; i < tf.Length; i++)
+            {
+                if (float.IsNaN(tf[i]) || float.IsInfinity(tf[i])) tf[i] = 0f;
+            }
+            frame.TokFeats = tf;
             frame.CandInts = _ci.ToArray();
-            frame.CandFeats = _cf.ToArray();
+            float[] cf = _cf.ToArray();
+            for (int i = 0; i < cf.Length; i++)
+            {
+                if (float.IsNaN(cf[i]) || float.IsInfinity(cf[i])) cf[i] = 0f;
+            }
+            frame.CandFeats = cf;
             frame.NumTokens = _ti.Count / TokIntsStride;
             frame.NumCands = _ci.Count / CandIntsStride;
             frame.FrameOovCount = _frameOov;

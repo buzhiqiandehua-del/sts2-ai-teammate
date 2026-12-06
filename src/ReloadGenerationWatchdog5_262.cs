@@ -150,6 +150,25 @@ namespace AiTeammate
             return false;
         }
 
+        public static void ForceBumpForLocalReload(string reason, bool purgeLiveRuntime = true)
+        {
+            lock (_sync)
+            {
+                Interlocked.Increment(ref _runGen);
+                Interlocked.Increment(ref _roomGen);
+                Interlocked.Increment(ref _combatGen);
+                _lastRunRef = null;
+                _lastRoomRef = null;
+                _lastCombatRef = null;
+                _lastCombatRound = -1;
+            }
+            Interlocked.Increment(ref _purgeCount);
+            if (purgeLiveRuntime)
+            {
+                PurgeAllTransientStates(reason ?? "LocalDuoRoomRestartSL", null, true, true, true);
+            }
+        }
+
         public static void TickObserveLive()
         {
             if (ObserverMode.IsObserverOnlyActive()) return;
@@ -176,6 +195,7 @@ namespace AiTeammate
             try { FlowCoordinator.ResetPostCombatStallTracking(reason ?? "fast-sl-reload"); } catch { }
             try { FlowCoordinator.ResetRewardRouteState(); } catch { }
 
+            try { LocalDuoHost.ClearPendingCombatSyncRetries(); } catch { }
             try { LocalDuoHost.ResetTransientStateForReload(reason ?? "fast-sl-reload"); } catch { }
             if (runChanged && newRunState != null)
             {
@@ -183,6 +203,9 @@ namespace AiTeammate
             }
 
             try { CoopPhaseScheduler5_232.ResetAll(); } catch { }
+            try { HumanFirstTurnGate.ResetAll(reason ?? "fast-sl-reload"); } catch { }
+            try { CombatCardBlacklistAndWatchdog.ResetAll(reason ?? "fast-sl-reload"); } catch { }
+            try { ModCompatModalAndVoteGuard.ResetAll(reason ?? "fast-sl-reload"); } catch { }
             if (runChanged || combatChanged)
             {
                 try { ShadowCoordinator.ResetForBattle(); } catch { }

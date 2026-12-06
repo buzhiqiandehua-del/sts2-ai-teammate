@@ -80,6 +80,27 @@ namespace AiTeammate
 
         }
 
+        public static string ResolvedSettingsPath
+        {
+            get { return ModEntry.ResolvedSettingsPath; }
+            set { ModEntry.ResolvedSettingsPath = value; }
+        }
+
+        public static string[] ResolveSettingsPathCandidates(string assemblyLocation, string appBaseDir, string currentDir)
+        {
+            return ModEntry.ResolveSettingsPathCandidates(assemblyLocation, appBaseDir, currentDir);
+        }
+
+        public static string GetDefaultSettingsJson()
+        {
+            return ModEntry.GetDefaultSettingsJson();
+        }
+
+        public static bool ParseBoolSetting(string content, string key, bool defaultValue)
+        {
+            return ModEntry.ParseBoolSetting(content, key, defaultValue);
+        }
+
     }
 
 
@@ -183,7 +204,7 @@ namespace AiTeammate
 
 
 
-        private static bool ParseBoolSetting(string content, string key, bool defaultValue)
+        public static bool ParseBoolSetting(string content, string key, bool defaultValue)
 
         {
 
@@ -229,6 +250,70 @@ namespace AiTeammate
 
 
 
+        public static string ResolvedSettingsPath = null;
+
+        private static void AddSettingsCandidate(List<string> list, HashSet<string> seen, string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (seen.Add(path))
+            {
+                list.Add(path);
+            }
+        }
+
+        public static string[] ResolveSettingsPathCandidates(string assemblyLocation, string appBaseDir, string currentDir)
+        {
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Priority 1: Assembly.Location directory (natively supports Steam Workshop steamapps\workshop\content\2868840\<id>\)
+            if (!string.IsNullOrEmpty(assemblyLocation))
+            {
+                try
+                {
+                    string asmDir = System.IO.Path.GetDirectoryName(assemblyLocation);
+                    if (!string.IsNullOrEmpty(asmDir))
+                    {
+                        AddSettingsCandidate(list, seen, System.IO.Path.Combine(asmDir, "aiteammate_settings.json"));
+                    }
+                }
+                catch { }
+            }
+            else if (!string.IsNullOrEmpty(appBaseDir))
+            {
+                // Priority 2: When Assembly.Location is empty, probe common Workshop & mods\AiTeammate paths relative to appBaseDir
+                try
+                {
+                    string wsPath = System.IO.Path.Combine(appBaseDir, "..", "..", "workshop", "content", "2868840", "3850470915", "aiteammate_settings.json");
+                    AddSettingsCandidate(list, seen, System.IO.Path.GetFullPath(wsPath));
+                }
+                catch { }
+                try
+                {
+                    AddSettingsCandidate(list, seen, System.IO.Path.Combine(appBaseDir, "mods", "AiTeammate", "aiteammate_settings.json"));
+                }
+                catch { }
+            }
+
+            // Priority 3: Standard appBaseDir, currentDir, and relative mods\AiTeammate\ paths
+            if (!string.IsNullOrEmpty(appBaseDir))
+            {
+                AddSettingsCandidate(list, seen, System.IO.Path.Combine(appBaseDir, "mods", "AiTeammate", "aiteammate_settings.json"));
+            }
+            if (!string.IsNullOrEmpty(currentDir))
+            {
+                AddSettingsCandidate(list, seen, System.IO.Path.Combine(currentDir, "mods", "AiTeammate", "aiteammate_settings.json"));
+            }
+            AddSettingsCandidate(list, seen, System.IO.Path.Combine("mods", "AiTeammate", "aiteammate_settings.json"));
+
+            return list.ToArray();
+        }
+
+        public static string GetDefaultSettingsJson()
+        {
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": true,\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false\n}";
+        }
+
         public static void LoadSettings()
 
         {
@@ -237,19 +322,13 @@ namespace AiTeammate
 
             {
 
+                string asmLocation = null;
+                try { asmLocation = typeof(ModEntry).Assembly.Location; } catch { }
                 var baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string curDir = null;
+                try { curDir = System.IO.Directory.GetCurrentDirectory(); } catch { }
 
-                var candidates = new string[]
-
-                {
-
-                    System.IO.Path.Combine(baseDir ?? "", "mods", "AiTeammate", "aiteammate_settings.json"),
-
-                    System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "mods", "AiTeammate", "aiteammate_settings.json"),
-
-                    System.IO.Path.Combine("mods", "AiTeammate", "aiteammate_settings.json")
-
-                };
+                var candidates = ResolveSettingsPathCandidates(asmLocation, baseDir, curDir);
 
 
 
@@ -273,7 +352,7 @@ namespace AiTeammate
 
 
 
-                if (settingsPath == null)
+                if (settingsPath == null && candidates.Length > 0)
 
                 {
 
@@ -293,11 +372,11 @@ namespace AiTeammate
 
                         }
 
-                         string defaultJson = "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true\n}";
+                        string defaultJson = GetDefaultSettingsJson();
 
                         System.IO.File.WriteAllText(settingsPath, defaultJson);
 
-                        GD.Print("[AiTeammate] Created default settings file: " + settingsPath);
+                        BattleTraceRecorder.SafePrint("[AiTeammate] Created default settings file: " + settingsPath);
 
                     }
 
@@ -305,11 +384,13 @@ namespace AiTeammate
 
                     {
 
-                        GD.PrintErr("[AiTeammate] Failed to write default settings file: " + exCreate.Message);
+                        BattleTraceRecorder.SafePrint("[AiTeammate] Failed to write default settings file: " + exCreate.Message);
 
                     }
 
                 }
+
+                ResolvedSettingsPath = settingsPath;
 
 
 
@@ -376,6 +457,8 @@ namespace AiTeammate
                      FlowCoordinator.ShowLocalMultiControlUi = ParseBoolSetting(content, "showLocalMultiControlUi", false);
                      FlowCoordinator.ShowSearchTreeUi = AiTeammateUiToggleOverlay.IsSearchTreeDebugEnabled() && ParseBoolSetting(content, "showSearchTreeUi", false);
                      FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", true);
+                     FlowCoordinator.WaitForHumanFirst = ParseBoolSetting(content, "waitForHumanFirst", false);
+                     FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
                      if (parsedReviewMode >= 0 && parsedReviewMode <= 2)
                      {
@@ -386,7 +469,7 @@ namespace AiTeammate
                          FlowCoordinator.CombatReviewPauseEnabled = ParseBoolSetting(content, "combatReviewPauseEnabled", false);
                      }
                      SimWorkerServer.Enabled = ParseBoolSetting(content, "simWorkerEnabled", true);
-                     TurnCoordinator.UseNativeCombatEngine = ParseBoolSetting(content, "useNativeCombatEngine", false);
+                     TurnCoordinator.UseNativeCombatEngine = ParseBoolSetting(content, "useNativeCombatEngine", true);
                      int parsedWorkerPort = ParseIntSetting(content, "simWorkerPort", 18765);
                      if (parsedWorkerPort >= 1024 && parsedWorkerPort <= 65535) SimWorkerServer.Port = parsedWorkerPort;
 
@@ -2767,7 +2850,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
         public static bool EndPlayerTurnActionPrefix(MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction __instance, ref Task __result)
 
-        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return true;  // #5.184 P0 / #5.264 singleplayer silence
 
 
             try
@@ -3225,7 +3308,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
         }
 
         public static void SetUpCombatPrefix()
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;  // #5.184 P0 / #5.264 singleplayer silence
 
             try
             {
@@ -3248,7 +3331,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
             }
             catch { }
-            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;  // #5.184 P0 / #5.264 singleplayer silence
 
             try
             {
@@ -3414,7 +3497,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
             }
             catch { }
-            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;  // #5.184 P0 / #5.264 singleplayer silence
 
             AiTeammateUiToggleOverlay.MarkSearchTreeDirty();
             try
@@ -5808,7 +5891,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
         {
 
             __state = ModEntry.SuppressControlSwitchUi;
-            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return true;  // #5.184 P0 / #5.264 singleplayer silence
 
             try
 
@@ -6023,7 +6106,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
         {
 
             __state = ModEntry.SuppressControlSwitchUi;
-            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return true;  // #5.184 P0 / #5.264 singleplayer silence
 
             try
 
@@ -7006,7 +7089,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
         // Directive #5.105: Intercept LocalContext.GetMe on the active simulation thread only when ActiveSimPlayerOverride is set
         public static bool LocalContextGetMePrefix(ref Player __result)
         {
-            if (ObserverMode.IsObserverOnlyActive()) return true;   // #5.176 zero intrusion
+            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return true;   // #5.176 / #5.264 zero intrusion
             if (ActiveSimPlayerOverride != null)
             {
                 Player p = ActiveSimPlayerOverride as Player;
@@ -7020,14 +7103,14 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
         }
 
         public static bool IsMultiplayerSessionPrefix(ref bool __result)
-        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return true;  // #5.184 P0 / #5.264 singleplayer silence
 
             __result = false;
             return false;
         }
 
         public static bool GetSinglePlayerPrefix(object __0, ref object __result)
-        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return true;  // #5.184 P0 / #5.264 singleplayer silence
 
             try
             {
@@ -8248,7 +8331,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
 
 
         public static void OnEndedTurnLocallyPostfix()
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return;  // #5.184 P0 / #5.264 singleplayer silence
 
             AiTeammateUiToggleOverlay.MarkSearchTreeDirty();
             ulong endedOwner = TurnCoordinator.ResolveEndedTurnOwner();

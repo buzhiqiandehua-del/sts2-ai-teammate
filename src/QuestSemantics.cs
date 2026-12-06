@@ -358,6 +358,18 @@ namespace AiTeammate
             return ReadIntProperty(c, "KindleCount", 0) <= 0;
         }
 
+        public static double GetWuppyHpRatio(Player p)
+        {
+            RelicModel w = FindRelic(p, "Wuppy");
+            if (w == null) return 1.0;
+            int max = ReadIntProperty(w, "MaxHp", 0);
+            if (max <= 0) return 1.0;
+            int cur = ReadIntProperty(w, "CurrentHp", max);
+            if (cur <= 0) return 0.0;
+            if (cur >= max) return 1.0;
+            return (double)cur / (double)max;
+        }
+
         public static bool HasWuppyNeedsRestore(Player p)
         {
             RelicModel w = FindRelic(p, "Wuppy");
@@ -654,6 +666,7 @@ namespace AiTeammate
         public bool HasMeatCleaver;
         public bool PumpkinCandleExtinguished;
         public bool WuppyNeedsRestore;
+        public double WuppyHpRatio = 1.0;
         public bool HasMiniatureTent;
         public bool TeammateExists;
         public int DeckSize;
@@ -749,6 +762,7 @@ namespace AiTeammate
                 st.HasMeatCleaver = QuestCardSemanticRegistry.HasRelic(actor, "MeatCleaver");
                 st.PumpkinCandleExtinguished = QuestCardSemanticRegistry.PumpkinCandleExtinguished(actor);
                 st.WuppyNeedsRestore = QuestCardSemanticRegistry.HasWuppyNeedsRestore(actor);
+                st.WuppyHpRatio = QuestCardSemanticRegistry.GetWuppyHpRatio(actor);
                 st.HasMiniatureTent = QuestCardSemanticRegistry.HasMiniatureTent(actor);
                 st.TeammateExists = teammate != null;
                 IList<CardModel> deck = QuestCardSemanticRegistry.SafeDeck(actor);
@@ -993,8 +1007,18 @@ namespace AiTeammate
                 case "restore":
                     if (!st.WuppyNeedsRestore) return -1000.0;
                     if (selfHpRatio < 0.45) return -300.0;
-                    // Wuppy back to full HP- a pet-reliant deck's whole scaling engine.
-                    s = 72.0;
+                    if ((!isBeforeBoss && st.WuppyHpRatio >= 0.55) || (isBeforeBoss && st.WuppyHpRatio >= 0.65))
+                    {
+                        s = 28.0;
+                    }
+                    else if (st.WuppyHpRatio <= 0.35)
+                    {
+                        s = isBeforeBoss ? 96.0 : 92.0;
+                    }
+                    else
+                    {
+                        s = 68.0;
+                    }
                     break;
 
                 default:

@@ -146,7 +146,7 @@ namespace AiTeammate
 
 		public static bool IsWaiting = false;
 
-		public static bool UseNativeCombatEngine = false;
+		public static bool UseNativeCombatEngine = true;
 
 		public static bool VerboseHotPathLogs = System.Environment.GetEnvironmentVariable("AITEAMMATE_VERBOSE_LOGS") == "1";
 
@@ -2334,7 +2334,7 @@ namespace AiTeammate
 
 		public static void ResetRunStartIdentityToP1(string source)
 		{
-			if (ObserverMode.IsObserverOnlyActive())
+			if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 			{
 				return;
 			}
@@ -2424,7 +2424,7 @@ namespace AiTeammate
 
 		public static bool CheckAndRecoverRunIdentity(string contextSource)
 		{
-			if (ObserverMode.IsObserverOnlyActive())
+			if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
 			{
 				return true;
 			}
@@ -2867,6 +2867,10 @@ namespace AiTeammate
 
 		public static void OnRoomEnterBegin(string reason)
 		{
+			if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+			{
+				return;
+			}
 			try
 			{
 				IsEnteringRoom = true;
@@ -2889,6 +2893,10 @@ namespace AiTeammate
 
 		public static void OnRoomSettled(string reason)
 		{
+			if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+			{
+				return;
+			}
 			try
 			{
 				if (!IsEnteringRoom)

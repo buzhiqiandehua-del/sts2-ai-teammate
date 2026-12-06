@@ -19,5 +19,7 @@
   "useNativeCombatEngine": true,
   "observerOnlyMode": false,
   "autoObserverInRemoteMultiplayer": true,
-  "highPerformanceCombatAi": true
+  "highPerformanceCombatAi": true,
+  "waitForHumanFirst": false,
+  "autoAdvanceUnknownModModal": false
 }

@@ -3868,13 +3868,14 @@ namespace AiTeammate
                     (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill && sim.SimFreeSkill) ||
                     (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power && (sim.SimFreePower || sim.SimFreePowerCount > 0)));
                 if (isFreeInSim) cost = 0;
+                if (cost < 0) cost = 0;
                 if (isX) { if (simEnergy <= 0) continue; }
                 else if (cost > simEnergy) continue;
                 if (isStarX) { if (simStars <= 0) continue; }
                 else if (starCost > simStars) continue;
 
                 // Directive #5.160 Defect play-order constraints (Barrage, Dualcast/Quadcast/MultiCast, HelixDrill)
-                string candU = c.Id != null ? c.Id.Entry.ToUpperInvariant() : "";
+                string candU = (c.Id != null && c.Id.Entry != null) ? c.Id.Entry.ToUpperInvariant() : "";
                 int orbCnt = (sim != null && sim.SimOrbs != null) ? sim.SimOrbs.Count : 0;
                 if (candU.Contains("DUALCAST") || candU.Contains("QUADCAST") || candU.Contains("MULTI_CAST"))
                 {
@@ -6409,6 +6410,8 @@ namespace AiTeammate
                     }
                 }
 
+                try
+                {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var rootSim = new LearnedValueStore.SimCombatOverlay { SimEnergy = p2.PlayerCombatState.Energy };
                 // #5.147: seed the Silent state from the live board so the very first simulated card
@@ -6897,6 +6900,23 @@ namespace AiTeammate
                         Snapshot = capturedSnap
                     };
                 }
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][NativeP2] DecideLiveDetailedCore exception -> emergency reflection fallback actor={0} round={1} ex={2}: {3}",
+                            actorTag, cs.RoundNumber, ex.GetType().Name, ex.Message));
+                    }
+                    catch { }
+                    result.Clear();
+                    var fbSteps = BuildEmergencyReflectionFallbackPlan(cs, p2);
+                    if (fbSteps != null && fbSteps.Count > 0)
+                    {
+                        return fbSteps;
+                    }
+                }
             }
 
             result.Add(new NativePlannedAction
@@ -6906,6 +6926,158 @@ namespace AiTeammate
                 Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = result.Count }
             });
             return result;
+        }
+
+        private static float SafeReadDynamicVarFloat(CardModel c, string varName)
+        {
+            if (c == null || string.IsNullOrEmpty(varName)) return 0f;
+            try
+            {
+                if (c.DynamicVars != null && c.DynamicVars.ContainsKey(varName) && c.DynamicVars[varName] != null)
+                {
+                    float val = (float)c.DynamicVars[varName].BaseValue;
+                    if (!float.IsNaN(val) && !float.IsInfinity(val)) return val;
+                }
+            }
+            catch { }
+            return 0f;
+        }
+
+        public static Creature ResolveEmergencyFallbackTarget(CombatState cs, Player actor, CardModel card, out bool validTargetFound, out int tgtIdx)
+        {
+            validTargetFound = true;
+            tgtIdx = -1;
+            if (card == null || cs == null) return null;
+
+            MegaCrit.Sts2.Core.Entities.Cards.TargetType tt = card.TargetType;
+            if (tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy)
+            {
+                validTargetFound = false;
+                if (cs.Enemies != null)
+                {
+                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    {
+                        Creature enemy = cs.Enemies[ei];
+                        if (enemy == null || !enemy.IsAlive || enemy.CurrentHp <= 0) continue;
+                        bool ok = true;
+                        try { ok = card.IsValidTarget(enemy); } catch { ok = true; }
+                        if (ok)
+                        {
+                            validTargetFound = true;
+                            tgtIdx = ei;
+                            return enemy;
+                        }
+                    }
+                }
+                return null;
+            }
+
+            if (tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyAlly
+                || tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyPlayer)
+            {
+                validTargetFound = false;
+                if (cs.Players != null)
+                {
+                    for (int pi = 0; pi < cs.Players.Count; pi++)
+                    {
+                        Player pl = cs.Players[pi];
+                        if (pl == null || object.ReferenceEquals(pl, actor) || pl.Creature == null || !pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                        bool ok = true;
+                        try { ok = card.IsValidTarget(pl.Creature); } catch { ok = true; }
+                        if (ok)
+                        {
+                            validTargetFound = true;
+                            return pl.Creature;
+                        }
+                    }
+                }
+                if (tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyPlayer
+                    && actor != null && actor.Creature != null && actor.Creature.IsAlive && actor.Creature.CurrentHp > 0)
+                {
+                    bool selfOk = true;
+                    try { selfOk = card.IsValidTarget(actor.Creature); } catch { selfOk = true; }
+                    if (selfOk)
+                    {
+                        validTargetFound = true;
+                        return actor.Creature;
+                    }
+                }
+                return null;
+            }
+
+            // Self, None, AllEnemies, AllAllies, RandomEnemy, TargetedNoCreature, Osty
+            return null;
+        }
+
+        public static List<NativePlannedAction> BuildEmergencyReflectionFallbackPlan(CombatState cs, Player p2)
+        {
+            var plan = new List<NativePlannedAction>();
+            if (cs != null && p2 != null && p2.PlayerCombatState != null && p2.PlayerCombatState.Hand != null && p2.PlayerCombatState.Hand.Cards != null)
+            {
+                var hand = p2.PlayerCombatState.Hand.Cards;
+                var scored = new List<KeyValuePair<double, NativePlannedAction>>();
+                int energy = Math.Max(0, p2.PlayerCombatState.Energy);
+                int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+                for (int i = 0; i < hand.Count; i++)
+                {
+                    CardModel c = hand[i];
+                    if (c == null) continue;
+                    try
+                    {
+                        if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(p2.NetId, c, cs.RoundNumber, combatGen)) continue;
+                        if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Curse
+                            || c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Status)
+                        {
+                            continue;
+                        }
+                        if (!TurnCoordinator.CheckIsPlayable(c) || !TurnCoordinator.IsAffordable(c, p2)) continue;
+
+                        int cost = 0;
+                        try { if (c.EnergyCost != null) cost = Math.Max(0, c.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All)); } catch { }
+                        if (cost > energy) continue;
+
+                        bool hasTgt;
+                        int tgtIdx;
+                        Creature tgt = ResolveEmergencyFallbackTarget(cs, p2, c, out hasTgt, out tgtIdx);
+                        if (!hasTgt) continue;
+
+                        float dmg = Math.Max(SafeReadDynamicVarFloat(c, "Damage"), SafeReadDynamicVarFloat(c, "CalculatedDamage"));
+                        float blk = Math.Max(SafeReadDynamicVarFloat(c, "Block"), SafeReadDynamicVarFloat(c, "CalculatedBlock"));
+                        double score = dmg * 1.4 + blk * 1.2 + (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power ? 10.0 : 2.0) + (cost == 0 ? 4.0 : 0.0);
+                        scored.Add(new KeyValuePair<double, NativePlannedAction>(score, new NativePlannedAction
+                        {
+                            CardModel = c,
+                            TargetCreature = tgt,
+                            Action = new EngineAction
+                            {
+                                Kind = "play_card",
+                                Card = BattleTraceRecorder.FormatCard(c),
+                                Tgt = tgtIdx,
+                                Ord = scored.Count
+                            }
+                        }));
+                    }
+                    catch { }
+                }
+
+                scored.Sort(delegate(KeyValuePair<double, NativePlannedAction> a, KeyValuePair<double, NativePlannedAction> b)
+                {
+                    return b.Key.CompareTo(a.Key);
+                });
+                for (int i = 0; i < scored.Count; i++)
+                {
+                    scored[i].Value.Action.Ord = i;
+                    plan.Add(scored[i].Value);
+                }
+            }
+
+            plan.Add(new NativePlannedAction
+            {
+                CardModel = null,
+                TargetCreature = null,
+                Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = plan.Count }
+            });
+            return plan;
         }
 
         private static SearchTreeDebugSnapshot CaptureSearchTreeSnapshot(

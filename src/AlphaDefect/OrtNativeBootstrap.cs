@@ -26,6 +26,7 @@ namespace AiTeammate.AlphaDefect
         private static bool _managedResolverRegistered;
         private static bool _initialized;
         private static bool _nativeResolverRegistered;
+        private static bool _nativeProbeFailureLogged;
         private static int _startupBannerLogged;
         private static string _resolvedNativePath;
         private static string _resolvedManagedPath;
@@ -95,6 +96,26 @@ namespace AiTeammate.AlphaDefect
             catch { }
         }
 
+        /// <summary>
+        /// Directive #5.264 Task 3:
+        /// Pure static gate evaluating native onnxruntime.dll probe results without setting false-positive success.
+        /// </summary>
+        public static bool EvaluateNativeProbeResult(string probedPath, bool loadSucceeded, out string error)
+        {
+            if (string.IsNullOrEmpty(probedPath))
+            {
+                error = "onnxruntime.dll not found in mod/workshop directories";
+                return false;
+            }
+            if (!loadSucceeded)
+            {
+                error = "NativeLibrary.TryLoad failed for " + probedPath + " (missing VC++ Redistributable or blocked)";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
         public static bool EnsureInitialized()
         {
             EnsureManagedAssemblyResolverRegistered();
@@ -111,14 +132,22 @@ namespace AiTeammate.AlphaDefect
                         _nativeResolverRegistered = true;
                     }
                     string probedPath = FindExistingNativeDll();
-                    if (!string.IsNullOrEmpty(probedPath))
+                    IntPtr handle = IntPtr.Zero;
+                    bool loadSucceeded = !string.IsNullOrEmpty(probedPath)
+                        && NativeLibrary.TryLoad(probedPath, out handle)
+                        && handle != IntPtr.Zero;
+                    string probeError;
+                    if (!EvaluateNativeProbeResult(probedPath, loadSucceeded, out probeError))
                     {
-                        IntPtr handle;
-                        if (NativeLibrary.TryLoad(probedPath, out handle) && handle != IntPtr.Zero)
+                        _lastError = probeError;
+                        if (!_nativeProbeFailureLogged)
                         {
-                            _resolvedNativePath = probedPath;
+                            _nativeProbeFailureLogged = true;
+                            BattleTraceRecorder.SafePrint("[AiTeammate][AlphaDefect] " + probeError);
                         }
+                        return false;
                     }
+                    _resolvedNativePath = probedPath;
                     _initialized = true;
                     _lastError = null;
                     return true;
@@ -126,7 +155,11 @@ namespace AiTeammate.AlphaDefect
                 catch (Exception ex)
                 {
                     _lastError = ex.GetType().Name + ": " + ex.Message;
-                    HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] OrtNativeBootstrap.EnsureInitialized error: " + _lastError);
+                    if (!_nativeProbeFailureLogged)
+                    {
+                        _nativeProbeFailureLogged = true;
+                        BattleTraceRecorder.SafePrint("[AiTeammate][AlphaDefect] OrtNativeBootstrap.EnsureInitialized error: " + _lastError);
+                    }
                     return false;
                 }
             }
