@@ -5400,6 +5400,14 @@ namespace AiTeammate
                             stepTerm -= 55.0;           // pure personal Block is worth nothing on a dead turn
                         }
                     }
+                    if (ModAdaptiveLedger.Enabled && ModTextSemanticScorer.IsThirdPartyModEntity(card) && !givesBlock)
+                    {
+                        double proxyDmg = CombatModCardProbe.GetProxyDamage(ModAdaptiveLedger.ExtractModelId(card));
+                        if (proxyDmg <= 0.0)
+                        {
+                            stepTerm += CombatModCardProbe.GetProxyUtilityBonus(card);
+                        }
+                    }
                 }
             }
 

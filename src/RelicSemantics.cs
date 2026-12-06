@@ -594,6 +594,10 @@ namespace AiTeammate
                     {
                         s += LearnedValueStore.GetRelicBonus(rid) * 1.5;
                     }
+                    if (ModAdaptiveLedger.Enabled && !IsRegistered(rid) && ModTextSemanticScorer.IsThirdPartyModEntity(rm))
+                    {
+                        s += ModAdaptiveLedger.ScoreModRelicOrRune(rm);
+                    }
                     centeredNn[i] = rawNn[i];
                     scores[i] = s;
                 }
@@ -603,9 +607,19 @@ namespace AiTeammate
             centeredNn = DeckDeepSetsEvaluator5_195.CenterNeuralResiduals(rawNn, includeSkipBaseline);
             for (int i = 0; i < n; i++)
             {
-                if (relics[i] == null) continue;
-                scores[i] = CombineRelicWithResidual(
+                RelicModel rm = relics[i];
+                if (rm == null) continue;
+                double combined = CombineRelicWithResidual(
                     staticBases[i], rawStatics[i], emaBonuses[i], centeredNn[i], fatals[i]);
+                if (ModAdaptiveLedger.Enabled && ModTextSemanticScorer.IsThirdPartyModEntity(rm))
+                {
+                    string rid = rm.Id != null ? rm.Id.Entry : "";
+                    if (!IsRegistered(rid))
+                    {
+                        combined += ModAdaptiveLedger.ScoreModRelicOrRune(rm);
+                    }
+                }
+                scores[i] = combined;
             }
             return scores;
         }

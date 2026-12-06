@@ -1,4 +1,4 @@
-# AiTeammate v1.1.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.1.1 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,16 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+### v1.1.1 重点更新（《海克斯大乱斗》兼容 + 第三方 Mod 自适应学习）
+1. **《海克斯大乱斗（HextechRunes）》AI 队友联机全流程兼容**：
+   - 新增零编译依赖、按需延迟挂钩的软反射桥接模块（`HextechCompatBridge.cs`），未装海克斯时零开销零侵入。
+   - 完整打通海克斯全部 4 类多人阻塞同步点（**全员选符文 / 落盘确认 / 锻造炉与遗物多选 / 随机发放符文**），彻底消除「等待其他玩家选择海克斯符文...」卡死与黑屏，并完美兼容多次内置 SL 重开不双发包。
+2. **纯 C# 第三方 Mod 自适应学习三合一（`src/ModAdaptive/`）**：
+   - **冷启动中英双语文本解析（`ModTextSemanticScorer`）**：第 0 局即可读懂未知 Mod 卡牌、遗物与海克斯符文的中文/英文词条价值（能量/抽牌/力量/AOE/格挡/减益/负收益惩罚），告别盲选第 0 项。
+   - **战内黑盒实测探针（`CombatModCardProbe`）**：自动观测人类 P1 与 AI 打出未知 Mod 卡牌前后的敌方掉血、AOE、格挡、抽牌、回费与 Power 变化，以 EMA（`alpha=0.35`）+ 离群钳位学习真实脚本效果，SL 重开自动丢弃未闭合探针。
+   - **偷师人类偏好 + 贝叶斯平滑账本（`ModAdaptiveLedger`）**：自动学习房主在选海克斯符文、Mod 遗物与未知选牌中的成对偏好与战果归因，离战/切房时节流原子落盘至 `%APPDATA%\SlayTheSpire2\logs\AiTeammate\mod_learned_profile.json`（人类可读，可在 `aiteammate_settings.json` 通过 `"enableModAdaptiveLearning"` 开关）。
+   - **严格作用域隔离**：仅作用于第三方 Mod 实体，**原版 6 职业决策与权重 0 干涉、0 污染**；无头压测模式禁止写盘。
 
 ### v1.1.0 重点更新
 1. **等我先手协同开关（`F10` / `F7`）**：
@@ -28,7 +38,7 @@
 5. **第三方 Mod 通用防崩溃与兼容边界说明**：
    - 新增单卡失败指纹黑名单与 8 秒回合卡死看门狗、宏观特征 NaN/Inf 清洗与未知自定义模态弹窗 HUD 提示。
    - **第三方快速 SL（如 QuickLink）**：本地带 AI 局请直接使用本 Mod 右上角内置的 **「重开本房 (SL)」**，无需走 QuickLink 联机投票；原版单人与真人联机不受影响。
-   - **预告**：**《海克斯大乱斗（HextechRunes）》AI 队友联机选符文兼容将在 `v1.1.1` 专项推出**。
+   - **已于 `v1.1.1` 上线**：《海克斯大乱斗（HextechRunes）》AI 队友联机选符文与锻造全流程兼容。
 
 ### 核心原创架构
 1. **2P / 4P 同屏与联机协同框架**：基于本地回环网桥（`LocalDuoHost` / `LocalSquadManager`）与实时控制权调度，允许 1 名人类玩家携带 1–3 名全自动 AI 队友通力爬塔，也支持纯 AI 多人推演。
@@ -54,7 +64,7 @@
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
 2. **安装核心包（Core Zip）**：
-   - 下载 Release 中的 `AiTeammate-v1.1.0-core.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`。
+   - 下载 Release 中的 `AiTeammate-v1.1.1-core.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`。
 3. **（可选，强烈推荐）安装 AlphaDefect 权重包**：
    - 下载 `v1.0.0` Release 中的 `AiTeammate-v1.0.0-alphadefect-weights.zip`（约 103 MB 压缩 / 196 MB 解压，包含 6 角色干净 FP16 ONNX 权重，v1.1.0 完全兼容无需重复下载），将 `.onnx` 文件解压至同一 `<Slay the Spire 2>/mods/AiTeammate/` 目录即可。
    - 若跳过此步，AiTeammate 仍可正常运行并自动回退至内置 `neural` 后端。
@@ -69,6 +79,15 @@
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
 
+### What's New in v1.1.1
+1. **HextechRunes (`ARAM: Mayhem`) Co-op AI Compatibility**:
+   - Added standalone zero-dependency soft-reflection bridge (`HextechCompatBridge.cs`, zero overhead when HextechRunes is absent).
+   - Supports all 4 multiplayer sync points (rune selection, act-selection-applied confirmation, forge/relic option selection, and random rune grants) with `HextechWeightedRuneOptions` preservation and SL-safe idempotent hooking.
+2. **Pure C# 3-in-1 Third-Party Mod Adaptive Learning (`src/ModAdaptive/`)**:
+   - **Bilingual Cold-Start Text Scorer (`ModTextSemanticScorer`)**: Parses CN/EN titles & descriptions of unknown Mod cards/relics/Hextech runes on Run 0 with process-level caching.
+   - **In-Combat Black-Box Card Probe (`CombatModCardProbe`)**: Measures actual before/after combat deltas (damage, AOE, block, draw, energy, powers) for third-party Mod cards played by either human P1 or AI, updated via outlier-clamped EMA (`alpha=0.35`) and discarded cleanly on SL.
+   - **Human Preference Imitation & Bayesian Ledger (`ModAdaptiveLedger`)**: Learns pairwise human P1 picks for Hextech runes and third-party Mod cards/relics, persisted atomically out-of-combat to `%APPDATA%\SlayTheSpire2\logs\AiTeammate\mod_learned_profile.json` (`"enableModAdaptiveLearning": true`). Strictly isolated from vanilla 6-character entities and read-only in headless mode.
+
 ### What's New in v1.1.0
 1. **Wait-for-Human First Mode (`F10` / `F7`)**:
    - New HUD toggle (`协同: 同步配合 / 等我先手 [F10]`, persisted across sessions). When enabled, AI teammates wait at turn start for you to apply Vulnerable/Weak/potions/team buffs, then execute immediately when you press `F7` or click End Turn.
@@ -82,7 +101,7 @@
    - Fixed `REST:RESTORE` OOD bias on Defect/Regent/Silent when carrying Wuppy, plus HP-ratio gating and high-HP anti-heal guard (`>= 75%` overall, `>= 62%` co-op mid-act) on the ONNX macro path.
 5. **Compatibility Notes & v1.1.1 Preview**:
    - For local AI co-op restarts, use the built-in `重开本房 (SL)` button instead of third-party multiplayer SL mods (e.g. QuickLink).
-   - Dedicated **HextechRunes (ARAM: Mayhem)** AI co-op rune-selection bridge is planned for **`v1.1.1`**.
+   - Dedicated **HextechRunes (ARAM: Mayhem)** AI co-op bridge is now live in **`v1.1.1`**.
 
 ### AlphaDefect Macro Credit & Zero-Asset Compliance
 - Macro decisions (**Card Rewards, Relic Choices, Shop & Card Removal, Campfire Rest/Smith, and Events**) across all 6 characters (`Ironclad`, `Silent`, `Defect`, `Regent`, `Necrobinder`, `Fool`) are powered by **AlphaDefect** ([hmty-CHEN/AlphaDefect-Public](https://github.com/hmty-CHEN/AlphaDefect-Public), MIT License, Copyright (c) 2026 **Qiyue Chen**).
@@ -91,7 +110,7 @@
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Core Mod**: Extract `AiTeammate-v1.1.0-core.zip` into `<Slay the Spire 2>/mods/AiTeammate/`.
+2. **Core Mod**: Extract `AiTeammate-v1.1.1-core.zip` into `<Slay the Spire 2>/mods/AiTeammate/`.
 3. **Optional AlphaDefect ONNX Weights (Recommended)**: Reuse `AiTeammate-v1.0.0-alphadefect-weights.zip` from the `v1.0.0` release (fully compatible with `v1.1.0`) in the same `mods/AiTeammate/` folder.
 
 ## License

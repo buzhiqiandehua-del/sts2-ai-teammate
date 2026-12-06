@@ -10278,6 +10278,11 @@ namespace AiTeammate
             }
             hits *= EstimateEffectivePlayCount(card, actor, sim);
             bool isXCost = IsXCostCard(card);
+            if (baseDmg <= 0.0 && ModAdaptiveLedger.Enabled && ModTextSemanticScorer.IsThirdPartyModEntity(card))
+            {
+                double proxyDmg = CombatModCardProbe.GetProxyDamage(ModAdaptiveLedger.ExtractModelId(card));
+                if (proxyDmg > 0.0) baseDmg = proxyDmg;
+            }
             if (baseDmg <= 0.0 || hits <= 0) return 0.0;
 
             int str = (actor != null && actor.Creature != null ? GetPowerAmount(actor.Creature, "STRENGTH") : 0) + (sim != null ? sim.SimStrengthDelta : 0);
@@ -10658,6 +10663,11 @@ namespace AiTeammate
                 int fEnergy = (actor != null && actor.PlayerCombatState != null) ? actor.PlayerCombatState.Energy : 0;
                 double fDmg = EstimateCardEffectiveDamage(card, actor, null, 1, sim, fEnergy);
                 if (fDmg > baseBlk) baseBlk = fDmg;
+            }
+            if (baseBlk <= 0.0 && ModAdaptiveLedger.Enabled && ModTextSemanticScorer.IsThirdPartyModEntity(card))
+            {
+                double proxyBlk = CombatModCardProbe.GetProxyBlock(ModAdaptiveLedger.ExtractModelId(card));
+                if (proxyBlk > 0.0) baseBlk = proxyBlk;
             }
             if (baseBlk <= 0.0) return 0.0;
             // #5.169 BLESSING_OF_THE_FORGE: an unupgraded Block card played after it is bigger.
@@ -11624,6 +11634,10 @@ namespace AiTeammate
 
             // Base tactical prior + real numerical damage / block / X-cost burst value (no fixed +45 per-card bias)
             double score = scoreBiasBulletTime + allyStrengthBias + cardPlayReactionValue;
+            if (ModAdaptiveLedger.Enabled && effDamage <= 0.0 && effBlock <= 0.0 && ModTextSemanticScorer.IsThirdPartyModEntity(card))
+            {
+                score += CombatModCardProbe.GetProxyUtilityBonus(card);
+            }
             // #5.172 Task 3: keep the greedy scorer consistent with the beam's Power horizon model so
             // the P1 / AutoClimb fallback also values Tier-S / Tier-A Powers (when it is safe to).
             if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power)

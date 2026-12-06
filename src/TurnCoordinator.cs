@@ -7637,6 +7637,16 @@ namespace AiTeammate
 						? "lose"
 						: (HeadlessClimbRuntime.IsStallAbortActive ? "abandoned" : "win");
 					BattleTraceRecorder.EndBattle(endRes, null);
+					CombatModCardProbe.DiscardPending("combat-ended");
+					if (ModAdaptiveLedger.Enabled && !HeadlessClimbRuntime.IsHeadlessActive)
+					{
+						if (string.Equals(endRes, "win", StringComparison.Ordinal))
+						{
+							var rsEnd = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+							ModAdaptiveLedger.RecordCombatOutcomeForRun(rsEnd, true);
+						}
+						ModAdaptiveLedger.FlushIfDirty("combat-ended", false);
+					}
 				}
 				catch
 				{

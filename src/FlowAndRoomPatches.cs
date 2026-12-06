@@ -2142,7 +2142,7 @@ namespace AiTeammate
 						path = candidates[0];
 					}
 				}
-				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"autoAdvanceUnknownModModal\": {23}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false");
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"autoAdvanceUnknownModModal\": {23},\n  \"enableModAdaptiveLearning\": {24}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false");
 				File.WriteAllText(path, contents);
 				GD.Print(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
 			}
@@ -4860,6 +4860,28 @@ namespace AiTeammate
 				cardTotals = DeckSynergyEvaluator.ScoreCardScreenCandidates(
 					candCards5245, p2, runState, true,
 					out cardStatics, out cardCenteredNn, out cardDs, out cardCa);
+				if (ModAdaptiveLedger.Enabled && cardTotals != null)
+				{
+					bool hasThirdPartyModCard = false;
+					for (int j = 0; j < candCards5245.Length; j++)
+					{
+						if (ModTextSemanticScorer.IsThirdPartyModEntity(candCards5245[j]))
+						{
+							hasThirdPartyModCard = true;
+							break;
+						}
+					}
+					if (hasThirdPartyModCard)
+					{
+						for (int j = 0; j < candCards5245.Length && j < cardTotals.Length; j++)
+						{
+							if (ModTextSemanticScorer.IsThirdPartyModEntity(candCards5245[j]))
+							{
+								cardTotals[j] += ModAdaptiveLedger.ScoreModCard(candCards5245[j]);
+							}
+						}
+					}
+				}
 				for (int j = 0; j < options.Count; j++)
 				{
 					if (candCards5245[j] != null && cardTotals[j] > num)
@@ -9691,6 +9713,7 @@ namespace AiTeammate
 				{
 					TurnCoordinator.ResetRunStartIdentityToP1("run-manager-launch");
 					try { ReloadGenerationWatchdog5_262.TickObserveLive(); } catch { }
+					try { HextechCompatBridge.EnsureHooksInstalledIfLoaded(); } catch { }
 				}
 			}
 		}
@@ -15191,6 +15214,8 @@ namespace AiTeammate
 					TurnCoordinator.CheckAndRecoverRunIdentity("RunManager.EnterRoom");
 					TurnCoordinator.GuardPendingChoicesBeforeLeave("RunManager.EnterRoom");
 					TurnCoordinator.OnRoomEnterBegin("RunManager.EnterRoom");
+					try { HextechCompatBridge.EnsureHooksInstalledIfLoaded(); } catch { }
+					try { ModAdaptiveLedger.FlushIfDirty("room-enter", false); } catch { }
 				}
 			}
 

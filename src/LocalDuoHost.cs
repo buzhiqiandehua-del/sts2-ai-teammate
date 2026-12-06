@@ -10578,6 +10578,7 @@ namespace AiTeammate
                 }
 
                 EnsureTickerAttached();
+                HextechCompatBridge.EnsureHooksInstalledIfLoaded();
 
                 // Directive #5.109: Never delete a valid LocalDuo multiplayer save on button click; resume it instead!
                 try
@@ -11058,6 +11059,7 @@ namespace AiTeammate
             {
                 if (IsThirdPartyMultiControlLoaded() || stack == null || run == null) return false;
                 EnsureTickerAttached();
+                HextechCompatBridge.EnsureHooksInstalledIfLoaded();
 
                 int squadSize = (run.Players != null && run.Players.Count >= 2 && run.Players.Count <= 4) ? run.Players.Count : 2;
 
@@ -11781,6 +11783,49 @@ namespace AiTeammate
             {
                 GD.PrintErr("[AiTeammate][LocalDuo] WaitForRemoteChoicePrefix error: " + ex.Message);
             }
+            return true;
+        }
+
+        public static bool SendBotPlayerChoiceFromBridge(ulong botNetId, uint choiceId, NetPlayerChoiceResult netRes, int capturedRoomGen)
+        {
+            if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected || botNetId < 2UL)
+            {
+                return false;
+            }
+            Callable.From(() =>
+            {
+                try
+                {
+                    if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected)
+                    {
+                        return;
+                    }
+                    if (!ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][HextechCompat] Skipped deferred reply after room change: P{0} choiceId={1}",
+                            botNetId, choiceId));
+                        return;
+                    }
+                    _activeHost.EnqueueBotMessage(botNetId, new PlayerChoiceMessage
+                    {
+                        choiceId = choiceId,
+                        result = netRes
+                    });
+                    _activeHost.DrainBotOutbound();
+                }
+                catch (Exception exDeferred)
+                {
+                    BattleTraceRecorder.SafePrint("[AiTeammate][HextechCompat] Deferred bridge dispatch error: " + exDeferred.Message);
+                }
+                finally
+                {
+                    if (botNetId == TurnCoordinator.GetPlayer2NetId())
+                    {
+                        TurnCoordinator.ConsumeP2PendingChoice("hextech-compat:" + choiceId);
+                    }
+                }
+            }).CallDeferred();
             return true;
         }
 

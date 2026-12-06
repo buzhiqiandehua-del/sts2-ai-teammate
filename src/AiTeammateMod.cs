@@ -311,7 +311,7 @@ namespace AiTeammate
 
         public static string GetDefaultSettingsJson()
         {
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": true,\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false\n}";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": true,\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true\n}";
         }
 
         public static void LoadSettings()
@@ -459,6 +459,7 @@ namespace AiTeammate
                      FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", true);
                      FlowCoordinator.WaitForHumanFirst = ParseBoolSetting(content, "waitForHumanFirst", false);
                      FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
+                     ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
                      if (parsedReviewMode >= 0 && parsedReviewMode <= 2)
                      {
@@ -1695,6 +1696,15 @@ private static void PatchFlowCoordinator(Harmony harmony)
             // Directive #4.0: Load settings before any patches or coordinator execution
 
             LoadSettings();
+            try { ModAdaptiveLedger.EnsureLoaded(); } catch { }
+            try
+            {
+                AppDomain.CurrentDomain.ProcessExit += delegate(object sender, EventArgs exitArgs)
+                {
+                    try { ModAdaptiveLedger.FlushIfDirty("process-exit", true); } catch { }
+                };
+            }
+            catch { }
             GD.Print("[AiTeammate][Coord] fixed-p1-combat-control enabled=" + TurnCoordinator.FixedP1CombatControl.ToString().ToLowerInvariant());
 
             FlowCoordinator.LoadCardScores();
@@ -5497,7 +5507,17 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
         public static class ActionExecutionWindowExitPatch
         {
             public static void Postfix(MegaCrit.Sts2.Core.GameActions.GameAction action)
-            {                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            {
+                try
+                {
+                    if (ModAdaptiveLedger.Enabled && action is MegaCrit.Sts2.Core.GameActions.PlayCardAction)
+                    {
+                        var csProbe = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
+                        CombatModCardProbe.CompletePlayProbe(csProbe, action);
+                    }
+                }
+                catch { }
+                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
                 AttributionPatches.ExitActionExecutionScope(action, "after-action-finished");
                 // Directive #5.48 Priority 4: Ensure potion completion is processed upon action exit
@@ -5522,7 +5542,22 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
 
             public static void Prefix(MegaCrit.Sts2.Core.GameActions.PlayCardAction __instance)
 
-            {                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            {
+                try
+                {
+                    if (ModAdaptiveLedger.Enabled && TurnCoordinator.IsInCombat() && __instance != null)
+                    {
+                        var probePlayer = __instance.Player;
+                        var probeCard = __instance.NetCombatCard != null ? __instance.NetCombatCard.ToCardModelOrNull() : null;
+                        if (probePlayer != null && ModTextSemanticScorer.IsThirdPartyModEntity(probeCard))
+                        {
+                            var csProbe = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
+                            CombatModCardProbe.BeginPlayProbe(csProbe, probePlayer, probeCard);
+                        }
+                    }
+                }
+                catch { }
+                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
 
                 try

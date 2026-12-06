@@ -155,8 +155,45 @@ namespace AiTeammate
             return list;
         }
 
+        private static List<AbstractModel> ReadCardRewardCandidateModels(NCardRewardSelectionScreen screen)
+        {
+            var list = new List<AbstractModel>();
+            if (screen == null) return list;
+            try
+            {
+                FieldInfo f = AccessTools.Field(typeof(NCardRewardSelectionScreen), "_options");
+                var opts = f != null ? f.GetValue(screen) as IEnumerable : null;
+                if (opts != null)
+                {
+                    foreach (object obj in opts)
+                    {
+                        var card = obj as CardModel;
+                        if (card != null) list.Add(card);
+                        else
+                        {
+                            PropertyInfo p = obj != null ? obj.GetType().GetProperty("CardModel") : null;
+                            CardModel cm = p != null ? p.GetValue(obj, null) as CardModel : null;
+                            if (cm != null) list.Add(cm);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
         public static void CardRewardSelectPostfix(NCardRewardSelectionScreen __instance, NCardHolder cardHolder)
         {
+            try
+            {
+                if (ModAdaptiveLedger.Enabled && !HeadlessClimbRuntime.IsHeadlessActive && !ObserverMode.IsVanillaSingleplayerSilent())
+                {
+                    var pickedCard = (cardHolder != null) ? cardHolder.CardModel : null;
+                    var offeredModels = ReadCardRewardCandidateModels(__instance);
+                    ModAdaptiveLedger.RecordHumanPairwiseModelChoice("card", pickedCard, offeredModels);
+                }
+            }
+            catch { }
             if (!IsObserverRecordingActive()) return;
             try
             {
@@ -181,6 +218,37 @@ namespace AiTeammate
 
         public static void RelicSelectPostfix(NChooseARelicSelection __instance, NRelicBasicHolder relicHolder)
         {
+            try
+            {
+                if (ModAdaptiveLedger.Enabled && !HeadlessClimbRuntime.IsHeadlessActive && !ObserverMode.IsVanillaSingleplayerSilent())
+                {
+                    var offeredRelics = new List<AbstractModel>();
+                    try
+                    {
+                        FieldInfo fMod = AccessTools.Field(typeof(NChooseARelicSelection), "_relics");
+                        var relicsMod = fMod != null ? fMod.GetValue(__instance) as IEnumerable : null;
+                        if (relicsMod != null)
+                        {
+                            foreach (object r in relicsMod)
+                            {
+                                var rm = r as RelicModel;
+                                if (rm != null) offeredRelics.Add(rm);
+                            }
+                        }
+                    }
+                    catch { }
+                    RelicModel pickedRelic = null;
+                    try
+                    {
+                        PropertyInfo pMod = relicHolder != null ? relicHolder.GetType().GetProperty("Relic") : null;
+                        object rObj = pMod != null ? pMod.GetValue(relicHolder, null) : null;
+                        pickedRelic = rObj as RelicModel;
+                    }
+                    catch { }
+                    ModAdaptiveLedger.RecordHumanPairwiseModelChoice("relic", pickedRelic, offeredRelics);
+                }
+            }
+            catch { }
             if (!IsObserverRecordingActive()) return;
             try
             {
@@ -327,6 +395,16 @@ namespace AiTeammate
 
         public static void RunEndedPostfix(bool isVictory)
         {
+            try
+            {
+                if (ModAdaptiveLedger.Enabled && !HeadlessClimbRuntime.IsHeadlessActive && !ObserverMode.IsVanillaSingleplayerSilent())
+                {
+                    RunState rsEnd = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                    if (rsEnd != null) ModAdaptiveLedger.RecordCombatOutcomeForRun(rsEnd, isVictory);
+                    ModAdaptiveLedger.FlushIfDirty("run-ended", true);
+                }
+            }
+            catch { }
             if (!IsObserverRecordingActive()) return;
             try
             {
@@ -337,6 +415,14 @@ namespace AiTeammate
 
         public static void RunAbandonPostfix()
         {
+            try
+            {
+                if (ModAdaptiveLedger.Enabled && !HeadlessClimbRuntime.IsHeadlessActive && !ObserverMode.IsVanillaSingleplayerSilent())
+                {
+                    ModAdaptiveLedger.FlushIfDirty("run-abandon", true);
+                }
+            }
+            catch { }
             if (!IsObserverRecordingActive()) return;
             try
             {
