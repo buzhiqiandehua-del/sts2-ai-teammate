@@ -311,7 +311,7 @@ namespace AiTeammate
 
         public static string GetDefaultSettingsJson()
         {
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": true,\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true\n}";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": true,\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false\n}";
         }
 
         public static void LoadSettings()
@@ -457,6 +457,7 @@ namespace AiTeammate
                      FlowCoordinator.ShowLocalMultiControlUi = ParseBoolSetting(content, "showLocalMultiControlUi", false);
                      FlowCoordinator.ShowSearchTreeUi = AiTeammateUiToggleOverlay.IsSearchTreeDebugEnabled() && ParseBoolSetting(content, "showSearchTreeUi", false);
                      FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", true);
+                     FlowCoordinator.DecisionXrayLog = ParseBoolSetting(content, "decisionXrayLog", false);
                      FlowCoordinator.WaitForHumanFirst = ParseBoolSetting(content, "waitForHumanFirst", false);
                      FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);

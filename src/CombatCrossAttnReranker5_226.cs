@@ -780,13 +780,6 @@ namespace AiTeammate
             // Key/Value Tokens (max 5): post-sequence alive enemies + 8-dim Monster ID Embedding
             int nk = 0;
             double totalIncoming = 0.0;
-            List<Creature> playerCreatures = new List<Creature>();
-            if (cs.Players != null)
-            {
-                for (int pi = 0; pi < cs.Players.Count; pi++)
-                    if (cs.Players[pi] != null && cs.Players[pi].Creature != null)
-                        playerCreatures.Add(cs.Players[pi].Creature);
-            }
 
             if (cs.Enemies != null)
             {
@@ -829,7 +822,7 @@ namespace AiTeammate
                                 int h = Math.Max(1, ai.Repeats);
                                 enemyHits += h;
                                 bool baseHasWeak = existingWeak && e.CombatState != null;
-                                double baseInc = LearnedValueStore.ComputeEnemyAttackIntentDamage(ai, playerCreatures, e, false);
+                                double baseInc = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false);
                                 enemyInc += LearnedValueStore.ApplyCombatAttackIntentModifiers(
                                     baseInc, h, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, false, 0, baseHasWeak);
                             }
@@ -915,6 +908,68 @@ namespace AiTeammate
             return GetEffectiveAlpha() * rawDelta;
         }
 
+        internal static bool ShouldBlockPureOverblockOverride(
+            bool hasRetentionOrConversionSynergy,
+            double top0NetLoss,
+            double candNetLoss,
+            bool top0FatalSelfHarm,
+            bool candFatalSelfHarm,
+            double top0TotalDamage,
+            double candTotalDamage,
+            int top0Kills,
+            int candKills,
+            double top0UtilityValue,
+            double candUtilityValue,
+            int top0TotalBlock,
+            int candTotalBlock)
+        {
+            if (hasRetentionOrConversionSynergy) return false;
+            if (top0FatalSelfHarm || candFatalSelfHarm) return false;
+            if (top0NetLoss > 0.01 || candNetLoss > 0.01) return false;
+            if (candTotalDamage > top0TotalDamage + 0.01) return false;
+            if (candKills > top0Kills) return false;
+            if (candUtilityValue > top0UtilityValue + 0.01) return false;
+            bool top0StrictlyBetter = (top0TotalDamage > candTotalDamage + 0.01)
+                || (top0Kills > candKills)
+                || (top0UtilityValue > candUtilityValue + 0.01);
+            return top0StrictlyBetter && candTotalBlock > top0TotalBlock;
+        }
+
+        private static double ComputeNodeNonBlockUtilityValue(LearnedValueStore.SimCombatOverlay sim)
+        {
+            if (sim == null) return 0.0;
+            return sim.SimAllySupportValue
+                + sim.SimTeamBlockGained * 1.45
+                + sim.SimCardDrawValue * 3.2
+                + sim.SimAddedWeak.Count * 15.0
+                + sim.SimAddedVulnerable.Count * 6.0
+                + sim.SimEnemyPermStrengthLoss.Count * 12.0
+                + sim.SimEnemyTempStrengthLoss.Count * 6.0
+                + sim.SimPowerInvestmentValue
+                + sim.SimNextTurnEnergy * 4.0
+                + sim.SimNextTurnDraw * 3.0
+                + sim.SimNextTurnBlock * 0.9
+                + sim.SimShivsCreatedThisTurn * 4.0;
+        }
+
+        public sealed class RerankTraceEntry
+        {
+            public int BeforeRank;
+            public double BaseScore;
+            public double RawDelta;
+            public double WeightedResidual;
+            public double FinalScore;
+        }
+
+        public sealed class RerankTraceSummary
+        {
+            public readonly List<RerankTraceEntry> Entries = new List<RerankTraceEntry>();
+            public int WinnerBeforeRank;
+            public bool BlockedByDominanceGuard;
+            public string FlipReason = "agreedTop0";
+            public double Alpha;
+        }
+
         /// <summary>
         /// Reranks Top-K candidates in place according to FinalScore = NnueScore + EffectiveAlpha * CrossAttnDelta.
         /// Returns winning BeamNode. Always fail-open to index 0 (highest NnueScore) if unloaded/zero-head.
@@ -925,6 +980,29 @@ namespace AiTeammate
             List<NativeTacticalRlEngine.BeamNode> candidates,
             List<double> nnueScores)
         {
+            RerankTraceSummary ignored;
+            return RerankTopKCore(cs, actor, candidates, nnueScores, false, out ignored);
+        }
+
+        public static NativeTacticalRlEngine.BeamNode RerankTopKWithTrace(
+            CombatState cs,
+            Player actor,
+            List<NativeTacticalRlEngine.BeamNode> candidates,
+            List<double> nnueScores,
+            out RerankTraceSummary trace)
+        {
+            return RerankTopKCore(cs, actor, candidates, nnueScores, true, out trace);
+        }
+
+        private static NativeTacticalRlEngine.BeamNode RerankTopKCore(
+            CombatState cs,
+            Player actor,
+            List<NativeTacticalRlEngine.BeamNode> candidates,
+            List<double> nnueScores,
+            bool captureTrace,
+            out RerankTraceSummary trace)
+        {
+            trace = null;
             if (candidates == null || candidates.Count == 0) return null;
             MaybeReload();
             if (!_loaded || !FlowCoordinator.IsHighPerformanceCombatAiEffective()) return candidates[0];
@@ -934,6 +1012,10 @@ namespace AiTeammate
             int bestIdx = 0;
             double bestFinal = double.MinValue;
             double top0Raw = 0.0;
+            if (captureTrace)
+            {
+                trace = new RerankTraceSummary { Alpha = GetEffectiveAlpha() };
+            }
             for (int i = 0; i < n; i++)
             {
                 double baseScore = (nnueScores != null && i < nnueScores.Count) ? nnueScores[i] : 0.0;
@@ -941,10 +1023,89 @@ namespace AiTeammate
                 double res = EvaluateCandidateResidual(cs, actor, candidates[i], out delta);
                 if (i == 0) top0Raw = res;
                 double finalScore = baseScore + res;
+                if (trace != null)
+                {
+                    trace.Entries.Add(new RerankTraceEntry
+                    {
+                        BeforeRank = i,
+                        BaseScore = baseScore,
+                        RawDelta = delta,
+                        WeightedResidual = res,
+                        FinalScore = finalScore
+                    });
+                }
                 if (i == 0 || finalScore > bestFinal)
                 {
                     bestFinal = finalScore;
                     bestIdx = i;
+                }
+            }
+            bool blockedByGuard = false;
+            int preGuardBestIdx = bestIdx;
+            if (bestIdx != 0 && candidates[0] != null && candidates[bestIdx] != null
+                && !NativeTacticalRlEngine.HasBlockRetentionOrConversionSynergy(actor, candidates[bestIdx].Sim))
+            {
+                double top0Inc, top0Net, top0Dmg, candInc, candNet, candDmg;
+                bool top0Fatal, candFatal;
+                int top0Kills, top0Blk, candKills, candBlk;
+                NativeTacticalRlEngine.ComputeActorCombatOutcomeSummary(cs, actor, candidates[0].Sim,
+                    out top0Inc, out top0Net, out top0Fatal, out top0Dmg, out top0Kills, out top0Blk);
+                NativeTacticalRlEngine.ComputeActorCombatOutcomeSummary(cs, actor, candidates[bestIdx].Sim,
+                    out candInc, out candNet, out candFatal, out candDmg, out candKills, out candBlk);
+                double top0Util = ComputeNodeNonBlockUtilityValue(candidates[0].Sim);
+                double candUtil = ComputeNodeNonBlockUtilityValue(candidates[bestIdx].Sim);
+                if (ShouldBlockPureOverblockOverride(
+                    false,
+                    top0Net, candNet,
+                    top0Fatal, candFatal,
+                    top0Dmg, candDmg,
+                    top0Kills, candKills,
+                    top0Util, candUtil,
+                    top0Blk, candBlk))
+                {
+                    blockedByGuard = true;
+                    bestIdx = 0;
+                    bestFinal = ((nnueScores != null && nnueScores.Count > 0) ? nnueScores[0] : 0.0) + top0Raw;
+                }
+            }
+            if (trace != null)
+            {
+                trace.WinnerBeforeRank = bestIdx;
+                trace.BlockedByDominanceGuard = blockedByGuard;
+                if (blockedByGuard)
+                {
+                    trace.FlipReason = "blockedByDominanceGuard(cand=" + preGuardBestIdx + ")";
+                }
+                else if (bestIdx != 0)
+                {
+                    trace.FlipReason = "flipped(0->" + bestIdx + ")";
+                }
+                else
+                {
+                    // Check if Reranker preferred any non-top0 candidate (higher weighted residual) yet base gap was too large
+                    int bestAltByRes = -1;
+                    double bestResAdv = 0.0;
+                    double baseGapForAlt = 0.0;
+                    for (int i = 1; i < trace.Entries.Count; i++)
+                    {
+                        double adv = trace.Entries[i].WeightedResidual - trace.Entries[0].WeightedResidual;
+                        if (adv > bestResAdv + 0.01)
+                        {
+                            bestResAdv = adv;
+                            bestAltByRes = i;
+                            baseGapForAlt = trace.Entries[0].BaseScore - trace.Entries[i].BaseScore;
+                        }
+                    }
+                    if (bestAltByRes > 0)
+                    {
+                        trace.FlipReason = string.Format(CultureInfo.InvariantCulture,
+                            "gapTooLarge(alt=#{0},caAdv=+{1:F2},baseGap={2:F2})",
+                            bestAltByRes, bestResAdv, baseGapForAlt);
+                    }
+                    else
+                    {
+                        trace.FlipReason = "agreedTop0";
+                    }
                 }
             }
             sw.Stop();

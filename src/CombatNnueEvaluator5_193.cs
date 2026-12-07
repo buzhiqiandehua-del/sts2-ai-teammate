@@ -85,21 +85,33 @@ namespace AiTeammate
 
         public static bool IsLoaded { get { return _loaded; } }
         public static string LoadedPath { get { return _loadedPath; } }
+        public static double LoadedAlpha { get { return _alpha; } }
 
-        /// <summary>Candidate paths: game root/mods/AiTeammate plus an explicit STS2_ROOT override.</summary>
-        public static string DefaultPath()
+        /// <summary>Candidate paths: env override -> assembly dllDir (versioned/workshop folders) -> STS2_ROOT -> game root/mods/AiTeammate.</summary>
+        public static string ResolveDefaultPath(string dllDirOverride, string baseDirOverride)
         {
             try
             {
                 string env = Environment.GetEnvironmentVariable("AITEAMMATE_NNUE_PATH");
                 if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+                string dllDir = dllDirOverride;
+                if (string.IsNullOrEmpty(dllDir))
+                {
+                    try { dllDir = Path.GetDirectoryName(typeof(CombatNnueEvaluator5_193).Assembly.Location); }
+                    catch { dllDir = ""; }
+                }
+                if (!string.IsNullOrEmpty(dllDir))
+                {
+                    string dllCandidate = Path.Combine(dllDir, "nnue_value_weights.json");
+                    if (File.Exists(dllCandidate)) return dllCandidate;
+                }
                 string root = Environment.GetEnvironmentVariable("STS2_ROOT");
                 if (!string.IsNullOrEmpty(root))
                 {
                     string p = Path.Combine(root, "mods", "AiTeammate", "nnue_value_weights.json");
                     if (File.Exists(p)) return p;
                 }
-                string bd = AppDomain.CurrentDomain.BaseDirectory;
+                string bd = !string.IsNullOrEmpty(baseDirOverride) ? baseDirOverride : AppDomain.CurrentDomain.BaseDirectory;
                 string[] rel = new string[]
                 {
                     Path.Combine("mods", "AiTeammate", "nnue_value_weights.json"),
@@ -115,6 +127,11 @@ namespace AiTeammate
             }
             catch { }
             return "";
+        }
+
+        public static string DefaultPath()
+        {
+            return ResolveDefaultPath(null, null);
         }
 
         /// <summary>Throttled hot-reload check; safe to call once per leaf evaluation.</summary>
@@ -536,6 +553,39 @@ namespace AiTeammate
             double r = _alpha * _scale * v;
             if (double.IsNaN(r) || double.IsInfinity(r)) { Warn("nan-residual"); return 0.0; }
             return Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+        }
+
+        /// <summary>
+        /// Diagnostic-only read-only breakdown for Decision X-Ray (never alters scoring or features).
+        /// </summary>
+        public static bool TryComputeXrayBreakdown(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim,
+            int energy, double netIncoming, double rawIncoming, bool boardCleared, bool killAvailable, double currentScore,
+            out double rawTanh, out double weightedResidual)
+        {
+            rawTanh = 0.0;
+            weightedResidual = 0.0;
+            MaybeReload();
+            if (!_loaded) return false;
+            if (currentScore <= -900.0) return true;
+            try
+            {
+                if (!boardCleared && actor != null && actor.Creature != null && actor.Creature.CurrentHp > 0
+                    && netIncoming >= actor.Creature.CurrentHp
+                    && !LearnedValueStore.HasPowerExact(actor.Creature, "INTANGIBLE_POWER", "IntangiblePower")
+                    && (sim == null || !sim.SimActorIntangible)
+                    && LearnedValueStore.GetPowerAmountExact(actor.Creature, "BUFFER_POWER", "BufferPower") <= 0)
+                    return true;
+            }
+            catch { return false; }
+            EnsureBuffers();
+            ExtractFeatures(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _raw);
+            double v;
+            if (!ForwardRaw(_raw, out v)) return false;
+            rawTanh = v;
+            double r = _alpha * _scale * v;
+            if (double.IsNaN(r) || double.IsInfinity(r)) return false;
+            weightedResidual = Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+            return true;
         }
     }
 }

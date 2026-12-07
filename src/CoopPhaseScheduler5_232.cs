@@ -40,6 +40,7 @@ namespace AiTeammate
             public bool IsReadyToEndTurn;
             public bool HasLethalClear;
             public bool HasPlayableTeamSetup;
+            public bool HasPlayableWeakOrAtkDown;
             public bool HasPlayableCycle;
             public bool HasPlayableDrawOrEnergy;
             public bool DrawPileHasTeamSetup;
@@ -291,6 +292,26 @@ namespace AiTeammate
             }
             if (setupIds.Count > 0)
             {
+                var weakSetupIds = new List<ulong>();
+                for (int wi = 0; wi < setupIds.Count; wi++)
+                {
+                    ulong sid = setupIds[wi];
+                    for (int ai = 0; ai < candidateActors.Count; ai++)
+                    {
+                        if (candidateActors[ai].NetId == sid && candidateActors[ai].HasPlayableWeakOrAtkDown)
+                        {
+                            weakSetupIds.Add(sid);
+                            break;
+                        }
+                    }
+                }
+                if (weakSetupIds.Count > 0)
+                {
+                    result.ChosenNetId = PickNextNetIdRoundRobin(weakSetupIds, lastActedNetId);
+                    result.Phase = CoopTurnPhase.TeamSetup;
+                    result.Reason = "team_setup_weak_first";
+                    return result;
+                }
                 result.ChosenNetId = PickNextNetIdRoundRobin(setupIds, lastActedNetId);
                 result.Phase = CoopTurnPhase.TeamSetup;
                 result.Reason = "team_setup";
@@ -391,6 +412,72 @@ namespace AiTeammate
                 if (!hasVuln) return false;
             }
             return aliveCount > 0;
+        }
+
+        public static bool IsWeakOrAtkDownCard(CardModel card, out bool isWeakApplier, out bool isAtkDown)
+        {
+            isWeakApplier = false;
+            isAtkDown = false;
+            if (card == null) return false;
+            try
+            {
+                if (card.Type == CardType.Curse || card.Type == CardType.Status) return false;
+                if (card.DynamicVars != null)
+                {
+                    foreach (var kv in card.DynamicVars)
+                    {
+                        if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
+                        if (kv.Value.BaseValue <= 0m) continue;
+                        string ku = kv.Key.ToUpperInvariant();
+                        if (ku == "WEAK" || ku == "WEAKPOWER" || ku.Contains("WEAKPOWER"))
+                        {
+                            isWeakApplier = true;
+                        }
+                    }
+                }
+                string idUpper = (card.Id != null && card.Id.Entry != null)
+                    ? card.Id.Entry.ToUpperInvariant()
+                    : card.GetType().Name.ToUpperInvariant();
+                if (idUpper.Contains("NEUTRALIZE") || idUpper.Contains("SUCKER_PUNCH") || idUpper.Contains("SUCKERPUNCH")
+                    || idUpper.Contains("CLOTHESLINE") || idUpper.Contains("UPPERCUT")
+                    || idUpper.Contains("LEG_SWEEP") || idUpper.Contains("LEGSWEEP")
+                    || idUpper.Contains("BLIND") || idUpper.Contains("SUPPRESS")
+                    || idUpper.Contains("VITRIOL") || idUpper.Contains("CRIPPLING")
+                    || idUpper.Contains("INTIMIDATE") || idUpper.Contains("MALAISE"))
+                {
+                    isWeakApplier = true;
+                }
+                if (idUpper.Contains("PIERCING_WAIL") || idUpper.Contains("PIERCINGWAIL")
+                    || idUpper.Contains("DARK_SHACKLES") || idUpper.Contains("DARKSHACKLES")
+                    || idUpper.Contains("SHACKLE") || idUpper.Contains("DISARM")
+                    || idUpper.Contains("ENFEEBLING") || idUpper.Contains("MALAISE"))
+                {
+                    isAtkDown = true;
+                }
+            }
+            catch { }
+            return isWeakApplier || isAtkDown;
+        }
+
+        public static bool HasPlayableWeakOrAtkDownAgainstBoard(CombatState cs, CardModel card)
+        {
+            bool isWeakApplier;
+            bool isAtkDown;
+            if (!IsWeakOrAtkDownCard(card, out isWeakApplier, out isAtkDown)) return false;
+            if (cs == null || cs.Enemies == null) return false;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                Creature e = cs.Enemies[i];
+                if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                bool isAttacking = false;
+                try { isAttacking = LearnedValueStore.IsEnemyAttacking(e); } catch { }
+                if (!isAttacking) continue;
+                if (isAtkDown) return true;
+                bool alreadyWeak = false;
+                try { alreadyWeak = LearnedValueStore.HasPowerEntry(e, "WEAK"); } catch { }
+                if (isWeakApplier && !alreadyWeak) return true;
+            }
+            return false;
         }
 
         public static bool IsTeamSetupCard(CardModel card)
@@ -604,6 +691,7 @@ namespace AiTeammate
                 IsReadyToEndTurn = true,
                 HasLethalClear = false,
                 HasPlayableTeamSetup = false,
+                HasPlayableWeakOrAtkDown = false,
                 HasPlayableCycle = false,
                 HasPlayableDrawOrEnergy = false,
                 DrawPileHasTeamSetup = false,
@@ -633,6 +721,7 @@ namespace AiTeammate
                     }
                     catch { }
                     if (IsTeamSetupCard(c)) snap.HasPlayableTeamSetup = true;
+                    if (HasPlayableWeakOrAtkDownAgainstBoard(cs, c)) snap.HasPlayableWeakOrAtkDown = true;
                     bool isDrawOrEnergy;
                     if (ClassifyCycleCard(c, p, out isDrawOrEnergy))
                     {

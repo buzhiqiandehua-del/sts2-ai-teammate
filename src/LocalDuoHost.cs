@@ -2727,8 +2727,23 @@ namespace AiTeammate
                 RunState restRs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
                 bool beforeBoss = RestSiteDecisionEvaluator.IsBossAhead(restRs);
                 int restActIdx = (restRs != null) ? restRs.CurrentActIndex : 0;
+                bool isCoopRest = (restRs != null && restRs.Players != null && restRs.Players.Count >= 2);
+                int restMissingHp = -1;
+                int restFullHeal = -1;
+                if (restRs != null && restRs.Players != null && restRs.Players.Count >= 2)
+                {
+                    Player p2Rest = restRs.Players[1];
+                    if (p2Rest != null && p2Rest.Creature != null && p2Rest.Creature.MaxHp > 0)
+                    {
+                        restMissingHp = Math.Max(0, p2Rest.Creature.MaxHp - p2Rest.Creature.CurrentHp);
+                        int hAct, hNom, hExt;
+                        AiTeammate.AlphaDefect.AlphaDefectMacroObs.ComputeRestHealInfo(p2Rest, out hAct, out hNom, out hExt);
+                        restFullHeal = Math.Max(1, hNom + hExt);
+                    }
+                }
                 double sc = RestSiteDecisionEvaluator.ScoreRestSiteOptionWithState(
-                    optKind, RestSiteState.Empty(), p1HpRatio, p2HpRatio, upgradableCount, 0.0, beforeBoss, -1, restActIdx);
+                    optKind, RestSiteState.Empty(), p1HpRatio, p2HpRatio, upgradableCount, 0.0, beforeBoss, -1, restActIdx,
+                    restMissingHp, restFullHeal, isCoopRest);
                 if (sc <= -999.0) continue;
                 if (sc > bestRestScore)
                 {
@@ -2878,6 +2893,38 @@ namespace AiTeammate
                 if (hc == null) continue;
                 if (!TurnCoordinator.CheckIsPlayable(hc) || !TurnCoordinator.IsAffordable(hc, player)) continue;
                 if (IsDebuffOrSetupCard(hc)) return true;
+            }
+            return false;
+        }
+
+        internal static bool IsAllowedOpenerInterleaveCard(CardModel card, bool teammateHasPlayableWeak)
+        {
+            if (card == null) return false;
+            if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && !IsDebuffOrSetupCard(card))
+            {
+                return false;
+            }
+            if (teammateHasPlayableWeak && NativeTacticalRlEngine.IsPureVanillaBlockSkill(card))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool HasAnyTeammatePlayableWeakOrAtkDown(CombatState cs, CombatManager cm, Player excludeBot, bool isHumanP1Rendered)
+        {
+            if (cs == null || cm == null || cs.Players == null) return false;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player mate = cs.Players[i];
+                if (mate == null || mate == excludeBot || mate.Creature == null) continue;
+                bool isAiMate = LocalSquadManager5_209.IsAiBot(mate) || (!isHumanP1Rendered && mate.NetId == 1UL);
+                if (!isAiMate) continue;
+                var snap = CoopPhaseScheduler5_232.BuildPlayerSnapshot(cs, cm, mate);
+                if (snap.IsAlive && !snap.IsReadyToEndTurn && snap.HasPlayableWeakOrAtkDown)
+                {
+                    return true;
+                }
             }
             return false;
         }
@@ -5488,6 +5535,87 @@ namespace AiTeammate
             return false;
         }
 
+        private static bool TryP1EmergencyPotionRescueForBots(double now, CombatManager cm, CombatState cs)
+        {
+            if (cm == null || cs == null || RunManager.Instance == null || RunManager.Instance.ActionQueueSynchronizer == null)
+            {
+                return false;
+            }
+            P1EmergencyPotionRescue.LiveRescuePlan plan;
+            if (!P1EmergencyPotionRescue.TryFindLiveRescuePlan(cm, cs, out plan) || plan == null || plan.Bot == null || plan.Potion == null)
+            {
+                return false;
+            }
+
+            Player bot = plan.Bot;
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            long nowMs = (long)Time.GetTicksMsec();
+
+            if (cm.IsPlayerReadyToEndTurn(bot))
+            {
+                if (!cm.CanUnEndTurn(bot)) return false;
+                if (!P1EmergencyPotionRescue.CanBotUndoForRescue(combatGen, cs.RoundNumber, bot.NetId, nowMs)) return false;
+
+                ulong? prevNetId = LocalContext.NetId;
+                try
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                    var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
+                    RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
+                }
+                finally
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                }
+
+                P1EmergencyPotionRescue.MarkRescueUndoExecuted(combatGen, cs.RoundNumber, bot.NetId, nowMs);
+                TurnCoordinator.ClearPerBotEndTurnStateForBot(bot.NetId, "coop-p1-rescue-undo");
+                lock (P2EndTurnBackoffLock)
+                {
+                    _p2EndTurnBackoffUntilByBot.Remove(bot.NetId);
+                    _p2EndTurnBackoffReportedAtByBot.Remove(bot.NetId);
+                }
+                GetP2EndTurnGuard(bot.NetId).ClearCount();
+                _cachedBotCombatPlans.Remove(bot.NetId);
+                CoopPhaseScheduler5_232.ClearDeferState(bot.NetId);
+                TurnCoordinator.PendingP2EndTurn = false;
+                _coopPlanStateVersion++;
+                _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.15 : 0.12);
+
+                LogInfo(string.Format(
+                    "[AiTeammate][CoopRescue] bot=P{0} action=UndoEndTurn potion={1} target={2} reason={3} p1Hp={4}/{5} p1Blk={6} p1Inc={7}",
+                    bot.NetId, plan.PotionId, plan.TargetLabel, plan.Reason, plan.P1Hp, plan.P1MaxHp, plan.P1Block, plan.P1Incoming));
+                return true;
+            }
+
+            if (!P1EmergencyPotionRescue.CanBotExecuteRescuePotion(combatGen, cs.RoundNumber, bot.NetId, nowMs))
+            {
+                return false;
+            }
+
+            ulong? prevPotNetId = LocalContext.NetId;
+            try
+            {
+                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(plan.Potion, plan.TargetCreature, true);
+                RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(potAct);
+            }
+            finally
+            {
+                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevPotNetId; }
+            }
+
+            P1EmergencyPotionRescue.MarkRescuePotionExecuted(combatGen, cs.RoundNumber, bot.NetId, nowMs);
+            _cachedBotCombatPlans.Remove(bot.NetId);
+            _coopPlanStateVersion++;
+            _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.20 : 0.25);
+
+            LogInfo(string.Format(
+                "[AiTeammate][CoopRescue] bot=P{0} potion={1} target={2} reason={3} p1Hp={4}/{5} p1Blk={6} p1Inc={7}",
+                bot.NetId, plan.PotionId, plan.TargetLabel, plan.Reason, plan.P1Hp, plan.P1MaxHp, plan.P1Block, plan.P1Incoming));
+            return true;
+        }
+
         private static bool TrySoloSurvivorIdleRecovery(double now, CombatManager cm, CombatState cs)
         {
             if (cm == null || cs == null) return false;
@@ -5609,6 +5737,7 @@ namespace AiTeammate
                 TurnCoordinator.ResetHoldKillForCombatEnd("tick-not-in-combat");
                 HumanFirstTurnGate.ResetAll("tick-not-in-combat");
                 CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
+                P1EmergencyPotionRescue.ResetAll();
                 return false;
             }
             CombatState cs = cm.DebugOnlyGetState();
@@ -5654,6 +5783,8 @@ namespace AiTeammate
                 _playPhaseIdleSinceSec = 0.0;
                 return false;
             }
+
+            if (TryP1EmergencyPotionRescueForBots(now, cm, cs)) return true;
 
             if (TryAutoUndoEndTurnForBots(now, cm, cs)) return true;
 
@@ -5861,12 +5992,13 @@ namespace AiTeammate
                     // (Block/Power/Setup/Debuff) later in the plan, interleave those first instead of idling!
                     if ((p1HasPlayableVuln || aiP1HigherPriority) && p2NextIsPureAttack && plan != null)
                     {
+                        bool teammateHasPlayableWeak = HasAnyTeammatePlayableWeakOrAtkDown(cs, cm, p2, isHumanP1Rendered);
                         for (int ni = chosenPlanIdx + 1; ni < plan.Count; ni++)
                         {
                             var alt = plan[ni];
                             if (alt == null || alt.Action == null || alt.Action.Kind != "play_card" || alt.CardModel == null) continue;
                             if (IsP2CardBlockedForBot(p2.NetId, alt.CardModel, cs.RoundNumber)) continue;
-                            if (alt.CardModel.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack || IsDebuffOrSetupCard(alt.CardModel))
+                            if (IsAllowedOpenerInterleaveCard(alt.CardModel, teammateHasPlayableWeak))
                             {
                                 nextPlay = alt;
                                 chosenPlanIdx = ni;
@@ -6007,6 +6139,10 @@ namespace AiTeammate
 
             // #5.213: register with the shared per-bot ledger BEFORE enqueuing. A second call
             // from the same bot in the same round is a no-op; other bots remain unaffected.
+            if (FlowCoordinator.IsDecisionXrayLogEffective())
+            {
+                try { NativeTacticalRlEngine.ReconcileAndClearSimExpectation(cs, p2); } catch { }
+            }
             string dedupReason;
             if (!TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, "NativeTacticalRlEngine", out dedupReason))
             {

@@ -225,6 +225,24 @@ namespace AiTeammate
 
 		public static bool HighPerformanceCombatAi = true;
 
+		public static bool DecisionXrayLog = false;
+
+		public static bool IsDecisionXrayLogEffective()
+		{
+			try
+			{
+				string env = System.Environment.GetEnvironmentVariable("AITEAMMATE_DECISION_XRAY");
+				if (!string.IsNullOrEmpty(env))
+				{
+					string t = env.Trim();
+					if (t == "0" || t.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+					if (t == "1" || t.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+				}
+			}
+			catch { }
+			return DecisionXrayLog;
+		}
+
 		public static bool WaitForHumanFirst
 		{
 			get { return HumanFirstTurnGate.WaitForHumanFirstEnabled; }
@@ -2191,7 +2209,7 @@ namespace AiTeammate
 						path = candidates[0];
 					}
 				}
-				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"autoAdvanceUnknownModModal\": {23},\n  \"enableModAdaptiveLearning\": {24}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false");
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"autoAdvanceUnknownModModal\": {23},\n  \"enableModAdaptiveLearning\": {24},\n  \"decisionXrayLog\": {25}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false");
 				File.WriteAllText(path, contents);
 				GD.Print(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
 			}
@@ -4197,8 +4215,12 @@ namespace AiTeammate
 			try
 			{
 				string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-				string[] array = new string[4]
+				string dllDir = "";
+				try { dllDir = Path.GetDirectoryName(typeof(FlowCoordinator).Assembly.Location) ?? ""; }
+				catch { dllDir = ""; }
+				string[] array = new string[5]
 				{
+					string.IsNullOrEmpty(dllDir) ? "" : Path.Combine(dllDir, "card_scores.json"),
 					Path.Combine(baseDirectory ?? "", "mods", "AiTeammate", "card_scores.json"),
 					Path.Combine(Directory.GetCurrentDirectory(), "mods", "AiTeammate", "card_scores.json"),
 					Path.Combine("mods", "AiTeammate", "card_scores.json"),
@@ -4207,7 +4229,7 @@ namespace AiTeammate
 				string text = null;
 				for (int i = 0; i < array.Length; i++)
 				{
-					if (File.Exists(array[i]))
+					if (!string.IsNullOrEmpty(array[i]) && File.Exists(array[i]))
 					{
 						text = array[i];
 						break;
@@ -11204,7 +11226,7 @@ namespace AiTeammate
 							{
 								if (!TurnCoordinator.IsInEventRoom())
 								{
-									GD.PrintErr("[AiTeammate][Coord] circuit-open: cross-owner-block candidate pool owner mismatch");
+									BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] circuit-open: cross-owner-block candidate pool owner mismatch");
 									AutopilotFuse.TripCircuit("choice-candidate-pool", "cross-owner-block");
 									return true;
 								}
@@ -11333,7 +11355,7 @@ namespace AiTeammate
 							{
 								if (!TurnCoordinator.IsInEventRoom())
 								{
-									GD.PrintErr("[AiTeammate][Coord] circuit-open: cross-owner-block candidate pool owner mismatch");
+									BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] circuit-open: cross-owner-block candidate pool owner mismatch");
 									AutopilotFuse.TripCircuit("choice-candidate-pool", "cross-owner-block");
 									return true;
 								}
@@ -11353,42 +11375,54 @@ namespace AiTeammate
 						}
 					}
 					string text = string.Join(",", list2.ToArray());
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind={0} owner=P2 cards={1}", kind, text));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind={0} owner=P2 cards={1}", kind, text));
 					DateTime utcNow = DateTime.UtcNow;
-					CardModel cardModel = null;
-					double num = double.MinValue;
-					string arg = "unavailable:no-cards";
-					if (cardsIn != null && cardsIn.Count > 0)
+					int requestedCount = ResolveRequestedSelectCount(prefs, 1);
+					List<CardModel> pool = new List<CardModel>();
+					if (cardsIn != null)
 					{
+						for (int i = 0; i < cardsIn.Count; i++)
+						{
+							if (cardsIn[i] != null)
+							{
+								pool.Add(cardsIn[i]);
+							}
+						}
+					}
+					string arg = "unavailable:no-cards";
+					if (pool.Count > 0)
+					{
+						int targetCount = Math.Min(pool.Count, requestedCount);
+						List<CardModel> ranked;
 						try
 						{
-							cardModel = cardsIn[0];
-							num = FlowCoordinator.GetDynamicCardValue(cardModel, player);
-							for (int i = 1; i < cardsIn.Count; i++)
+							ranked = SortCardsByDynamicValueDesc(pool, player, utcNow, 3.0);
+							list = TakeDistinctInstances(ranked, null, targetCount, null);
+							List<string> pickedIds = new List<string>();
+							for (int pi = 0; pi < list.Count; pi++)
 							{
-								if ((DateTime.UtcNow - utcNow).TotalSeconds >= 3.0)
-								{
-									break;
-								}
-								double cardScore = FlowCoordinator.GetDynamicCardValue(cardsIn[i], player);
-								if (cardScore > num)
-								{
-									num = cardScore;
-									cardModel = cardsIn[i];
-								}
+								pickedIds.Add((list[pi] != null && list[pi].Id != null) ? list[pi].Id.ToString() : "none");
 							}
-							arg = "input=" + text + " output=" + ((cardModel != null) ? cardModel.Id.ToString() : "none");
+							arg = "input=" + text + " output=" + ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
 						}
 						catch (Exception ex)
 						{
 							arg = "core-error:" + ex.Message;
-							cardModel = cardsIn[0];
+							list = TakeDistinctInstances(pool, null, targetCount, null);
 						}
 					}
-					if (cardModel != null)
+					if (list.Count > 0)
 					{
-						list.Add(cardModel);
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} reason=core source=core core-decision {2}", kind, cardModel.Id, arg));
+						List<string> pickStrList = new List<string>();
+						for (int pi = 0; pi < list.Count; pi++)
+						{
+							if (list[pi] != null && list[pi].Id != null)
+							{
+								pickStrList.Add(list[pi].Id.ToString());
+							}
+						}
+						string pickStr = (pickStrList.Count > 0) ? string.Join(",", pickStrList.ToArray()) : "none";
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} count={2}/{3} reason=core source=core core-decision {4}", kind, pickStr, list.Count, requestedCount, arg));
 						__result = Task.FromResult((IEnumerable<CardModel>)list);
 						return false;
 					}
@@ -11404,26 +11438,38 @@ namespace AiTeammate
 					catch
 					{
 					}
-					if (!flag && cardsIn != null && cardsIn.Count > 0)
+					if (!flag && pool.Count > 0)
 					{
-						list.Add(cardsIn[0]);
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} reason=forced-min-select source=fallback", kind, cardsIn[0].Id));
+						list = TakeDistinctInstances(pool, null, Math.Min(pool.Count, requestedCount), null);
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} count={2}/{3} reason=forced-min-select source=fallback", kind, list[0].Id, list.Count, requestedCount));
 					}
 					else
 					{
-						GD.Print(string.Format("[AiTeammate][Flow] in-combat-choice-fallback-skip kind={0} cards={1}", kind, text));
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick=skip reason=empty-grid source=fallback", kind));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] in-combat-choice-fallback-skip kind={0} cards={1}", kind, text));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick=skip reason=empty-grid source=fallback", kind));
 					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] in-combat-choice-fallback-skip exception: " + ex.Message);
-					GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] in-combat-choice-fallback-skip exception: " + ex);
+					BattleTraceRecorder.SafePrint("[AiTeammate][Flow] in-combat-choice-fallback-skip");
 					if (cardsIn != null && cardsIn.Count > 0)
 					{
-						list.Add(cardsIn[0]);
+						List<CardModel> fallbackPool = new List<CardModel>();
+						for (int i = 0; i < cardsIn.Count; i++)
+						{
+							if (cardsIn[i] != null)
+							{
+								fallbackPool.Add(cardsIn[i]);
+							}
+						}
+						if (fallbackPool.Count > 0)
+						{
+							int fallbackCount = Math.Min(fallbackPool.Count, ResolveRequestedSelectCount(prefs, 1));
+							list = TakeDistinctInstances(fallbackPool, null, fallbackCount, null);
+						}
 					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
@@ -11665,21 +11711,7 @@ namespace AiTeammate
 						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
 						return true;
 					}
-					int num = 1;
-					try
-					{
-						if (prefs != null)
-						{
-							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
-							if (propertyInfo != null)
-							{
-								num = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
-							}
-						}
-					}
-					catch
-					{
-					}
+					int num = ResolveRequestedSelectCount(prefs, 1);
 					string fingerprint = "transform:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num;
 					if (!AutopilotFuse.TryBeginOffer("transform", fingerprint))
 					{
@@ -11969,6 +12001,31 @@ namespace AiTeammate
 
 		public static class CardSelectFromDeckGenericPatch
 		{
+			private static void SortGenericCandidates(List<CardModel> candidates, Player player, bool pickHighest)
+			{
+				if (candidates == null || candidates.Count <= 1)
+				{
+					return;
+				}
+				if (pickHighest)
+				{
+					candidates.Sort(delegate(CardModel a, CardModel b)
+					{
+						double cardScore3 = FlowCoordinator.GetDynamicCardValue(a, player);
+						return FlowCoordinator.GetDynamicCardValue(b, player).CompareTo(cardScore3);
+					});
+				}
+				else
+				{
+					candidates.Sort(delegate(CardModel a, CardModel b)
+					{
+						double remA = FlowCoordinator.GetDynamicRemovalScore(a, player, candidates);
+						double remB = FlowCoordinator.GetDynamicRemovalScore(b, player, candidates);
+						return remB.CompareTo(remA);
+					});
+				}
+			}
+
 			public static bool Prefix(Player player, object prefs, Func<CardModel, bool> filter, ref Task<IEnumerable<CardModel>> __result)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
@@ -11987,17 +12044,12 @@ namespace AiTeammate
 						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
 						return true;
 					}
-					int num = 1;
+					int num = ResolveRequestedSelectCount(prefs, 1);
 					string text = "";
 					try
 					{
 						if (prefs != null)
 						{
-							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
-							if (propertyInfo != null)
-							{
-								num = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
-							}
 							PropertyInfo propertyInfo2 = AccessTools.Property(prefs.GetType(), "Prompt");
 							if (propertyInfo2 != null)
 							{
@@ -12020,10 +12072,10 @@ namespace AiTeammate
 					string fingerprint = "generic:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num + ":" + (flag ? "high" : "low");
 					if (!AutopilotFuse.TryBeginOffer("generic", fingerprint))
 					{
-						GD.Print("[AiTeammate][Flow] generic circuit-open: fail-open to manual selection");
+						BattleTraceRecorder.SafePrint("[AiTeammate][Flow] generic circuit-open: fail-open to manual selection");
 						return true;
 					}
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=generic owner=P{0} intent={1}", player.NetId, flag ? "highest" : "lowest"));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=generic owner=P{0} intent={1}", player.NetId, flag ? "highest" : "lowest"));
 					List<CardModel> list = new List<CardModel>();
 					List<CardModel> list2 = new List<CardModel>();
 					if (player.Deck != null && player.Deck.Cards != null)
@@ -12081,37 +12133,22 @@ namespace AiTeammate
 								}
 								if (flag2)
 								{
-									GD.Print(string.Format("[AiTeammate][Flow] generic-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
+									BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] generic-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
 									continue;
 								}
 							}
 							list2.Add(card2);
 						}
 						List<CardModel> list4 = ((list2.Count > 0) ? list2 : list3);
-						if (flag)
+						SortGenericCandidates(list4, player, flag);
+						if (list2.Count > 0 && list2.Count < num && list3.Count > list2.Count)
 						{
-							list4.Sort(delegate(CardModel a, CardModel b)
-							{
-								double cardScore3 = FlowCoordinator.GetDynamicCardValue(a, player);
-								return FlowCoordinator.GetDynamicCardValue(b, player).CompareTo(cardScore3);
-							});
+							SortGenericCandidates(list3, player, flag);
+							list = TakeDistinctInstances(list4, list3, Math.Min(num, list3.Count), null);
 						}
-						else
+						else if (list4.Count > 0)
 						{
-							list4.Sort(delegate(CardModel a, CardModel b)
-							{
-								double remA = FlowCoordinator.GetDynamicRemovalScore(a, player, list4);
-								double remB = FlowCoordinator.GetDynamicRemovalScore(b, player, list4);
-								return remB.CompareTo(remA);
-							});
-						}
-						for (int j = 0; j < list4.Count; j++)
-						{
-							if (list.Count >= num)
-							{
-								break;
-							}
-							list.Add(list4[j]);
+							list = TakeDistinctInstances(list4, null, Math.Min(num, list4.Count), null);
 						}
 					}
 					AutopilotFuse.MarkResolved("generic", fingerprint);
@@ -12123,13 +12160,13 @@ namespace AiTeammate
 					}
 					string arg2 = string.Join(",", list5.ToArray());
 					string arg3 = (flag ? "card-score-highest" : "card-score-lowest");
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=generic pick={0} count={1} reason={2} source=card_scores", arg2, list.Count, arg3));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=generic pick={0} count={1} reason={2} source=card_scores", arg2, list.Count, arg3));
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckGenericPatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] CardSelectFromDeckGenericPatch exception: " + ex);
 					return true;
 				}
 			}
@@ -12176,6 +12213,7 @@ namespace AiTeammate
 				DateTime utcNow = DateTime.UtcNow;
 				bool flag = false;
 				bool flag2 = false;
+				int requestedCount = 1;
 				List<CardModel> list = new List<CardModel>();
 				try
 				{
@@ -12190,12 +12228,13 @@ namespace AiTeammate
 						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
 						return true;
 					}
+					requestedCount = ResolveRequestedSelectCount(prefs, 1);
 					string arg = (flag ? ("P" + player.NetId) : "P1");
 					if (player.Deck != null && player.Deck.Cards != null)
 					{
 						foreach (CardModel card in player.Deck.Cards)
 						{
-							if (card != null && card.IsUpgradable && !card.IsUpgraded)
+							if (IsUpgradablePredicate(card))
 							{
 								list.Add(card);
 							}
@@ -12203,17 +12242,18 @@ namespace AiTeammate
 					}
 					if (list.Count == 0)
 					{
-						GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-empty owner={0} reason=no-upgradable-cards -> returning empty selection", arg));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] rest-upgrade-empty owner={0} reason=no-upgradable-cards -> returning empty selection", arg));
 						__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
 						return false;
 					}
 					int num = ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0);
-					string fingerprint = string.Format("upgrade:{0}:{1}:{2}", arg, num, list.Count);
+					int targetCount = Math.Min(list.Count, requestedCount);
+					string fingerprint = string.Format("upgrade:{0}:{1}:{2}:n={3}", arg, num, list.Count, targetCount);
 					if (!AutopilotFuse.TryBeginOffer("upgrade", fingerprint, true))
 					{
-						GD.Print(string.Format("[AiTeammate][Flow] upgrade circuit-open owner={0}: deterministic fallback to first upgradable card", arg));
-						IEnumerable<CardModel> result = new CardModel[1] { list[0] };
-						__result = Task.FromResult(result);
+						List<CardModel> fallbackSelected = TakeDistinctInstances(list, null, targetCount, IsUpgradablePredicate);
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] upgrade circuit-open owner={0}: deterministic fallback count={1}/{2}", arg, fallbackSelected.Count, requestedCount));
+						__result = Task.FromResult((IEnumerable<CardModel>)fallbackSelected);
 						return false;
 					}
 					Dictionary<CardModel, double> cardScores = new Dictionary<CardModel, double>();
@@ -12239,7 +12279,7 @@ namespace AiTeammate
 						{
 							string msg = "[AiTeammate][AlphaDefect] rest-upgrade evaluate fallback: " + exAdUpg.GetType().Name + ": " + exAdUpg.Message;
 							HeadlessClimbRuntime.Log(msg);
-							GD.PrintErr(msg);
+							BattleTraceRecorder.SafePrintErr(msg);
 						}
 					}
 					Assembly assembly = (text != "alphadefect_onnx") ? FlowCoordinator.FindLiveSpireStrategistAssembly() : null;
@@ -12275,7 +12315,7 @@ namespace AiTeammate
 						}
 						catch (Exception ex)
 						{
-							GD.PrintErr("[AiTeammate][Flow] rest-upgrade-strategist-failed exception=" + ex);
+							BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] rest-upgrade-strategist-failed exception=" + ex);
 						}
 					}
 					if (text != "spire-strategist" && text != "alphadefect_onnx")
@@ -12299,11 +12339,24 @@ namespace AiTeammate
 						list2.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F2}", item3.Id, num3));
 					}
 					string arg2 = string.Join(",", list2.ToArray());
-					GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-offer owner={0} candidates={1}", arg, arg2));
-					CardModel cardModel = list[0];
-					string arg3 = cardModel.Id.ToString();
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] rest-upgrade-offer owner={0} candidates={1}", arg, arg2));
+					List<CardModel> selected = TakeDistinctInstances(list, null, targetCount, IsUpgradablePredicate);
+					CardModel cardModel = ((selected.Count > 0) ? selected[0] : list[0]);
+					List<string> selectedIds = new List<string>();
+					List<string> selectedEntries = new List<string>();
+					for (int si = 0; si < selected.Count; si++)
+					{
+						CardModel sc = selected[si];
+						if (sc != null)
+						{
+							string scId = ((sc.Id != null) ? sc.Id.ToString() : "unknown");
+							selectedIds.Add(scId);
+							selectedEntries.Add((sc.Id != null && !string.IsNullOrEmpty(sc.Id.Entry)) ? sc.Id.Entry : scId);
+						}
+					}
+					string arg3 = string.Join(",", selectedIds.ToArray());
 					AutopilotFuse.MarkResolved("upgrade", fingerprint);
-					GD.Print(string.Format("[AiTeammate][Flow] rest-upgrade-submit owner={0} card={1} source={2}", arg, arg3, text));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] rest-upgrade-submit owner={0} card={1} count={2}/{3} source={4}", arg, arg3, selected.Count, requestedCount, text));
 					try
 					{
 						List<string> upgCands = new List<string>();
@@ -12311,7 +12364,7 @@ namespace AiTeammate
 						{
 							if (list[ui] != null && list[ui].Id != null) upgCands.Add(list[ui].Id.Entry);
 						}
-						string chosenEntry = (cardModel.Id != null && !string.IsNullOrEmpty(cardModel.Id.Entry)) ? cardModel.Id.Entry : arg3;
+						string chosenEntry = ((selectedEntries.Count > 0) ? string.Join(",", selectedEntries.ToArray()) : arg3);
 						string domArch = DeckSynergyEvaluator.GetDominantArchetype(player);
 						IRunState rsUpg = FlowCoordinator.GetRunState();
 						int flrUpg = rsUpg != null ? rsUpg.TotalFloor : 0;
@@ -12322,17 +12375,17 @@ namespace AiTeammate
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					IsExecutingRestUpgrade = true;
 					LastUpgradeTargetCard = cardModel;
-					IEnumerable<CardModel> result2 = new CardModel[1] { cardModel };
-					__result = Task.FromResult(result2);
+					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] rest-upgrade error: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] rest-upgrade error: " + ex);
 					if ((flag || flag2) && list.Count > 0)
 					{
-						IEnumerable<CardModel> result = new CardModel[1] { list[0] };
-						__result = Task.FromResult(result);
+						int errTargetCount = Math.Min(list.Count, Math.Max(1, requestedCount));
+						List<CardModel> errSelected = TakeDistinctInstances(list, null, errTargetCount, IsUpgradablePredicate);
+						__result = Task.FromResult((IEnumerable<CardModel>)errSelected);
 						return false;
 					}
 					if (flag || flag2)
@@ -12758,7 +12811,7 @@ namespace AiTeammate
 						{
 							string msg = "[AiTeammate][AlphaDefect] DeckUpgradePatch evaluate fallback: " + exAdUpg2.GetType().Name + ": " + exAdUpg2.Message;
 							HeadlessClimbRuntime.Log(msg);
-							GD.PrintErr(msg);
+							BattleTraceRecorder.SafePrintErr(msg);
 						}
 					}
 					if (cardModel == null && player.Deck != null && player.Deck.Cards != null)
@@ -12838,33 +12891,19 @@ namespace AiTeammate
 						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
 						return true;
 					}
-					int num = 1;
-					try
-					{
-						if (prefs != null)
-						{
-							PropertyInfo propertyInfo = AccessTools.Property(prefs.GetType(), "MaxSelect");
-							if (propertyInfo != null)
-							{
-								num = Math.Max(1, Convert.ToInt32(propertyInfo.GetValue(prefs, null)));
-							}
-						}
-					}
-					catch
-					{
-					}
+					int num = ResolveRequestedSelectCount(prefs, 1);
 					string fingerprint = "removal:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num;
 					if (!IsRemovalContextInProgress(player, prefs))
 					{
-						GD.Print("[AiTeammate][Flow] removal-context-not-in-progress: fail-open to manual selection");
+						BattleTraceRecorder.SafePrint("[AiTeammate][Flow] removal-context-not-in-progress: fail-open to manual selection");
 						return true;
 					}
 					if (!AutopilotFuse.TryBeginOffer("removal", fingerprint))
 					{
-						GD.Print("[AiTeammate][Flow] removal circuit-open: fail-open to manual selection");
+						BattleTraceRecorder.SafePrint("[AiTeammate][Flow] removal circuit-open: fail-open to manual selection");
 						return true;
 					}
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=removal owner=P{0}", player.NetId));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=removal owner=P{0}", player.NetId));
 					List<CardModel> list = new List<CardModel>();
 					List<CardModel> list2 = new List<CardModel>();
 					List<CardModel> list3 = new List<CardModel>();
@@ -12892,9 +12931,10 @@ namespace AiTeammate
 								}
 							}
 						}
+						Func<CardModel, bool> filterFunc = filter as Func<CardModel, bool>;
 						foreach (CardModel card2 in player.Deck.Cards)
 						{
-							if (card2 != null && FlowCoordinator.IsCardRemovable(card2))
+							if (card2 != null && FlowCoordinator.IsCardRemovable(card2) && (filterFunc == null || filterFunc(card2)))
 							{
 								list3.Add(card2);
 							}
@@ -12933,11 +12973,8 @@ namespace AiTeammate
 							}
 							if (flag)
 							{
-								GD.Print(string.Format("[AiTeammate][Flow] removal-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
-							}
-							else
-							{
-								list2.Add(card3);
+								BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
+								continue;
 							}
 						}
 						List<CardModel> list4 = ((list2.Count > 0) ? list2 : list3);
@@ -12978,7 +13015,7 @@ namespace AiTeammate
 					double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
 					if (totalSeconds > 3.0 || cardModel == null)
 					{
-						GD.Print(string.Format("[AiTeammate][Flow] removal sub-choice timed out or unresolvable ({0:F2}s), tripping to manual", totalSeconds));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal sub-choice timed out or unresolvable ({0:F2}s), tripping to manual", totalSeconds));
 						if (!FlowCoordinator.IsExecutingP2AutoRemoval)
 						{
 							FlowCoordinator.TripSubPageAndHandover(player, "removal", fingerprint, "removal-timeout");
@@ -12986,23 +13023,7 @@ namespace AiTeammate
 						return true;
 					}
 					List<CardModel> ranked = new List<CardModel>((list2.Count > 0) ? list2 : list3);
-					ranked.Sort(delegate(CardModel a, CardModel b)
-					{
-						int num3 = FlowCoordinator.GetCardRemovalPriorityScore(a, ranked).CompareTo(FlowCoordinator.GetCardRemovalPriorityScore(b, ranked));
-						if (num3 != 0)
-						{
-							return num3;
-						}
-						bool flag6 = a != null && a.Enchantment != null;
-						bool flag7 = b != null && b.Enchantment != null;
-						if (flag6 != flag7)
-						{
-							return flag6 ? 1 : (-1);
-						}
-						bool flag8 = a != null && a.IsUpgraded;
-						bool flag9 = b != null && b.IsUpgraded;
-						return (flag8 != flag9) ? (flag8 ? 1 : (-1)) : string.Compare((a != null && a.Id != null) ? a.Id.ToString() : "", (b != null && b.Id != null) ? b.Id.ToString() : "", StringComparison.Ordinal);
-					});
+					SortRemovalCandidatesAscending(ranked);
 					List<string> list5 = new List<string>();
 					for (int j = 0; j < ranked.Count && j < 3; j++)
 					{
@@ -13016,7 +13037,7 @@ namespace AiTeammate
 							list5.Add(string.Format("{0}[ench={1},upg={2}]={3:F1}", text2, flag5, isUpgraded3, cardRemovalPriorityScore2));
 						}
 					}
-					GD.Print("[AiTeammate][Flow] removal-candidates-ranked top3: " + string.Join(" | ", list5.ToArray()));
+					BattleTraceRecorder.SafePrint("[AiTeammate][Flow] removal-candidates-ranked top3: " + string.Join(" | ", list5.ToArray()));
 					if (FlowCoordinator.IsExecutingP2AutoRemoval && !string.IsNullOrEmpty(FlowCoordinator.LastShopRemovalTargetCardId))
 					{
 						for (int k = 0; k < ranked.Count; k++)
@@ -13064,6 +13085,11 @@ namespace AiTeammate
 							list.Add(ranked[k]);
 						}
 					}
+					if (list.Count < num && list3.Count > list.Count)
+					{
+						SortRemovalCandidatesAscending(list3);
+						list = TakeDistinctInstances(list, list3, Math.Min(num, list3.Count), null);
+					}
 					if (list.Count > 0 && list[0] != null)
 					{
 						try
@@ -13106,7 +13132,7 @@ namespace AiTeammate
 						FlowCoordinator.LastShopRemovalTargetCardId = text4;
 					}
 					AutopilotFuse.MarkResolved("removal", fingerprint);
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=removal pick={0} count={1} reason=card-score-lowest source=card_scores", text4, list.Count));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=removal pick={0} count={1}/{2} reason=card-score-lowest source=card_scores", text4, list.Count, num));
 					List<string> list7 = new List<string>();
 					for (int l = 0; l < ranked.Count && l < 3; l++)
 					{
@@ -13118,7 +13144,7 @@ namespace AiTeammate
 						}
 					}
 					string arg2 = ((list.Count > 0 && list[0] != null && list[0].Id != null) ? list[0].Id.Entry : "none");
-					GD.Print(string.Format("[AiTeammate][Flow] removal picked card={0} candidates(top3)={1}", arg2, string.Join(" | ", list7.ToArray())));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal picked card={0} candidates(top3)={1}", arg2, string.Join(" | ", list7.ToArray())));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					IEnumerable<CardModel> result = list;
 					__result = Task.FromResult(result);
@@ -13126,7 +13152,7 @@ namespace AiTeammate
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckForRemovalPatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] CardSelectFromDeckForRemovalPatch exception: " + ex);
 					return true;
 				}
 			}
@@ -13460,38 +13486,31 @@ namespace AiTeammate
 						}
 					}
 					string arg3 = string.Join(",", list2.ToArray());
-					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P2 event={0} page={1} cards={2}", arg2, currentEventPage, arg3));
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P2 options={0}", list.Count));
-					CardModel cardModel = null;
-					double num = double.MinValue;
-					foreach (CardModel item2 in list)
+					int requestedCount = ResolveRequestedSelectCount(prefs, 1);
+					int targetCount = Math.Min(list.Count, requestedCount);
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} want={4}", player.NetId, arg2, currentEventPage, arg3, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P{0} options={1} want={2}", player.NetId, list.Count, requestedCount));
+					List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
+					List<CardModel> selected = TakeDistinctInstances(sorted, null, targetCount, null);
+					List<string> pickedIds = new List<string>();
+					for (int si = 0; si < selected.Count; si++)
 					{
-						if (item2 != null)
+						if (selected[si] != null && selected[si].Id != null)
 						{
-							double cardScore = FlowCoordinator.GetDynamicCardValue(item2, player);
-							if (cardScore > num)
-							{
-								num = cardScore;
-								cardModel = item2;
-							}
+							pickedIds.Add(selected[si].Id.ToString());
 						}
 					}
-					if (cardModel == null && list.Count > 0)
-					{
-						cardModel = list[0];
-					}
-					string text = ((cardModel != null) ? cardModel.Id.ToString() : "none");
-					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P2 choiceId={0} pick={1}", arg, text));
-					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", arg));
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason=card-score-highest source=card_scores", text));
+					string text = ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}", player.NetId, arg, text, selected.Count, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, arg));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} count={1}/{2} reason=card-score-highest source=card_scores", text, selected.Count, requestedCount));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
-					IEnumerable<CardModel> result = new CardModel[1] { cardModel };
-					__result = Task.FromResult(result);
+					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] CardSelectFromSimpleGridPatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] CardSelectFromSimpleGridPatch exception: " + ex);
 					return true;
 				}
 			}
@@ -13571,31 +13590,31 @@ namespace AiTeammate
 						}
 					}
 					string arg2 = string.Join(",", list2.ToArray());
-					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P2 event={0} page={1} cards={2}", arg, currentEventPage, arg2));
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid-rewards owner=P2 options={0}", list.Count));
-					CardModel cardModel = list[0];
-					double num = FlowCoordinator.GetDynamicCardValue(cardModel, player);
-					for (int i = 1; i < list.Count; i++)
+					int requestedCount = ResolveRequestedSelectCount(prefs, 1);
+					int targetCount = Math.Min(list.Count, requestedCount);
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} want={4}", player.NetId, arg, currentEventPage, arg2, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid-rewards owner=P{0} options={1} want={2}", player.NetId, list.Count, requestedCount));
+					List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
+					List<CardModel> selected = TakeDistinctInstances(sorted, null, targetCount, null);
+					List<string> pickedIds = new List<string>();
+					for (int si = 0; si < selected.Count; si++)
 					{
-						double cardScore = FlowCoordinator.GetDynamicCardValue(list[i], player);
-						if (cardScore > num)
+						if (selected[si] != null && selected[si].Id != null)
 						{
-							num = cardScore;
-							cardModel = list[i];
+							pickedIds.Add(selected[si].Id.ToString());
 						}
 					}
-					string text2 = cardModel.Id.ToString();
-					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P2 choiceId={0} pick={1}", text, text2));
-					GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", text));
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} reason=card-score-highest source=card_scores", text2));
+					string text2 = ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}", player.NetId, text, text2, selected.Count, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, text));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} count={1}/{2} reason=card-score-highest source=card_scores", text2, selected.Count, requestedCount));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
-					IEnumerable<CardModel> result = new CardModel[1] { cardModel };
-					__result = Task.FromResult(result);
+					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Event] CardSelectFromSimpleGridForRewardsPatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] CardSelectFromSimpleGridForRewardsPatch exception: " + ex);
 					return true;
 				}
 			}
@@ -15637,6 +15656,203 @@ namespace AiTeammate
 			}
 		}
 
+		internal static int ResolveRequestedSelectCount(object prefs, int defaultCount)
+		{
+			int fallback = Math.Max(1, defaultCount);
+			if (prefs == null)
+			{
+				return fallback;
+			}
+			try
+			{
+				Type prefsType = prefs.GetType();
+				int maxSelect = ReadIntMember(prefs, prefsType, "MaxSelect");
+				if (maxSelect > 0)
+				{
+					return maxSelect;
+				}
+				int minSelect = ReadIntMember(prefs, prefsType, "MinSelect");
+				if (minSelect > 0)
+				{
+					return minSelect;
+				}
+			}
+			catch
+			{
+			}
+			return fallback;
+		}
+
+		private static int ReadIntMember(object instance, Type type, string name)
+		{
+			if (instance == null || type == null)
+			{
+				return 0;
+			}
+			PropertyInfo prop = AccessTools.Property(type, name);
+			if (prop != null)
+			{
+				object val = prop.GetValue(instance, null);
+				if (val != null)
+				{
+					return Convert.ToInt32(val);
+				}
+			}
+			FieldInfo field = AccessTools.Field(type, name);
+			if (field != null)
+			{
+				object val = field.GetValue(instance);
+				if (val != null)
+				{
+					return Convert.ToInt32(val);
+				}
+			}
+			return 0;
+		}
+
+		internal static List<CardModel> TakeDistinctInstances(IList<CardModel> primary, IList<CardModel> backfill, int requestedCount, Func<CardModel, bool> predicate)
+		{
+			int target = Math.Max(1, requestedCount);
+			List<CardModel> selected = new List<CardModel>();
+			AppendDistinctInstances(selected, primary, target, predicate);
+			if (selected.Count < target && backfill != null)
+			{
+				AppendDistinctInstances(selected, backfill, target, predicate);
+			}
+			return selected;
+		}
+
+		private static void AppendDistinctInstances(List<CardModel> selected, IList<CardModel> source, int target, Func<CardModel, bool> predicate)
+		{
+			if (source == null || selected.Count >= target)
+			{
+				return;
+			}
+			for (int i = 0; i < source.Count; i++)
+			{
+				if (selected.Count >= target)
+				{
+					break;
+				}
+				CardModel card = source[i];
+				if (card == null)
+				{
+					continue;
+				}
+				if (predicate != null && !predicate(card))
+				{
+					continue;
+				}
+				bool alreadySelected = false;
+				for (int j = 0; j < selected.Count; j++)
+				{
+					if (object.ReferenceEquals(selected[j], card))
+					{
+						alreadySelected = true;
+						break;
+					}
+				}
+				if (!alreadySelected)
+				{
+					selected.Add(card);
+				}
+			}
+		}
+
+		private static bool IsUpgradablePredicate(CardModel card)
+		{
+			return card != null && card.IsUpgradable && !card.IsUpgraded;
+		}
+
+		internal static List<CardModel> SortCardsByDynamicValueDesc(IList<CardModel> candidates, Player player, DateTime startUtc, double timeoutSeconds)
+		{
+			List<CardModel> sorted = new List<CardModel>();
+			if (candidates == null || candidates.Count == 0)
+			{
+				return sorted;
+			}
+			for (int i = 0; i < candidates.Count; i++)
+			{
+				if (candidates[i] != null)
+				{
+					sorted.Add(candidates[i]);
+				}
+			}
+			if (sorted.Count <= 1)
+			{
+				return sorted;
+			}
+			Dictionary<CardModel, double> scores = new Dictionary<CardModel, double>();
+			for (int i = 0; i < sorted.Count; i++)
+			{
+				if (timeoutSeconds > 0.0 && (DateTime.UtcNow - startUtc).TotalSeconds >= timeoutSeconds)
+				{
+					break;
+				}
+				CardModel c = sorted[i];
+				if (!scores.ContainsKey(c))
+				{
+					scores[c] = FlowCoordinator.GetDynamicCardValue(c, player);
+				}
+			}
+			sorted.Sort(delegate(CardModel a, CardModel b)
+			{
+				double sa = scores.ContainsKey(a) ? scores[a] : double.MinValue;
+				double sb = scores.ContainsKey(b) ? scores[b] : double.MinValue;
+				int cmp = sb.CompareTo(sa);
+				if (cmp != 0)
+				{
+					return cmp;
+				}
+				string aId = ((a != null && a.Id != null) ? a.Id.ToString() : "");
+				string bId = ((b != null && b.Id != null) ? b.Id.ToString() : "");
+				return string.Compare(aId, bId, StringComparison.Ordinal);
+			});
+			return sorted;
+		}
+
+		internal static void SortRemovalCandidatesAscending(List<CardModel> candidates)
+		{
+			if (candidates == null || candidates.Count <= 1)
+			{
+				return;
+			}
+			Dictionary<CardModel, double> scores = new Dictionary<CardModel, double>();
+			for (int i = 0; i < candidates.Count; i++)
+			{
+				CardModel c = candidates[i];
+				if (c != null && !scores.ContainsKey(c))
+				{
+					scores[c] = FlowCoordinator.GetCardRemovalPriorityScore(c, candidates);
+				}
+			}
+			candidates.Sort(delegate(CardModel a, CardModel b)
+			{
+				double sa = ((a != null && scores.ContainsKey(a)) ? scores[a] : double.MaxValue);
+				double sb = ((b != null && scores.ContainsKey(b)) ? scores[b] : double.MaxValue);
+				int cmp = sa.CompareTo(sb);
+				if (cmp != 0)
+				{
+					return cmp;
+				}
+				bool enchA = a != null && a.Enchantment != null;
+				bool enchB = b != null && b.Enchantment != null;
+				if (enchA != enchB)
+				{
+					return enchA ? 1 : (-1);
+				}
+				bool upgA = a != null && a.IsUpgraded;
+				bool upgB = b != null && b.IsUpgraded;
+				if (upgA != upgB)
+				{
+					return upgA ? 1 : (-1);
+				}
+				string aId = ((a != null && a.Id != null) ? a.Id.ToString() : "");
+				string bId = ((b != null && b.Id != null) ? b.Id.ToString() : "");
+				return string.Compare(aId, bId, StringComparison.Ordinal);
+			});
+		}
+
 		public static bool IsRemovalContextInProgress(Player player, object prefs)
 		{
 			if (FlowCoordinator.IsExecutingP2AutoRemoval)
@@ -15645,19 +15861,21 @@ namespace AiTeammate
 			}
 			try
 			{
-				object[] array = new object[2]
-				{
-					(RunManager.Instance != null) ? RunManager.Instance.EventSynchronizer : null,
-					prefs
-				};
-				object[] array2 = array;
-				foreach (object obj in array2)
+				bool isAiBotWithPrefs = (player != null && LocalSquadManager5_209.IsAiBot(player) && prefs != null);
+				object[] array = isAiBotWithPrefs
+					? new object[1] { prefs }
+					: new object[2]
+					{
+						(RunManager.Instance != null) ? RunManager.Instance.EventSynchronizer : null,
+						prefs
+					};
+				string[] array3 = new string[4] { "IsInProgress", "InProgress", "IsActive", "Active" };
+				foreach (object obj in array)
 				{
 					if (obj == null)
 					{
 						continue;
 					}
-					string[] array3 = new string[4] { "IsInProgress", "InProgress", "IsActive", "Active" };
 					foreach (string name in array3)
 					{
 						PropertyInfo propertyInfo = AccessTools.Property(obj.GetType(), name);

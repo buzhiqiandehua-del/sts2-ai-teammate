@@ -549,8 +549,17 @@ namespace AiTeammate.AlphaDefect
                 MacroDecisionResult raw = EvaluateFrame(loaded, frame);
                 if (!raw.Success) return raw;
 
+                int actIndex = (runState != null) ? runState.CurrentActIndex : 0;
+                int missingHp = (player != null && player.Creature != null)
+                    ? Math.Max(0, player.Creature.MaxHp - player.Creature.CurrentHp)
+                    : 0;
+                double minAllyForBias = 1.0;
+                bool hasAliveAllyForBias = isCoopParty && TryFindInjuredTeammateHpRatio(player, runState, out minAllyForBias);
+                double effectiveMinAllyRatio = hasAliveAllyForBias ? minAllyForBias : 1.0;
+
                 bool allowWuppyRestore = !hasWuppyHp || ShouldAllowWuppyRestore(wuppyCurHp, wuppyMaxHp, selfHpRatio, canSmith, isBeforeBoss);
-                bool blockHealForSmith = ShouldBlockRestHealForSmith(selfHpRatio, canSmith, healActual, healExtra, isBeforeBoss, isCoopParty);
+                bool blockHealForSmith = ShouldBlockRestHealForSmith(
+                    selfHpRatio, canSmith, healActual, healNominal, healExtra, missingHp, actIndex, isBeforeBoss, isCoopParty);
 
                 int bestOptIdx = -1;
                 double bestLogit = double.NegativeInfinity;
@@ -568,7 +577,8 @@ namespace AiTeammate.AlphaDefect
                     {
                         continue;
                     }
-                    double lg = raw.AllLogits[c];
+                    double lg = ApplyCoopRestLogitBias(
+                        raw.AllLogits[c], ro is HealRestSiteOption, isCoopParty, effectiveMinAllyRatio);
                     if (lg > bestUnfilteredLogit)
                     {
                         bestUnfilteredLogit = lg;
@@ -1221,6 +1231,58 @@ namespace AiTeammate.AlphaDefect
             if (selfHpRatio >= 0.75) return true;
             if (isCoopParty && !isBeforeBoss && selfHpRatio >= 0.62) return true;
             return false;
+        }
+
+        /// <summary>
+        /// Directive #5.274 Task 1.1:
+        /// Anti-overflow waste check + co-op Act 1 / Act 2-3 calibrated rest-heal thresholds.
+        /// Preserves legacy 6-arg overload for existing regression suites.
+        /// </summary>
+        public static bool ShouldBlockRestHealForSmith(
+            double selfHpRatio,
+            bool canSmith,
+            int healActual,
+            int healNominal,
+            int healExtra,
+            int missingHp,
+            int actIndex,
+            bool isBeforeBoss,
+            bool isCoopParty)
+        {
+            if (!canSmith) return false;
+            if (healActual <= 0 && healExtra == 0) return true;
+            if (selfHpRatio >= 0.75) return true;
+
+            int fullHeal = Math.Max(1, healNominal + healExtra);
+            if (missingHp >= 0 && missingHp < fullHeal * 0.50) return true;
+
+            if (isCoopParty)
+            {
+                if (actIndex <= 0)
+                {
+                    if (!isBeforeBoss && selfHpRatio >= 0.45) return true;
+                    if (isBeforeBoss && selfHpRatio >= 0.58) return true;
+                }
+                else
+                {
+                    if (!isBeforeBoss && selfHpRatio >= 0.50) return true;
+                    if (isBeforeBoss && selfHpRatio >= 0.65) return true;
+                }
+            }
+            return false;
+        }
+
+        public static double ApplyCoopRestLogitBias(
+            double rawLogit,
+            bool isHealOption,
+            bool isCoopParty,
+            double minAllyHpRatio)
+        {
+            if (isHealOption && isCoopParty && minAllyHpRatio >= 0.60)
+            {
+                return rawLogit - 0.65;
+            }
+            return rawLogit;
         }
 
         public static bool TryReadWuppyHp(Player player, out int curHp, out int maxHp)

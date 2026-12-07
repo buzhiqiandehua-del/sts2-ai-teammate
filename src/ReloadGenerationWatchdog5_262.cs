@@ -214,6 +214,7 @@ namespace AiTeammate
             try { HextechCompatBridge.ClearTransientStateForReload(reason ?? "fast-sl-reload"); } catch { }
             try { CombatModCardProbe.DiscardPending(reason ?? "fast-sl-reload"); } catch { }
             try { ModAdaptiveLedger.FlushIfDirty(reason ?? "fast-sl-reload", false); } catch { }
+            try { P1EmergencyPotionRescue.ResetAll(); } catch { }
             if (runChanged || combatChanged)
             {
                 try { ShadowCoordinator.ResetForBattle(); } catch { }

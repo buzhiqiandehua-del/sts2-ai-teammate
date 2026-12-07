@@ -882,7 +882,10 @@ namespace AiTeammate
             double bestUpgradeValue,
             bool isBeforeBoss = false,
             int selfCurrentHp = -1,
-            int actIndex = 0)
+            int actIndex = 0,
+            int missingHp = -1,
+            int fullHealAmount = -1,
+            bool isCoopParty = false)
         {
             string kind = NormalizeKind(optionKind);
             if (st == null) st = RestSiteState.Empty();
@@ -925,11 +928,35 @@ namespace AiTeammate
                         }
                     }
                     if (selfHpRatio <= 0.32 || (selfCurrentHp > 0 && selfCurrentHp <= 22)) s += 45.0;
-                    // #5.240 Task 3.2: Healthy (>= 78%) players with upgradable cards must NEVER waste
-                    // a RestSite on Heal even right before Boss.
-                    if (selfHpRatio >= 0.78 && upgradableCount > 0)
+                    // #5.240 & #5.274 Task 1.2: Anti-overflow & co-op calibrated Heal suppression
+                    // when upgradable cards exist.
+                    bool blockOverflow = (selfHpRatio >= 0.75)
+                        || (missingHp >= 0 && fullHealAmount > 0 && missingHp < fullHealAmount * 0.50);
+                    bool blockCoopCalibrated = false;
+                    if (isCoopParty)
+                    {
+                        if (actIndex <= 0)
+                        {
+                            if ((!isBeforeBoss && selfHpRatio >= 0.45) || (isBeforeBoss && selfHpRatio >= 0.58))
+                            {
+                                blockCoopCalibrated = true;
+                            }
+                        }
+                        else
+                        {
+                            if ((!isBeforeBoss && selfHpRatio >= 0.50) || (isBeforeBoss && selfHpRatio >= 0.65))
+                            {
+                                blockCoopCalibrated = true;
+                            }
+                        }
+                    }
+                    if ((blockOverflow || blockCoopCalibrated) && upgradableCount > 0)
                     {
                         s = Math.Min(s, 35.0);
+                    }
+                    else if (isCoopParty)
+                    {
+                        s = Math.Max(s, 86.0);
                     }
                     break;
 
@@ -1070,12 +1097,23 @@ namespace AiTeammate
             int bestIdx = -1;
             double bestScore = double.MinValue;
             int restActIdx = (runState != null) ? runState.CurrentActIndex : 0;
+            int missingHp = -1;
+            int fullHealAmt = -1;
+            bool isCoopParty = st.TeammateExists || (runState != null && runState.Players != null && runState.Players.Count >= 2);
+            if (actor != null && actor.Creature != null && actor.Creature.MaxHp > 0)
+            {
+                missingHp = Math.Max(0, actor.Creature.MaxHp - actor.Creature.CurrentHp);
+                int hAct, hNom, hExt;
+                AlphaDefect.AlphaDefectMacroObs.ComputeRestHealInfo(actor, out hAct, out hNom, out hExt);
+                fullHealAmt = Math.Max(1, hNom + hExt);
+            }
             for (int i = 0; i < cands.Count; i++)
             {
                 RestSiteOptionCandidate c = cands[i];
                 if (c == null || !c.IsEnabled) continue;
                 double sc = ScoreRestSiteOptionWithState(c.Kind, st, selfHpRatio, teammateHpRatio,
-                    upgradableCount, bestUpgradeValue, isBeforeBoss, selfCurrentHp, restActIdx);
+                    upgradableCount, bestUpgradeValue, isBeforeBoss, selfCurrentHp, restActIdx,
+                    missingHp, fullHealAmt, isCoopParty);
                 if (sc <= -999.0) continue;
                 if (sc > bestScore)
                 {

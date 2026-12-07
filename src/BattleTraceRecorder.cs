@@ -6439,6 +6439,47 @@ namespace AiTeammate
         }
 
         /// <summary>
+        /// Directive #5.276 Module 1: Isolate AttackIntent damage calculation strictly to `actor`.
+        /// Switches LocalContext.NetId inside try/finally (never modifying LocalContext in
+        /// ObserverMode) and passes a single-element creature list so AOE and single-target
+        /// hooks evaluate against `actor` rather than P1.
+        /// </summary>
+        public static double ComputeEnemyAttackIntentDamageForActor(
+            MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent ai,
+            Player actor,
+            CombatState cs,
+            Creature enemy,
+            bool simWeak,
+            bool allowVigorProbe = true)
+        {
+            if (ai == null || enemy == null) return 0.0;
+            List<Creature> targets;
+            if (actor != null && actor.Creature != null)
+            {
+                targets = new List<Creature>(1);
+                targets.Add(actor.Creature);
+            }
+            else
+            {
+                targets = GetPlayerCreatures(cs);
+            }
+            if (actor != null && !ObserverMode.IsObserverOnlyActive())
+            {
+                ulong? prevNetId = MegaCrit.Sts2.Core.Context.LocalContext.NetId;
+                try
+                {
+                    MegaCrit.Sts2.Core.Context.LocalContext.NetId = actor.NetId;
+                    return ComputeEnemyAttackIntentDamage(ai, targets, enemy, simWeak, allowVigorProbe);
+                }
+                finally
+                {
+                    MegaCrit.Sts2.Core.Context.LocalContext.NetId = prevNetId;
+                }
+            }
+            return ComputeEnemyAttackIntentDamage(ai, targets, enemy, simWeak, allowVigorProbe);
+        }
+
+        /// <summary>
         /// #5.226 & #5.237 Task 3: Canonical per-hit enemy attack intent modifier pipeline.
         /// 8-parameter signature assumes raw (un-weaked) baseTotalDamage, so BOTH `existingWeak`
         /// and `applyWeak` apply `Math.Floor(perHit * 0.75)` (e.g. 8 -> 6).
@@ -11256,15 +11297,6 @@ namespace AiTeammate
 
             if (cs != null && cs.Enemies != null)
             {
-                List<Creature> playerCreatures = new List<Creature>();
-                if (cs.Players != null)
-                {
-                    for (int pi = 0; pi < cs.Players.Count; pi++)
-                    {
-                        var pl = cs.Players[pi];
-                        if (pl != null && pl.Creature != null) playerCreatures.Add(pl.Creature);
-                    }
-                }
                 for (int i = 0; i < cs.Enemies.Count; i++)
                 {
                     Creature e = cs.Enemies[i];
@@ -11329,7 +11361,7 @@ namespace AiTeammate
                                 {
                                     var ai = (MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent)intent;
                                     int hits = Math.Max(1, ai.Repeats);
-                                    double inc = ComputeEnemyAttackIntentDamage(ai, playerCreatures, e, simWeak);
+                                    double inc = ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, simWeak);
                                     int simCrabStr = GetSimCrabRageStrength(e, sim);
                                     if (simCrabStr > 0) inc += simCrabStr * hits;
                                     if (simStrGain > 0) inc += simStrGain * hits;
