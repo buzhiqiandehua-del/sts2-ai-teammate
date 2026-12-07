@@ -13536,6 +13536,7 @@ namespace AiTeammate
 						return true;
 					}
 					List<CardModel> list = new List<CardModel>();
+					List<CardCreationResult> validOptions = new List<CardCreationResult>();
 					if (cards != null)
 					{
 						for (int i = 0; i < cards.Count; i++)
@@ -13548,6 +13549,7 @@ namespace AiTeammate
 									card.Owner = player;
 								}
 								list.Add(card);
+								validOptions.Add(cards[i]);
 							}
 						}
 					}
@@ -13596,8 +13598,82 @@ namespace AiTeammate
 					ResolveSelectBounds(prefs, 1, out minSelect, out maxSelect);
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} range={4}..{5}", player.NetId, arg, currentEventPage, arg2, minSelect, maxSelect));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid-rewards owner=P{0} options={1} range={2}..{3}", player.NetId, list.Count, minSelect, maxSelect));
-					List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
-					List<CardModel> selected = SelectCardsForOptionalGrid(sorted, player, minSelect, maxSelect, 3);
+					List<CardModel> selected = null;
+					string decisionSource = "card_scores";
+					string decisionReason = "card-score-highest";
+					bool allowSkip = minSelect < maxSelect;
+					if (AlphaDefectMacroEngine.IsActiveForPlayer(player) && list.Count <= 31)
+					{
+						try
+						{
+							MacroDecisionResult adRes = AlphaDefectMacroEngine.EvaluateCardRewardOptions(
+								player, FlowCoordinator.GetRunState() as RunState, validOptions, allowSkip);
+							if (adRes.Success && adRes.AllLogits != null && adRes.AllLogits.Length >= list.Count)
+							{
+								List<int> chosenIndices = SelectGridRewardIndicesFromAlphaDefectLogits(
+									adRes.AllLogits, list.Count, minSelect, maxSelect, allowSkip, 3);
+								selected = new List<CardModel>(chosenIndices.Count);
+								List<string> traceCands = new List<string>(list.Count + 1);
+								List<string> chosenEntries = new List<string>(chosenIndices.Count);
+								List<string> chosenDetail = new List<string>(chosenIndices.Count);
+								for (int ci = 0; ci < list.Count; ci++)
+								{
+									if (list[ci] != null && list[ci].Id != null)
+									{
+										traceCands.Add(list[ci].Id.Entry);
+									}
+								}
+								if (allowSkip)
+								{
+									traceCands.Add("SKIP");
+								}
+								for (int si = 0; si < chosenIndices.Count; si++)
+								{
+									int idx = chosenIndices[si];
+									if (idx >= 0 && idx < list.Count && list[idx] != null)
+									{
+										selected.Add(list[idx]);
+										string entry = (list[idx].Id != null && !string.IsNullOrEmpty(list[idx].Id.Entry))
+											? list[idx].Id.Entry
+											: list[idx].ToString();
+										chosenEntries.Add(entry);
+										chosenDetail.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", entry, adRes.AllLogits[idx]));
+									}
+								}
+								decisionSource = "alphadefect_onnx";
+								decisionReason = (selected.Count == 0) ? "alphadefect-skip" : "alphadefect-grid-rewards";
+								string skipLogitStr = (allowSkip && adRes.AllLogits.Length > list.Count)
+									? string.Format(CultureInfo.InvariantCulture, "{0:F4}", adRes.AllLogits[list.Count])
+									: "na";
+								string pickedDetailStr = (chosenDetail.Count > 0) ? string.Join(",", chosenDetail.ToArray()) : "SKIP";
+								BattleTraceRecorder.SafePrint(string.Format(
+									CultureInfo.InvariantCulture,
+									"[AiTeammate][AlphaDefect] grid-rewards owner=P{0} options={1} range={2}..{3} skipLogit={4} val={5:F4} oov={6} pick=[{7}]",
+									player.NetId, list.Count, minSelect, maxSelect, skipLogitStr, adRes.StateValue, adRes.FrameOovCount, pickedDetailStr));
+								try
+								{
+									string traceChosen = (chosenEntries.Count > 0) ? string.Join(",", chosenEntries.ToArray()) : "SKIP";
+									string adAttrExtra = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adRes, player);
+									MacroTraceRecorder.RecordDecision("P" + player.NetId, "card_reward_grid", traceCands, traceChosen, "alphadefect_onnx", adAttrExtra);
+								}
+								catch
+								{
+								}
+							}
+						}
+						catch (Exception exAdGrid)
+						{
+							string msg = "[AiTeammate][AlphaDefect] grid-rewards evaluate fallback: " + exAdGrid.GetType().Name + ": " + exAdGrid.Message;
+							HeadlessClimbRuntime.Log(msg);
+							BattleTraceRecorder.SafePrintErr(msg);
+							selected = null;
+						}
+					}
+					if (selected == null)
+					{
+						List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
+						selected = SelectCardsForOptionalGrid(sorted, player, minSelect, maxSelect, 3);
+					}
 					List<string> pickedIds = new List<string>();
 					for (int si = 0; si < selected.Count; si++)
 					{
@@ -13609,7 +13685,7 @@ namespace AiTeammate
 					string text2 = ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}..{5}", player.NetId, text, text2, selected.Count, minSelect, maxSelect));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, text));
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} count={1}/{2}..{3} reason=card-score-highest source=card_scores", text2, selected.Count, minSelect, maxSelect));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} count={1}/{2}..{3} reason={4} source={5}", text2, selected.Count, minSelect, maxSelect, decisionReason, decisionSource));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
@@ -15720,6 +15796,71 @@ namespace AiTeammate
 				}
 			}
 			return false;
+		}
+
+		internal static List<int> SelectGridRewardIndicesFromAlphaDefectLogits(
+			float[] allLogits,
+			int cardCount,
+			int minSelect,
+			int maxSelect,
+			bool allowSkip,
+			int optionalCap)
+		{
+			List<int> selected = new List<int>();
+			if (allLogits == null || cardCount <= 0 || allLogits.Length < cardCount)
+			{
+				return selected;
+			}
+			int clampedMax = Math.Min(cardCount, Math.Max(0, maxSelect));
+			int clampedMin = Math.Min(clampedMax, Math.Max(0, minSelect));
+			if (clampedMax <= 0)
+			{
+				return selected;
+			}
+			List<int> order = new List<int>(cardCount);
+			for (int i = 0; i < cardCount; i++)
+			{
+				order.Add(i);
+			}
+			order.Sort(delegate(int a, int b)
+			{
+				int cmp = allLogits[b].CompareTo(allLogits[a]);
+				return (cmp != 0) ? cmp : a.CompareTo(b);
+			});
+			if (clampedMin >= clampedMax)
+			{
+				for (int i = 0; i < order.Count && selected.Count < clampedMax; i++)
+				{
+					selected.Add(order[i]);
+				}
+				return selected;
+			}
+			int hardCap = Math.Min(clampedMax, Math.Max(clampedMin, Math.Max(1, optionalCap)));
+			bool hasSkipLogit = allowSkip && allLogits.Length > cardCount;
+			float skipLogit = hasSkipLogit ? allLogits[cardCount] : float.NegativeInfinity;
+			for (int i = 0; i < order.Count; i++)
+			{
+				if (selected.Count >= hardCap)
+				{
+					break;
+				}
+				int idx = order[i];
+				if (selected.Count < clampedMin)
+				{
+					selected.Add(idx);
+					continue;
+				}
+				float margin = selected.Count * 0.35f;
+				if (!hasSkipLogit || allLogits[idx] > skipLogit + margin)
+				{
+					selected.Add(idx);
+				}
+				else
+				{
+					break;
+				}
+			}
+			return selected;
 		}
 
 		internal static List<CardModel> SelectCardsForOptionalGrid(

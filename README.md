@@ -1,4 +1,4 @@
-# AiTeammate v1.1.5 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.1.6 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -9,12 +9,19 @@
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
 
+### v1.1.6 精调更新（海玻璃接入 AlphaDefect + 战内增量格挡修复 & 清场免剩费罚）
+1. **「海玻璃（Sea Glass）」等可选加牌网格接入 AlphaDefect 宏观选牌（#5.278）**：
+   - `CardSelectFromSimpleGridForRewardsPatch` 在安装 AlphaDefect 权重时，优先将海玻璃 15 张跨职业候选牌 + `Skip` 一并送入 `AlphaDefectMacroEngine.EvaluateCardRewardOptions` 推理，按 `logit(card) > logit(Skip) + margin` 精挑核心跨职业牌（上限 3 张，无超越 `Skip` 的牌直接跳过拿 0 张），未装权重时自动回退至动态高分阈值策略。
+2. **修复已有格挡时重复计分与清场斩杀多拍多余牌（#5.279）**：
+   - 修复 `P2DecisionEngine.cs` 中 `blockedDamage` 未先扣除角色身上已有 `baseBlk` 的漏洞（改为 `ComputeIncrementalBlockedDamage` 按 `remainingIncoming - baseBlk` 封顶），彻底消除身上已有甲时高估大甲牌/溢出多防的倾向。
+   - 修复已确认斩杀清场（`boardCleared == true`）时仍扣 `-6.0` 剩余能量惩罚的问题，避免 AI 为消罚分在斩杀后多拍无意义手牌（保留元成长斩杀牌激励）。
+
 ### v1.1.5 重要更新（篝火/救驾药水优化 + 多选遗物全量修复 + 多人精准格挡 + NNUE 满血激活）
 1. **多人协同篝火校准 & 绝境扔药保 P1（#5.274）**：
    - 新增篝火防溢出白睡硬规则与分幕回血阈值校准（Act 1 普通/Boss 前、Act 2/3 Boss 前），队友健康时优先敲牌滚雪球，告别高血量白睡一觉。
    - 新增 `P1EmergencyPotionRescue`：仅在 P1 已结束回合或无可用能量/保命牌且仍面临致死威胁时，AI 精准给 P1 扔友方防御/回血/无形药，或对威胁怪砸虚弱/斩杀药救驾，绝不在回合初抢扔浪费。
 2. **全量修复多卡选择遗物/事件少选与截断（#5.275）**：
-   - 修复「美味饼干（Yummy Cookie，升 4）」、「活雾（Preserved Fog，删 5）」、「空鸟笼（Empty Cage，删 2）」等固定必选多卡场景硬编码截断为 1 张、唯一标签保护未回填及非事件房误放行的问题；对「海玻璃（Sea Glass，`MinSelect=0, MaxSelect=15`）」等可选加牌网格按高分阈值精挑（最多 3 张，无强牌直接跳过 0 张），绝不乱拿 15 张污染牌库。
+   - 修复「美味饼干（Yummy Cookie，升 4）」、「腌制活雾（Preserved Fog，删 3）」、「大~抱抱（Biiig Hug，删 4）」、「空鸟笼（Empty Cage，删 2）」等固定必选多卡场景硬编码截断为 1 张、唯一标签保护未回填及非事件房误放行的问题；对「海玻璃（Sea Glass，`MinSelect=0, MaxSelect=15`）」等可选加牌网格按高分阈值精挑（最多 3 张，无强牌直接跳过 0 张），绝不乱拿 15 张污染牌库。
 3. **消除多人 P1 易伤污染 + 精准抑制纯溢出格挡 + 虚弱先手（#5.276）**：
    - 隔离 `AttackIntent.GetSingleDamage` 内部的 `LocalContext.GetMe()`，彻底消除 P1 挂易伤时污染 P2/P3/P4 来袭伤害快照导致的多防问题。
    - 对无 `Barricade / Blur / Calipers / Body Slam / Juggernaut` 留甲或转伤收益的纯溢出格挡施加克制折减与 Reranker 支配保护；在 `TeamSetup` 内优先让持有「虚弱/降攻」牌的 AI（如猎人中和）先出手，且禁止在队友挂虚弱前插队拍白板防御。

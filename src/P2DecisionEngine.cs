@@ -4357,7 +4357,7 @@ namespace AiTeammate
                 totalBlk += orbPassiveBlk;
                 simDamage += orbPassiveDmg;
             }
-            double blockedDamage = Math.Min(remainingIncoming, Math.Max(0, totalBlk - baseBlk));
+            double blockedDamage = ComputeIncrementalBlockedDamage(remainingIncoming, baseBlk, totalBlk);
             double netHpLoss = Math.Max(0.0, remainingIncoming - totalBlk);
             // #5.166 THORNS_POWER fires on EVERY damage instance the sequence threw, and sts2 resolves
             // it (ValueProp 20, BeforeDamageReceived) BEFORE the enemy intents land. So the reflect is
@@ -4369,7 +4369,7 @@ namespace AiTeammate
             int thornsAbsorbedByBlk = Math.Min(totalBlk, thornsSelf);
             int effectivePostThornsBlk = totalBlk - thornsAbsorbedByBlk;
             int thornsDirectHpLoss = Math.Max(0, thornsSelf - thornsAbsorbedByBlk);
-            blockedDamage = Math.Min(remainingIncoming, Math.Max(0, effectivePostThornsBlk - baseBlk));
+            blockedDamage = ComputeIncrementalBlockedDamage(remainingIncoming, baseBlk, effectivePostThornsBlk);
             // #5.168 Osty tanking physics (verified sts2.dll DieForYouPower.ModifyUnblockedDamageTarget
             // + CreatureCmd.<Damage>d__13):
             //   1. powered enemy attack damage hits Player Block first;
@@ -5040,8 +5040,13 @@ namespace AiTeammate
                 - lethalIncomingPenalty
                 + vulnSetupBonus
                 + weakSetupBonus5216
+                // #5.279: once boardCleared is true, remaining unspent energy is meaningless (combat ends immediately),
+                // so exempt the normal 6.0/E leftover energy penalty while still suppressing empty energy-gain spin loops.
                 - ((node.Steps != null && node.Steps.Count > 0)
-                    ? (Math.Max(0, node.Energy) * 6.0 + (node.Sim != null && node.Sim.SimEnergyGainOnlyPlays > 0 && node.Energy > 0 ? Math.Min(node.Energy, node.Sim.SimEnergyGainOnlyPlays * 2) * 25.0 : 0.0))
+                    ? ((!boardCleared ? Math.Max(0, node.Energy) * 6.0 : 0.0)
+                        + (node.Sim != null && node.Sim.SimEnergyGainOnlyPlays > 0 && node.Energy > 0
+                            ? Math.Min(node.Energy, node.Sim.SimEnergyGainOnlyPlays * 2) * 25.0
+                            : 0.0))
                     : 0.0)
                 // #5.167: decisive wasted-Exhaust-energy suppression (see declaration above).
                 - wastedExhaustEnergyPenalty
@@ -6072,6 +6077,21 @@ namespace AiTeammate
             if (hasRetentionOrConversionSynergy) return (double)simActorBlock;
             double neededGain = Math.Max(0.0, remainingIncoming - Math.Max(0, baseBlock));
             return Math.Min(neededGain, (double)simActorBlock);
+        }
+
+        /// <summary>
+        /// Computes incremental damage blocked this turn after deducting existing baseBlock from remainingIncoming.
+        /// Prevents pure overflow block from being double-counted as useful mitigation.
+        /// </summary>
+        internal static double ComputeIncrementalBlockedDamage(
+            double remainingIncoming,
+            int baseBlock,
+            int effectivePostThornsBlock)
+        {
+            int safeBase = Math.Max(0, baseBlock);
+            double unmetIncoming = Math.Max(0.0, remainingIncoming - safeBase);
+            double addedBlock = Math.Max(0.0, effectivePostThornsBlock - safeBase);
+            return Math.Min(unmetIncoming, addedBlock);
         }
 
         internal static void ComputeActorCombatOutcomeSummary(
@@ -7666,8 +7686,7 @@ namespace AiTeammate
                     out candInc, out candNet, out candFatal, out candDmg, out candKills, out candBlk);
                 bool hasSynergy = HasBlockRetentionOrConversionSynergy(actor, cand.Sim);
                 int overBlk = Math.Max(0, candBlk - (int)Math.Ceiling(candInc));
-                int blkGained = Math.Max(0, candBlk - baseBlk);
-                double blockedDmg = Math.Min(candInc, blkGained);
+                double blockedDmg = ComputeIncrementalBlockedDamage(candInc, baseBlk, candBlk);
                 double blockWeight = (hpRatio < 0.60 || candInc >= hp * 0.35) ? 3.15 : 2.35;
                 double hpLossWeight = (hpRatio < 0.40) ? 5.2 : (hpRatio < 0.60 ? 4.2 : 3.15);
                 double dmgScore = candDmg * 1.22 + candKills * 85.0;
