@@ -13486,12 +13486,13 @@ namespace AiTeammate
 						}
 					}
 					string arg3 = string.Join(",", list2.ToArray());
-					int requestedCount = ResolveRequestedSelectCount(prefs, 1);
-					int targetCount = Math.Min(list.Count, requestedCount);
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} want={4}", player.NetId, arg2, currentEventPage, arg3, requestedCount));
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P{0} options={1} want={2}", player.NetId, list.Count, requestedCount));
+					int minSelect;
+					int maxSelect;
+					ResolveSelectBounds(prefs, 1, out minSelect, out maxSelect);
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} range={4}..{5}", player.NetId, arg2, currentEventPage, arg3, minSelect, maxSelect));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P{0} options={1} range={2}..{3}", player.NetId, list.Count, minSelect, maxSelect));
 					List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
-					List<CardModel> selected = TakeDistinctInstances(sorted, null, targetCount, null);
+					List<CardModel> selected = SelectCardsForOptionalGrid(sorted, player, minSelect, maxSelect, 3);
 					List<string> pickedIds = new List<string>();
 					for (int si = 0; si < selected.Count; si++)
 					{
@@ -13501,9 +13502,9 @@ namespace AiTeammate
 						}
 					}
 					string text = ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}", player.NetId, arg, text, selected.Count, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}..{5}", player.NetId, arg, text, selected.Count, minSelect, maxSelect));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, arg));
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} count={1}/{2} reason=card-score-highest source=card_scores", text, selected.Count, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} count={1}/{2}..{3} reason=card-score-highest source=card_scores", text, selected.Count, minSelect, maxSelect));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
@@ -13590,12 +13591,13 @@ namespace AiTeammate
 						}
 					}
 					string arg2 = string.Join(",", list2.ToArray());
-					int requestedCount = ResolveRequestedSelectCount(prefs, 1);
-					int targetCount = Math.Min(list.Count, requestedCount);
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} want={4}", player.NetId, arg, currentEventPage, arg2, requestedCount));
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid-rewards owner=P{0} options={1} want={2}", player.NetId, list.Count, requestedCount));
+					int minSelect;
+					int maxSelect;
+					ResolveSelectBounds(prefs, 1, out minSelect, out maxSelect);
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} range={4}..{5}", player.NetId, arg, currentEventPage, arg2, minSelect, maxSelect));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid-rewards owner=P{0} options={1} range={2}..{3}", player.NetId, list.Count, minSelect, maxSelect));
 					List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
-					List<CardModel> selected = TakeDistinctInstances(sorted, null, targetCount, null);
+					List<CardModel> selected = SelectCardsForOptionalGrid(sorted, player, minSelect, maxSelect, 3);
 					List<string> pickedIds = new List<string>();
 					for (int si = 0; si < selected.Count; si++)
 					{
@@ -13605,9 +13607,9 @@ namespace AiTeammate
 						}
 					}
 					string text2 = ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}", player.NetId, text, text2, selected.Count, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}..{5}", player.NetId, text, text2, selected.Count, minSelect, maxSelect));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, text));
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} count={1}/{2} reason=card-score-highest source=card_scores", text2, selected.Count, requestedCount));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} count={1}/{2}..{3} reason=card-score-highest source=card_scores", text2, selected.Count, minSelect, maxSelect));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
@@ -15654,6 +15656,120 @@ namespace AiTeammate
 					GD.PrintErr("[AiTeammate][Flow] AbstractRoomEnterPostfix exception: " + ex);
 				}
 			}
+		}
+
+		internal static void ResolveSelectBounds(object prefs, int defaultCount, out int minSelect, out int maxSelect)
+		{
+			int fallback = Math.Max(1, defaultCount);
+			minSelect = fallback;
+			maxSelect = fallback;
+			if (prefs == null)
+			{
+				return;
+			}
+			try
+			{
+				Type prefsType = prefs.GetType();
+				int rawMax;
+				bool hasMax = TryReadIntMember(prefs, prefsType, "MaxSelect", out rawMax);
+				int rawMin;
+				bool hasMin = TryReadIntMember(prefs, prefsType, "MinSelect", out rawMin);
+				if (hasMax && rawMax > 0)
+				{
+					maxSelect = rawMax;
+					minSelect = hasMin ? Math.Max(0, Math.Min(rawMin, maxSelect)) : maxSelect;
+					return;
+				}
+				if (hasMin && rawMin > 0)
+				{
+					minSelect = rawMin;
+					maxSelect = rawMin;
+					return;
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		private static bool TryReadIntMember(object instance, Type type, string name, out int result)
+		{
+			result = 0;
+			if (instance == null || type == null)
+			{
+				return false;
+			}
+			PropertyInfo prop = AccessTools.Property(type, name);
+			if (prop != null)
+			{
+				object val = prop.GetValue(instance, null);
+				if (val != null)
+				{
+					result = Convert.ToInt32(val);
+					return true;
+				}
+			}
+			FieldInfo field = AccessTools.Field(type, name);
+			if (field != null)
+			{
+				object val2 = field.GetValue(instance);
+				if (val2 != null)
+				{
+					result = Convert.ToInt32(val2);
+					return true;
+				}
+			}
+			return false;
+		}
+
+		internal static List<CardModel> SelectCardsForOptionalGrid(
+			IList<CardModel> rankedDesc,
+			Player player,
+			int minSelect,
+			int maxSelect,
+			int optionalDeckCap)
+		{
+			List<CardModel> selected = new List<CardModel>();
+			if (rankedDesc == null || rankedDesc.Count == 0)
+			{
+				return selected;
+			}
+			int clampedMax = Math.Min(rankedDesc.Count, Math.Max(0, maxSelect));
+			int clampedMin = Math.Min(clampedMax, Math.Max(0, minSelect));
+			if (clampedMin >= clampedMax)
+			{
+				return TakeDistinctInstances(rankedDesc, null, clampedMax, null);
+			}
+			int hardCap = Math.Min(clampedMax, Math.Max(clampedMin, Math.Max(1, optionalDeckCap)));
+			int deckSize = (player != null && player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 15;
+			for (int i = 0; i < rankedDesc.Count; i++)
+			{
+				if (selected.Count >= hardCap)
+				{
+					break;
+				}
+				CardModel card = rankedDesc[i];
+				if (card == null || selected.Contains(card))
+				{
+					continue;
+				}
+				if (selected.Count < clampedMin)
+				{
+					selected.Add(card);
+					continue;
+				}
+				double score = FlowCoordinator.GetDynamicCardValue(card, player);
+				double threshold = 58.0 + Math.Max(0, deckSize - 15) * 1.2 + selected.Count * 8.0;
+				if (score >= threshold)
+				{
+					selected.Add(card);
+				}
+				else
+				{
+					break;
+				}
+			}
+			return selected;
 		}
 
 		internal static int ResolveRequestedSelectCount(object prefs, int defaultCount)

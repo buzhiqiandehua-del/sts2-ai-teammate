@@ -432,7 +432,38 @@ internal static class Test5275Runner
             && object.ReferenceEquals(sgrRes[0], expectedGridOrder[0])
             && object.ReferenceEquals(sgrRes[1], expectedGridOrder[1])
             && object.ReferenceEquals(sgrRes[2], expectedGridOrder[2]),
-            "CardSelectFromSimpleGridForRewardsPatch MaxSelect=3 returns exact Top-3 descending distinct instances");
+            "CardSelectFromSimpleGridForRewardsPatch mandatory MaxSelect=3 returns exact Top-3 descending distinct instances");
+
+        // SeaGlass optional 0..15 reward grid: MUST NOT bloat deck with all 15 cards!
+        CardSelectorPrefs prefsSeaGlass = MakePrefs(0, 15);
+        FlowCoordinator.CardScores["CARD.SG_JUNK"] = 10.0;
+        FlowCoordinator.CardScores["CARD.SG_BOMB1"] = 95.0;
+        FlowCoordinator.CardScores["CARD.SG_BOMB2"] = 92.0;
+        List<CardCreationResult> seaGlassJunk15 = new List<CardCreationResult>();
+        for (int i = 0; i < 15; i++)
+        {
+            seaGlassJunk15.Add(new CardCreationResult(MakeDetachedCard(stsAsm, "StrikeSilent", "SG_JUNK")));
+        }
+        Task<IEnumerable<CardModel>> sgJunkTask = null;
+        bool sgJunkOrig = FlowPatches.CardSelectFromSimpleGridForRewardsPatch.Prefix(null, seaGlassJunk15, bot, prefsSeaGlass, ref sgJunkTask);
+        List<CardModel> sgJunkRes = new List<CardModel>(sgJunkTask.Result);
+        Assert(!sgJunkOrig && sgJunkRes.Count == 0,
+            "SeaGlass optional 0..15 skips all 15 mediocre/junk cards (returns 0 instead of 15, got=" + sgJunkRes.Count + ")");
+
+        List<CardCreationResult> seaGlassMixed15 = new List<CardCreationResult>();
+        for (int i = 0; i < 13; i++)
+        {
+            seaGlassMixed15.Add(new CardCreationResult(MakeDetachedCard(stsAsm, "StrikeSilent", "SG_JUNK")));
+        }
+        CardModel sgBomb1 = MakeDetachedCard(stsAsm, "Acrobatics", "SG_BOMB1");
+        CardModel sgBomb2 = MakeDetachedCard(stsAsm, "Footwork", "SG_BOMB2");
+        seaGlassMixed15.Add(new CardCreationResult(sgBomb1));
+        seaGlassMixed15.Add(new CardCreationResult(sgBomb2));
+        Task<IEnumerable<CardModel>> sgMixTask = null;
+        bool sgMixOrig = FlowPatches.CardSelectFromSimpleGridForRewardsPatch.Prefix(null, seaGlassMixed15, bot, prefsSeaGlass, ref sgMixTask);
+        List<CardModel> sgMixRes = new List<CardModel>(sgMixTask.Result);
+        Assert(!sgMixOrig && sgMixRes.Count >= 1 && sgMixRes.Count <= 3 && sgMixRes.Count < 15,
+            "SeaGlass optional 0..15 picks only high-value bombs and caps <=3 (never bloats to 15, picked=" + sgMixRes.Count + ")");
 
         // InCombatGridDecide (via InCombatCardSelectPatch.FromSimpleGridPrefix)
         Task<IEnumerable<CardModel>> icTask = null;
@@ -480,12 +511,16 @@ def main() -> int:
     for name, s in [
         ("CardSelectFromDeckForUpgradePatch", upgrade_slice),
         ("CardSelectFromDeckForRemovalPatch", removal_slice),
-        ("CardSelectFromSimpleGridPatch", simple_grid_slice),
-        ("CardSelectFromSimpleGridForRewardsPatch", simple_grid_rewards_slice),
         ("CardSelectFromDeckGenericPatch", generic_slice),
         ("InCombatGridDecide", in_combat_slice),
     ]:
         check("ResolveRequestedSelectCount(prefs," in s, f"{name} calls ResolveRequestedSelectCount(prefs, ...)")
+    for name, s in [
+        ("CardSelectFromSimpleGridPatch", simple_grid_slice),
+        ("CardSelectFromSimpleGridForRewardsPatch", simple_grid_rewards_slice),
+    ]:
+        check("ResolveSelectBounds(prefs," in s and "SelectCardsForOptionalGrid(" in s,
+              f"{name} uses ResolveSelectBounds + SelectCardsForOptionalGrid for SeaGlass optional 0..15 safety")
 
     check("list3" in removal_slice and "TakeDistinctInstances" in removal_slice and "SortRemovalCandidatesAscending(list3)" in removal_slice,
           "CardSelectFromDeckForRemovalPatch backfills list3 when list.Count < num")
