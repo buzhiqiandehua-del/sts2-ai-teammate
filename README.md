@@ -17,6 +17,8 @@
    - 为 `RoomEnterLifecyclePatches` 全部 4 个切场补丁补齐最外层 `try-catch`，杜绝任何异常打断 Godot 黑幕淡入协程。
    - `ExecuteAllBotsShopVisitAsync` 补齐外层异常保护并延迟 `150ms` 脱离同步切场栈，等商店场景淡入完成后再执行多 Bot 购物/推理/删牌。
    - 新增 `CurrentAutoRemovalPlayer`，修复 3P/4P 模式下 P3/P4 逛商店删牌误绑定到 P2 的问题。
+3. **新增一键本地导出排障包（`打包排障日志 [F11]`）**：
+   - 在任何界面（含全黑屏状态）按 **`F11`** 或点击右上角 `AI` 面板底部 **`打包排障日志 [F11]`**，自动在桌面生成 `AiTeammate_BugReport_时间戳.zip` 并弹出选中，内含只读快照 `godot_snapshot.log`、`runtime_snapshot.txt`（Mod 清单/权重状态/当前房间与投票状态/设置）与 `mod_learned_profile.json`，100% 纯本地零联网。
 
 ### v1.1.2 热修更新（宝箱房选遗物卡死根治 + 急救脱困按钮）
 1. **根治联机宝箱房选遗物卡死与误投 P1 缺陷**：

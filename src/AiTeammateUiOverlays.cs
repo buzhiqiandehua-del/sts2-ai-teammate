@@ -170,6 +170,8 @@ namespace AiTeammate
 
 		private const string HotkeyReleaseAiTurnAction = "aiteammate_release_ai_turn_f7";
 
+		private const string HotkeyBugReportAction = "aiteammate_export_bug_report_f11";
+
 		private static AiTeammateUiToggleOverlay _instance;
 
 		private Control _root;
@@ -211,6 +213,10 @@ namespace AiTeammate
 		private Button _btnForceTreasurePick;
 
 		private bool _lastTreasureRescueVisibleUi = false;
+
+		private Button _btnExportBugReport;
+
+		private double _bugReportToastRemainingSec = 0.0;
 
 		private StyleBoxFlat _panelStyle;
 
@@ -452,6 +458,15 @@ namespace AiTeammate
 						_instance._btnForceTreasurePick.Visible = false;
 						_instance._btnForceTreasurePick.Pressed += OnForceTreasurePickPressed;
 						_instance._vbox.AddChild(_instance._btnForceTreasurePick, false, InternalMode.Disabled);
+						_instance._btnExportBugReport = new Button();
+						_instance._btnExportBugReport.CustomMinimumSize = new Vector2(185f, 28f);
+						_instance._btnExportBugReport.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnExportBugReport.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnExportBugReport.Text = "打包排障日志 [F11]";
+						_instance._btnExportBugReport.TooltipText = "一键将当前 godot.log + 房间/Mod/权重快照打包到桌面（黑屏时直接按 F11 同样生效）";
+						_instance._btnExportBugReport.Visible = false;
+						_instance._btnExportBugReport.Pressed += OnExportBugReportPressed;
+						_instance._vbox.AddChild(_instance._btnExportBugReport, false, InternalMode.Disabled);
 						_instance._modCompatHintLabel = new Label();
 						_instance._modCompatHintLabel.AddThemeFontSizeOverride("font_size", 11);
 						_instance._modCompatHintLabel.AddThemeColorOverride("font_color", new Color(1f, 0.85f, 0.35f, 0.98f));
@@ -611,6 +626,13 @@ namespace AiTeammate
 					InputEventKey inputEventKey4 = new InputEventKey();
 					inputEventKey4.Keycode = Key.F7;
 					InputMap.ActionAddEvent(HotkeyReleaseAiTurnAction, inputEventKey4);
+					if (!InputMap.HasAction(HotkeyBugReportAction))
+					{
+						InputMap.AddAction(HotkeyBugReportAction);
+					}
+					InputEventKey inputEventKey5 = new InputEventKey();
+					inputEventKey5.Keycode = Key.F11;
+					InputMap.ActionAddEvent(HotkeyBugReportAction, inputEventKey5);
 					_hotkeysRegistered = true;
 				}
 			}
@@ -698,6 +720,10 @@ namespace AiTeammate
 			if (_btnForceTreasurePick != null)
 			{
 				_btnForceTreasurePick.Visible = LocalDuoHost.CanShowTreasureRescueUi();
+			}
+			if (_btnExportBugReport != null)
+			{
+				_btnExportBugReport.Visible = !_isCollapsed;
 			}
 			if (_modCompatHintLabel != null)
 			{
@@ -1006,6 +1032,40 @@ namespace AiTeammate
 			{
 				BattleTraceRecorder.SafePrint("[AiTeammate][TreasureDiag] OnForceTreasurePickPressed error: " + ex.Message);
 			}
+		}
+
+		public static void TriggerBugReportExport(string source)
+		{
+			try
+			{
+				string exportedPath;
+				string statusReason;
+				bool ok = BugReportBundler.TryTriggerBugReport(source ?? "unknown", true, out exportedPath, out statusReason);
+				if (_instance != null && GodotObject.IsInstanceValid(_instance) && _instance._btnExportBugReport != null)
+				{
+					if (ok)
+					{
+						_instance._bugReportToastRemainingSec = 3.0;
+						_instance._btnExportBugReport.Text = "已导出至桌面 ✓";
+						_instance._btnExportBugReport.AddThemeColorOverride("font_color", new Color(0.45f, 1f, 0.55f));
+					}
+					else if (!string.Equals(statusReason, "cooldown", StringComparison.Ordinal))
+					{
+						_instance._bugReportToastRemainingSec = 3.0;
+						_instance._btnExportBugReport.Text = "导出失败";
+						_instance._btnExportBugReport.AddThemeColorOverride("font_color", new Color(1f, 0.45f, 0.45f));
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][BugReport] TriggerBugReportExport error: " + ex.Message);
+			}
+		}
+
+		private static void OnExportBugReportPressed()
+		{
+			TriggerBugReportExport("click-btn");
 		}
 
 		public static void ToggleReviewPause(string source)
@@ -1644,6 +1704,20 @@ namespace AiTeammate
 			if (Input.IsActionJustPressed(HotkeyReleaseAiTurnAction))
 			{
 				ReleaseHumanFirstAiTurn("hotkey-F7");
+			}
+			if (Input.IsActionJustPressed(HotkeyBugReportAction))
+			{
+				TriggerBugReportExport("hotkey-F11");
+			}
+			if (_bugReportToastRemainingSec > 0.0)
+			{
+				_bugReportToastRemainingSec -= delta;
+				if (_bugReportToastRemainingSec <= 0.0 && _btnExportBugReport != null)
+				{
+					_bugReportToastRemainingSec = 0.0;
+					_btnExportBugReport.Text = "打包排障日志 [F11]";
+					_btnExportBugReport.RemoveThemeColorOverride("font_color");
+				}
 			}
 			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
 			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;

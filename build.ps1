@@ -53,6 +53,7 @@ $SrcModTextScorer = Join-Path $RepoRoot "src\ModAdaptive\ModTextSemanticScorer.c
 $SrcModProbe = Join-Path $RepoRoot "src\ModAdaptive\CombatModCardProbe.cs"
 $SrcModLedger = Join-Path $RepoRoot "src\ModAdaptive\ModAdaptiveLedger.cs"
 $SrcLocalSl5266 = Join-Path $RepoRoot "src\LocalRoomRestartSlController.cs"
+$SrcBugReportBundler = Join-Path $RepoRoot "src\BugReportBundler.cs"
 $SrcWorkerIsolation = Join-Path $RepoRoot "src\WorkerIsolation5_231.cs"
 $SrcStability = Join-Path $RepoRoot "src\StabilityPolicies5_188.cs"
 $SrcAct1Strategy = Join-Path $RepoRoot "src\Act1Strategy5_189.cs"
@@ -132,6 +133,10 @@ $RefFiles = @(
     "System.Net.Sockets.dll",
     "System.Net.Primitives.dll",
     "Microsoft.Win32.Primitives.dll",
+    "System.ComponentModel.Primitives.dll",
+    "System.Diagnostics.Process.dll",
+    "System.IO.Compression.dll",
+    "System.IO.Compression.FileSystem.dll",
     "GodotSharp.dll",
     "sts2.dll",
     "0Harmony.dll"
@@ -200,6 +205,7 @@ $ArgsList += $SrcModTextScorer
 $ArgsList += $SrcModProbe
 $ArgsList += $SrcModLedger
 $ArgsList += $SrcLocalSl5266
+$ArgsList += $SrcBugReportBundler
 $ArgsList += $SrcWorkerIsolation
 $ArgsList += $SrcStability
 $ArgsList += $SrcAct1Strategy
@@ -253,8 +259,18 @@ if ($LASTEXITCODE -eq 0) {
             Copy-Item -Path $ortSrc -Destination (Join-Path $ModDir $ortFile) -Force
         }
     }
-    $ModInstallDir = Join-Path $Sts2Root "mods\AiTeammate"
-    if (Test-Path $ModInstallDir) {
+    $ModSyncTargets = New-Object System.Collections.Generic.List[string]
+    $DefaultModInstallDir = Join-Path $Sts2Root "mods\AiTeammate"
+    if (Test-Path $DefaultModInstallDir) { [void]$ModSyncTargets.Add($DefaultModInstallDir) }
+    $ModsParentDir = Join-Path $Sts2Root "mods"
+    if (Test-Path $ModsParentDir) {
+        foreach ($d in (Get-ChildItem -Path $ModsParentDir -Directory -Filter "AiTeammate*" -ErrorAction SilentlyContinue)) {
+            if (-not $ModSyncTargets.Contains($d.FullName)) {
+                [void]$ModSyncTargets.Add($d.FullName)
+            }
+        }
+    }
+    foreach ($ModInstallDir in $ModSyncTargets) {
         Copy-Item -Path $OutDll -Destination (Join-Path $ModInstallDir "AiTeammate.dll") -Force
         Write-Host "  -> Synced to: $ModInstallDir\AiTeammate.dll" -ForegroundColor DarkGreen
         # #5.176: sync manifest + settings so affects_gameplay=false / observer flags deploy too.
