@@ -1,4 +1,4 @@
-# AiTeammate v1.1.3 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.1.4 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,13 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+### v1.1.4 紧急热修（根治海克斯商店锻造遗物主线程死锁 / 读档进商店黑屏）
+1. **彻底消灭商店购买在主线程上的同步死锁**：
+   - 修复玩家在商店（或读档回到商店）刷出海克斯 `RELIC.RANDOM_FORGE_SHOP_RELIC` 等异步选择遗物时，`InvokePurchase` 在 Godot 主线程调用 `GetAwaiter().GetResult()` 与 `SendBotPlayerChoiceFromBridge` 的 `CallDeferred()` 互等导致画面永久黑屏冻死的问题。
+   - 商店购买全链路升级为真正异步 `InvokePurchaseAsync`（带 `5000ms` 超时保护与切房 `RunGen/RoomGen` 校验），`FlowAndRoomPatches.cs` 与 `LocalDuoHost.cs` 全面清零 `.GetAwaiter().GetResult()` 与 `.Wait(`。
+2. **海克斯桥接商店期立即派发**：
+   - `SendBotPlayerChoiceFromBridge` 在 AI 自动逛商店期间支持同步入队 + `DrainBotOutbound()`，直接由海克斯缓冲队列消费，不再强依赖主线程下一帧 `CallDeferred()`。
 
 ### v1.1.3 热修更新（海克斯读档黑屏 & 进商店黑屏根治）
 1. **根治《海克斯大乱斗》重启读档后黑屏卡死**：

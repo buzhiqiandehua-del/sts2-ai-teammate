@@ -886,7 +886,7 @@ namespace AiTeammate
 				_lastNativeShopPotions = 0;
 				try
 				{
-					TryAutoShopP2(p2, p2Inventory);
+					await TryAutoShopP2Async(p2, p2Inventory);
 					removedCount += _lastNativeShopRemoved;
 					relicsBought += _lastNativeShopRelics;
 					cardsBought += _lastNativeShopCards;
@@ -894,7 +894,7 @@ namespace AiTeammate
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Shop] TryAutoShopP2 execution exception: " + ex);
+					GD.PrintErr("[AiTeammate][Shop] TryAutoShopP2Async execution exception: " + ex);
 				}
 				if (!AutoShopEnabled || p2Inventory.PotionEntries == null)
 				{
@@ -5811,69 +5811,63 @@ namespace AiTeammate
 			return num;
 		}
 
+		private static P2ShopPlanItem SelectNextShopPlanItem(
+			Player p1, Player p2, Func<int> getGold, List<P2ShopPlanItem> planItems,
+			Func<Player, string, bool> hasRelicFunc, string generation, string roomId, int boughtCards)
+		{
+			while (true)
+			{
+				int num2 = ((getGold != null) ? getGold() : ((p2 != null) ? p2.Gold : 0));
+				int num3 = Math.Min(150, Math.Max(0, num2) * 35 / 100);
+				P2ShopPlanItem best = null;
+				double bestScore = 0.0;
+				foreach (P2ShopPlanItem planItem in planItems)
+				{
+					if (planItem != null && ReadBool(planItem.Entry, "IsStocked", true) && (!(planItem.Kind == "remove") || !ReadBool(planItem.Entry, "Used", false)) && (!(planItem.Kind == "remove") || !ExecutedShopRemovals.Contains(generation + "|" + roomId)) && planItem.Price <= num2 && (!(planItem.Kind == "card") || boughtCards < 2))
+					{
+						double num5 = ShopGoldCost(planItem.Price, num2);
+						double num6 = ((planItem.Kind == "remove") ? (planItem.BaseScore - num5) : ((!(planItem.Kind == "relic")) ? (planItem.BaseScore - num5 - 1.5) : (planItem.BaseScore - num5)));
+						if (!(num6 <= 0.0) && (num2 - planItem.Price >= num3 || ((planItem.Kind == "card" || planItem.Kind == "remove") && planItem.IsHighQualityCard)) && num6 > bestScore)
+						{
+							bestScore = num6;
+							best = planItem;
+							best.NetScore = num6;
+						}
+					}
+				}
+				if (best == null) return null;
+				if (best.Kind == "relic" && (hasRelicFunc(p1, best.Id) || hasRelicFunc(p2, best.Id)))
+				{
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Shop] shop-relic-skipped-duplicate id={0} reason=already-owned-by-team", best.Id ?? "unknown"));
+					planItems.Remove(best);
+					continue;
+				}
+				return best;
+			}
+		}
+
 		public static void ExecuteShopPlanLoop(Player p1, Player p2, Func<int> getGold, object inv, List<P2ShopPlanItem> planItems, Func<object, object, bool, bool> purchaseFunc, Func<Player, string, bool> hasRelicFunc, string generation, string roomId, out int boughtCount, out int spentGold)
 		{
 			boughtCount = 0;
 			spentGold = 0;
 			int num = 0;
-			if (planItems == null)
-			{
-				return;
-			}
-			if (purchaseFunc == null)
-			{
-				purchaseFunc = InvokePurchase;
-			}
-			if (hasRelicFunc == null)
-			{
-				hasRelicFunc = HasRelicById;
-			}
+			if (planItems == null) return;
+			if (purchaseFunc == null) purchaseFunc = InvokePurchase;
+			if (hasRelicFunc == null) hasRelicFunc = HasRelicById;
+
 			while (true)
 			{
-				bool flag = true;
-				int num2 = ((getGold != null) ? getGold() : ((p2 != null) ? p2.Gold : 0));
-				int num3 = Math.Min(150, Math.Max(0, num2) * 35 / 100);
-				P2ShopPlanItem p2ShopPlanItem = null;
-				double num4 = 0.0;
-				foreach (P2ShopPlanItem planItem in planItems)
-				{
-					if (planItem != null && ReadBool(planItem.Entry, "IsStocked", true) && (!(planItem.Kind == "remove") || !ReadBool(planItem.Entry, "Used", false)) && (!(planItem.Kind == "remove") || !ExecutedShopRemovals.Contains(generation + "|" + roomId)) && planItem.Price <= num2 && (!(planItem.Kind == "card") || num < 2))
-					{
-						double num5 = ShopGoldCost(planItem.Price, num2);
-						double num6 = ((planItem.Kind == "remove") ? (planItem.BaseScore - num5) : ((!(planItem.Kind == "relic")) ? (planItem.BaseScore - num5 - 1.5) : (planItem.BaseScore - num5)));
-						if (!(num6 <= 0.0) && (num2 - planItem.Price >= num3 || ((planItem.Kind == "card" || planItem.Kind == "remove") && planItem.IsHighQualityCard)) && num6 > num4)
-						{
-							num4 = num6;
-							p2ShopPlanItem = planItem;
-							p2ShopPlanItem.NetScore = num6;
-						}
-					}
-				}
-				if (p2ShopPlanItem == null)
-				{
-					break;
-				}
-				if (p2ShopPlanItem.Kind == "relic" && (hasRelicFunc(p1, p2ShopPlanItem.Id) || hasRelicFunc(p2, p2ShopPlanItem.Id)))
-				{
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Shop] shop-relic-skipped-duplicate id={0} reason=already-owned-by-team", p2ShopPlanItem.Id ?? "unknown"));
-					planItems.Remove(p2ShopPlanItem);
-					continue;
-				}
+				P2ShopPlanItem p2ShopPlanItem = SelectNextShopPlanItem(p1, p2, getGold, planItems, hasRelicFunc, generation, roomId, num);
+				if (p2ShopPlanItem == null) break;
+
 				bool flag2 = false;
 				if (p2ShopPlanItem.Kind == "remove")
 				{
 					IsExecutingP2AutoRemoval = true;
 					CurrentAutoRemovalPlayer = p2;
 					LastShopRemovalTargetCardId = ((p2ShopPlanItem.TargetRemovalCard != null) ? p2ShopPlanItem.TargetRemovalCard.Id.ToString() : null);
-					try
-					{
-						flag2 = purchaseFunc(p2ShopPlanItem.Entry, inv, true);
-					}
-					finally
-					{
-						IsExecutingP2AutoRemoval = false;
-						CurrentAutoRemovalPlayer = null;
-					}
+					try { flag2 = purchaseFunc(p2ShopPlanItem.Entry, inv, true); }
+					finally { IsExecutingP2AutoRemoval = false; CurrentAutoRemovalPlayer = null; }
 				}
 				else
 				{
@@ -5884,25 +5878,67 @@ namespace AiTeammate
 				{
 					boughtCount++;
 					spentGold += p2ShopPlanItem.Price;
-					if (p2ShopPlanItem.Kind == "card")
-					{
-						num++;
-					}
-					if (p2ShopPlanItem.Kind == "remove")
-					{
-						ExecutedShopRemovals.Add(generation + "|" + roomId);
-					}
+					if (p2ShopPlanItem.Kind == "card") num++;
+					if (p2ShopPlanItem.Kind == "remove") ExecutedShopRemovals.Add(generation + "|" + roomId);
 					BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Flow] shop-resolved kind={0} item={1} price={2} net={3:F1} reason=core source=spire-strategist", p2ShopPlanItem.Kind, p2ShopPlanItem.Name, p2ShopPlanItem.Price, p2ShopPlanItem.NetScore));
 					try
 					{
 						string text = p2ShopPlanItem.Kind + ":" + p2ShopPlanItem.Name;
 						MacroTraceRecorder.RecordDecision("P2", "shop_purchase", new string[1] { text }, text, "spire-strategist");
 					}
-					catch
-					{
-					}
+					catch { }
 				}
 			}
+		}
+
+		private static async Task<int[]> ExecuteShopPlanLoopAsync(Player p1, Player p2, Func<int> getGold, object inv, List<P2ShopPlanItem> planItems, Func<Player, string, bool> hasRelicFunc, string generation, string roomId, int capturedRunGen, int capturedRoomGen)
+		{
+			int boughtCount = 0;
+			int spentGold = 0;
+			int boughtCards = 0;
+			if (planItems == null) return new int[] { 0, 0 };
+			if (hasRelicFunc == null) hasRelicFunc = HasRelicById;
+
+			while (ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) && ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+			{
+				P2ShopPlanItem item = SelectNextShopPlanItem(p1, p2, getGold, planItems, hasRelicFunc, generation, roomId, boughtCards);
+				if (item == null) break;
+
+				bool ok = false;
+				if (item.Kind == "remove")
+				{
+					IsExecutingP2AutoRemoval = true;
+					CurrentAutoRemovalPlayer = p2;
+					LastShopRemovalTargetCardId = ((item.TargetRemovalCard != null) ? item.TargetRemovalCard.Id.ToString() : null);
+					try { ok = await InvokePurchaseAsync(item.Entry, inv, true); }
+					finally { IsExecutingP2AutoRemoval = false; CurrentAutoRemovalPlayer = null; }
+				}
+				else
+				{
+					ok = await InvokePurchaseAsync(item.Entry, inv, true);
+				}
+				if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+				{
+					BattleTraceRecorder.SafePrint("[AiTeammate][Shop] Aborting async plan loop after RunGen/RoomGen change.");
+					break;
+				}
+				planItems.Remove(item);
+				if (ok)
+				{
+					boughtCount++;
+					spentGold += item.Price;
+					if (item.Kind == "card") boughtCards++;
+					if (item.Kind == "remove") ExecutedShopRemovals.Add(generation + "|" + roomId);
+					BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Flow] shop-resolved kind={0} item={1} price={2} net={3:F1} reason=core source=spire-strategist", item.Kind, item.Name, item.Price, item.NetScore));
+					try
+					{
+						string text = item.Kind + ":" + item.Name;
+						MacroTraceRecorder.RecordDecision("P2", "shop_purchase", new string[1] { text }, text, "spire-strategist");
+					}
+					catch { }
+				}
+			}
+			return new int[] { boughtCount, spentGold };
 		}
 
 		public static MerchantInventory GetOrCreateP2MerchantInventory(object room, Player p2, string roomId)
@@ -5943,7 +5979,7 @@ namespace AiTeammate
 			return null;
 		}
 
-		private static bool ExecuteP2NativeShopLoop(Player p2, object invObj, string roomId)
+		private static async Task<bool> ExecuteP2NativeShopLoopAsync(Player p2, object invObj, string roomId, int capturedRunGen, int capturedRoomGen)
 		{
 			MerchantInventory merchantInventory = invObj as MerchantInventory;
 			if (p2 == null || merchantInventory == null)
@@ -5962,6 +5998,10 @@ namespace AiTeammate
 					bool adCompletedLoop = false;
 					for (int adStep = 0; adStep < 8; adStep++)
 					{
+						if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+						{
+							return num > 0;
+						}
 						List<AlphaDefectMacroObs.ShopOfferItem> adOffers = AlphaDefectMacroEngine.CollectShopOffersFromInventory(merchantInventory, p2);
 						MacroDecisionResult adShop = AlphaDefectMacroEngine.EvaluateShop(p2, runState, adOffers);
 						if (!adShop.Success)
@@ -5978,10 +6018,15 @@ namespace AiTeammate
 							break;
 						}
 						AlphaDefectMacroObs.ShopOfferItem picked = adOffers[adShop.ChosenIndex];
-						if (picked == null || picked.EntryObject == null || !InvokePurchase(picked.EntryObject, merchantInventory))
+						if (picked == null || picked.EntryObject == null || !(await InvokePurchaseAsync(picked.EntryObject, merchantInventory)))
 						{
 							adCompletedLoop = true;
 							break;
+						}
+						if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+						{
+							BattleTraceRecorder.SafePrint("[AiTeammate][Shop] Aborting AlphaDefect shop loop after RunGen/RoomGen change.");
+							return num > 0;
 						}
 						num++;
 						num2 += picked.Cost;
@@ -6000,6 +6045,10 @@ namespace AiTeammate
 			}
 			for (int i = 0; i < 8; i++)
 			{
+				if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+				{
+					break;
+				}
 				int gold = p2.Gold;
 				int num3 = 0;
 				bool flag = false;
@@ -6215,8 +6264,13 @@ namespace AiTeammate
 					LastShopRemovalTargetCardId = ((cardModel != null && cardModel.Id != null) ? cardModel.Id.ToString() : null);
 					BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][Draft] shop-removal-priority deck-size={0} target={1} urgency={2:F1} ds_delta={3:F2} source=native", num5, LastShopRemovalTargetCardId ?? "unknown", num4, MacroDeepSets5_198.LastRemovalDelta));
 				}
-				if (!InvokePurchase(obj, merchantInventory))
+				if (!(await InvokePurchaseAsync(obj, merchantInventory)))
 				{
+					break;
+				}
+				if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+				{
+					BattleTraceRecorder.SafePrint("[AiTeammate][Shop] Aborting native RL shop loop after RunGen/RoomGen change.");
 					break;
 				}
 				num++;
@@ -6245,7 +6299,7 @@ namespace AiTeammate
 			return num > 0;
 		}
 
-		public static bool TryAutoShopP2(Player p2, object explicitInventory = null)
+		public static async Task<bool> TryAutoShopP2Async(Player p2, object explicitInventory = null)
 		{
 			try
 			{
@@ -6253,6 +6307,8 @@ namespace AiTeammate
 				{
 					return false;
 				}
+				int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
+				int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
 				object obj = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
 				object obj2 = null;
 				if (obj != null)
@@ -6343,7 +6399,7 @@ namespace AiTeammate
 				if (list == null)
 				{
 					GD.Print(string.Format("[AiTeammate][Flow] shop-native-rl reason={0}", text3 ?? "no-plan"));
-					if (ExecuteP2NativeShopLoop(p2, obj4, text))
+					if (await ExecuteP2NativeShopLoopAsync(p2, obj4, text, capturedRunGen, capturedRoomGen))
 					{
 						return true;
 					}
@@ -6352,9 +6408,9 @@ namespace AiTeammate
 				if (list != null)
 				{
 					player = GetPlayer1();
-					int boughtCount;
-					int spentGold;
-					ExecuteShopPlanLoop(player, p2, null, obj4, list, InvokePurchase, HasRelicById, text2, text, out boughtCount, out spentGold);
+					int[] planRes = await ExecuteShopPlanLoopAsync(player, p2, null, obj4, list, HasRelicById, text2, text, capturedRunGen, capturedRoomGen);
+					int boughtCount = planRes[0];
+					int spentGold = planRes[1];
 					if (boughtCount > 0)
 					{
 						GD.Print(string.Format("[AiTeammate][Flow] shop-purchase-summary bought={0} spent={1} gold-after={2} reason=core", boughtCount, spentGold, p2.Gold));
@@ -6370,9 +6426,10 @@ namespace AiTeammate
 				player = GetPlayer1();
 				foreach (object item3 in EnumerateEntries(obj4))
 				{
+					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen)) return result;
 					string name = item3.GetType().Name;
 					int num4 = ReadInt(item3, "Cost", int.MaxValue);
-					if (name.IndexOf("Removal", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item3, "IsStocked", true) && !ReadBool(item3, "Used", false) && p2.Gold - num4 >= 25 && InvokePurchase(item3, obj4))
+					if (name.IndexOf("Removal", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item3, "IsStocked", true) && !ReadBool(item3, "Used", false) && p2.Gold - num4 >= 25 && (await InvokePurchaseAsync(item3, obj4)))
 					{
 						result = true;
 						num2++;
@@ -6383,6 +6440,7 @@ namespace AiTeammate
 				}
 				foreach (object item4 in EnumerateEntries(obj4))
 				{
+					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen)) return result;
 					string name = item4.GetType().Name;
 					int num4 = ReadInt(item4, "Cost", int.MaxValue);
 					if (name.IndexOf("Relic", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item4, "IsStocked", true) && p2.Gold - num4 >= 25)
@@ -6395,7 +6453,7 @@ namespace AiTeammate
 						}
 						object obj5 = ((member2 != null) ? GetMember(member2, "Id") : null);
 						string text4 = ((obj5 != null) ? obj5.ToString() : null);
-						if ((string.IsNullOrEmpty(text4) || (!HasRelicById(player, text4) && !HasRelicById(p2, text4))) && InvokePurchase(item4, obj4))
+						if ((string.IsNullOrEmpty(text4) || (!HasRelicById(player, text4) && !HasRelicById(p2, text4))) && (await InvokePurchaseAsync(item4, obj4)))
 						{
 							result = true;
 							num2++;
@@ -6407,9 +6465,10 @@ namespace AiTeammate
 				}
 				foreach (object item5 in EnumerateEntries(obj4))
 				{
+					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen)) return result;
 					string name = item5.GetType().Name;
 					int num4 = ReadInt(item5, "Cost", int.MaxValue);
-					if (name.IndexOf("CardEntry", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item5, "IsStocked", true) && p2.Gold - num4 >= 25 && InvokePurchase(item5, obj4))
+					if (name.IndexOf("CardEntry", StringComparison.OrdinalIgnoreCase) >= 0 && ReadBool(item5, "IsStocked", true) && p2.Gold - num4 >= 25 && (await InvokePurchaseAsync(item5, obj4)))
 					{
 						result = true;
 						num2++;
@@ -6609,11 +6668,27 @@ namespace AiTeammate
 					Task<bool> tb = res as Task<bool>;
 					if (tb != null)
 					{
+						if (tb.IsCompleted) return await tb;
+						Task winB = await Task.WhenAny(tb, Task.Delay(5000));
+						if (winB != tb)
+						{
+							BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (TryPurchaseEntryAsync Task<bool>)");
+							ObserveUnawaitedTask(tb);
+							return false;
+						}
 						return await tb;
 					}
 					Task t = res as Task;
 					if (t != null)
 					{
+						if (t.IsCompleted) { await t; return true; }
+						Task winV = await Task.WhenAny(t, Task.Delay(5000));
+						if (winV != t)
+						{
+							BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (TryPurchaseEntryAsync Task)");
+							ObserveUnawaitedTask(t);
+							return false;
+						}
 						await t;
 						return true;
 					}
@@ -6623,7 +6698,17 @@ namespace AiTeammate
 					}
 					return false;
 				}
-				return await entry.OnTryPurchaseUnsynchronized(inventory, ignoreCost);
+				Task<bool> directTask = entry.OnTryPurchaseUnsynchronized(inventory, ignoreCost);
+				if (directTask == null) return false;
+				if (directTask.IsCompleted) return await directTask;
+				Task winD = await Task.WhenAny(directTask, Task.Delay(5000));
+				if (winD != directTask)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (OnTryPurchaseUnsynchronized)");
+					ObserveUnawaitedTask(directTask);
+					return false;
+				}
+				return await directTask;
 			}
 			catch (Exception ex)
 			{
@@ -6632,61 +6717,146 @@ namespace AiTeammate
 			}
 		}
 
+		private static object InvokePurchaseRaw(object e, object inv, bool wrapper, out bool methodFound)
+		{
+			methodFound = false;
+			if (e == null) return null;
+			Type type = e.GetType();
+			MethodInfo methodInfo = FindPurchaseMethod(type, "OnTryPurchaseUnsynchronized");
+			if (methodInfo == null) methodInfo = FindPurchaseMethod(type, "OnTryPurchaseWrapper");
+			if (methodInfo == null) methodInfo = FindPurchaseMethod(type, "OnTryPurchaseInternal");
+			if (methodInfo == null) methodInfo = FindPurchaseMethod(type, "OnTryPurchase");
+			if (methodInfo == null) return null;
+
+			methodFound = true;
+			ParameterInfo[] parameters = methodInfo.GetParameters();
+			object[] array = new object[parameters.Length];
+			for (int i = 0; i < parameters.Length; i++)
+			{
+				if (parameters[i].ParameterType == typeof(bool))
+				{
+					array[i] = false;
+				}
+				else if (inv != null && parameters[i].ParameterType.IsAssignableFrom(inv.GetType()))
+				{
+					array[i] = inv;
+				}
+				else
+				{
+					array[i] = null;
+				}
+			}
+			return methodInfo.Invoke(e, array);
+		}
+
+		private static void ObserveUnawaitedTask(Task t)
+		{
+			if (t == null) return;
+			try
+			{
+				t.ContinueWith(delegate(Task completed)
+				{
+					try
+					{
+						if (completed != null && completed.IsFaulted && completed.Exception != null)
+						{
+							Exception ex = completed.Exception;
+						}
+					}
+					catch { }
+				}, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+			}
+			catch { }
+		}
+
+		public static async Task<bool> InvokePurchaseAsync(object e, object inv, bool wrapper = true)
+		{
+			try
+			{
+				bool found;
+				object obj = InvokePurchaseRaw(e, inv, wrapper, out found);
+				if (!found) return false;
+
+				Task<bool> taskBool = obj as Task<bool>;
+				if (taskBool != null)
+				{
+					if (taskBool.IsCompleted) return await taskBool;
+					Task winner = await Task.WhenAny(taskBool, Task.Delay(5000));
+					if (winner != taskBool)
+					{
+						BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (Task<bool>, 5000ms)");
+						ObserveUnawaitedTask(taskBool);
+						return false;
+					}
+					return await taskBool;
+				}
+
+				Task taskVoid = obj as Task;
+				if (taskVoid != null)
+				{
+					if (taskVoid.IsCompleted) { await taskVoid; return true; }
+					Task winnerVoid = await Task.WhenAny(taskVoid, Task.Delay(5000));
+					if (winnerVoid != taskVoid)
+					{
+						BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (Task, 5000ms)");
+						ObserveUnawaitedTask(taskVoid);
+						return false;
+					}
+					await taskVoid;
+					return true;
+				}
+
+				if (obj is bool) return (bool)obj;
+				return true;
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] InvokePurchaseAsync fail-open: " + ex.Message);
+				return false;
+			}
+		}
+
 		public static bool InvokePurchase(object e, object inv, bool wrapper = true)
 		{
 			try
 			{
-				if (e == null)
-				{
-					return false;
-				}
-				Type type = e.GetType();
-				MethodInfo methodInfo = FindPurchaseMethod(type, "OnTryPurchaseUnsynchronized");
-				if (methodInfo == null)
-				{
-					methodInfo = FindPurchaseMethod(type, "OnTryPurchaseWrapper");
-				}
-				if (methodInfo == null)
-				{
-					methodInfo = FindPurchaseMethod(type, "OnTryPurchaseInternal");
-				}
-				if (methodInfo == null)
-				{
-					methodInfo = FindPurchaseMethod(type, "OnTryPurchase");
-				}
-				if (methodInfo == null)
-				{
-					return false;
-				}
-				ParameterInfo[] parameters = methodInfo.GetParameters();
-				object[] array = new object[parameters.Length];
-				for (int i = 0; i < parameters.Length; i++)
-				{
-					if (parameters[i].ParameterType == typeof(bool))
-					{
-						array[i] = false;
-					}
-					else if (inv != null && parameters[i].ParameterType.IsAssignableFrom(inv.GetType()))
-					{
-						array[i] = inv;
-					}
-					else
-					{
-						array[i] = null;
-					}
-				}
-				object obj = methodInfo.Invoke(e, array);
+				bool found;
+				object obj = InvokePurchaseRaw(e, inv, wrapper, out found);
+				if (!found) return false;
+
 				Task<bool> task = obj as Task<bool>;
 				if (task != null)
 				{
-					return task.GetAwaiter().GetResult();
+					if (task.IsCompleted)
+					{
+						if (task.IsFaulted || task.IsCanceled)
+						{
+							ObserveUnawaitedTask(task);
+							return false;
+						}
+						return task.Result;
+					}
+					ObserveUnawaitedTask(task);
+					BattleTraceRecorder.SafePrint("[AiTeammate][Shop] sync-invoke-noncompleted-task kind=Task<bool>");
+					return true;
 				}
 				Task task2 = obj as Task;
 				if (task2 != null)
 				{
-					task2.GetAwaiter().GetResult();
+					if (task2.IsCompleted)
+					{
+						if (task2.IsFaulted || task2.IsCanceled)
+						{
+							ObserveUnawaitedTask(task2);
+							return false;
+						}
+						return true;
+					}
+					ObserveUnawaitedTask(task2);
+					BattleTraceRecorder.SafePrint("[AiTeammate][Shop] sync-invoke-noncompleted-task kind=Task");
 					return true;
 				}
+				if (obj is bool) return (bool)obj;
 				return true;
 			}
 			catch (Exception ex)

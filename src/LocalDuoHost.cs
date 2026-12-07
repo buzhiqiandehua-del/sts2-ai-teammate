@@ -11952,45 +11952,60 @@ namespace AiTeammate
             return true;
         }
 
+        public static bool ShouldDispatchBridgeReplySynchronously(bool isExecutingAutoShop)
+        {
+            return isExecutingAutoShop;
+        }
+
+        private static void DispatchBotPlayerChoiceNow(ulong botNetId, uint choiceId, NetPlayerChoiceResult netRes, int capturedRunGen)
+        {
+            try
+            {
+                if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected)
+                {
+                    return;
+                }
+                if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen))
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][HextechCompat] Skipped bridge reply after run reload: P{0} choiceId={1}",
+                        botNetId, choiceId));
+                    return;
+                }
+                _activeHost.EnqueueBotMessage(botNetId, new PlayerChoiceMessage
+                {
+                    choiceId = choiceId,
+                    result = netRes
+                });
+                _activeHost.DrainBotOutbound();
+            }
+            catch (Exception exDispatch)
+            {
+                BattleTraceRecorder.SafePrint("[AiTeammate][HextechCompat] Bridge dispatch error: " + exDispatch.Message);
+            }
+            finally
+            {
+                if (botNetId == TurnCoordinator.GetPlayer2NetId())
+                {
+                    TurnCoordinator.ConsumeP2PendingChoice("hextech-compat:" + choiceId);
+                }
+            }
+        }
+
         public static bool SendBotPlayerChoiceFromBridge(ulong botNetId, uint choiceId, NetPlayerChoiceResult netRes, int capturedRunGen)
         {
             if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected || botNetId < 2UL)
             {
                 return false;
             }
+            if (ShouldDispatchBridgeReplySynchronously(FlowCoordinator.IsExecutingP2AutoShop))
+            {
+                DispatchBotPlayerChoiceNow(botNetId, choiceId, netRes, capturedRunGen);
+                return true;
+            }
             Callable.From(() =>
             {
-                try
-                {
-                    if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected)
-                    {
-                        return;
-                    }
-                    if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen))
-                    {
-                        BattleTraceRecorder.SafePrint(string.Format(
-                            "[AiTeammate][HextechCompat] Skipped deferred reply after run reload: P{0} choiceId={1}",
-                            botNetId, choiceId));
-                        return;
-                    }
-                    _activeHost.EnqueueBotMessage(botNetId, new PlayerChoiceMessage
-                    {
-                        choiceId = choiceId,
-                        result = netRes
-                    });
-                    _activeHost.DrainBotOutbound();
-                }
-                catch (Exception exDeferred)
-                {
-                    BattleTraceRecorder.SafePrint("[AiTeammate][HextechCompat] Deferred bridge dispatch error: " + exDeferred.Message);
-                }
-                finally
-                {
-                    if (botNetId == TurnCoordinator.GetPlayer2NetId())
-                    {
-                        TurnCoordinator.ConsumeP2PendingChoice("hextech-compat:" + choiceId);
-                    }
-                }
+                DispatchBotPlayerChoiceNow(botNetId, choiceId, netRes, capturedRunGen);
             }).CallDeferred();
             return true;
         }
