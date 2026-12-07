@@ -1,4 +1,4 @@
-# AiTeammate v1.1.2 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.1.3 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,15 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+### v1.1.3 热修更新（海克斯读档黑屏 & 进商店黑屏根治）
+1. **根治《海克斯大乱斗》重启读档后黑屏卡死**：
+   - 在 Mod 启动期即挂载 `AppDomain.AssemblyLoad` 自动监听，确保即使海克斯薄壳加载器在读档瞬间动态载入版本 DLL，桥接补丁也能抢在 `LoadRunPatch` 之前挂上（原版单人与远程真人联机依然严格零介入）。
+   - 将延迟回包的过期校验从 `RoomGen` 调整为 `RunGen`，彻底消除 `LoadRun -> EnterRoom` 边界切房把合法 Bot 回包误判过期丢弃的问题，同时跨 SL/重开依然 100% 拦脏包。
+2. **根治进入商店房间黑屏卡死与 3P/4P 商店删牌错位**：
+   - 为 `RoomEnterLifecyclePatches` 全部 4 个切场补丁补齐最外层 `try-catch`，杜绝任何异常打断 Godot 黑幕淡入协程。
+   - `ExecuteAllBotsShopVisitAsync` 补齐外层异常保护并延迟 `150ms` 脱离同步切场栈，等商店场景淡入完成后再执行多 Bot 购物/推理/删牌。
+   - 新增 `CurrentAutoRemovalPlayer`，修复 3P/4P 模式下 P3/P4 逛商店删牌误绑定到 P2 的问题。
 
 ### v1.1.2 热修更新（宝箱房选遗物卡死根治 + 急救脱困按钮）
 1. **根治联机宝箱房选遗物卡死与误投 P1 缺陷**：

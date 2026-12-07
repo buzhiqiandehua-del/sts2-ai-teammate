@@ -1697,6 +1697,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             LoadSettings();
             try { ModAdaptiveLedger.EnsureLoaded(); } catch { }
+            try { HextechCompatBridge.RegisterAssemblyLoadHook(); } catch { }
             try
             {
                 AppDomain.CurrentDomain.ProcessExit += delegate(object sender, EventArgs exitArgs)

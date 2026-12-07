@@ -11952,7 +11952,7 @@ namespace AiTeammate
             return true;
         }
 
-        public static bool SendBotPlayerChoiceFromBridge(ulong botNetId, uint choiceId, NetPlayerChoiceResult netRes, int capturedRoomGen)
+        public static bool SendBotPlayerChoiceFromBridge(ulong botNetId, uint choiceId, NetPlayerChoiceResult netRes, int capturedRunGen)
         {
             if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected || botNetId < 2UL)
             {
@@ -11966,10 +11966,10 @@ namespace AiTeammate
                     {
                         return;
                     }
-                    if (!ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+                    if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen))
                     {
                         BattleTraceRecorder.SafePrint(string.Format(
-                            "[AiTeammate][HextechCompat] Skipped deferred reply after room change: P{0} choiceId={1}",
+                            "[AiTeammate][HextechCompat] Skipped deferred reply after run reload: P{0} choiceId={1}",
                             botNetId, choiceId));
                         return;
                     }

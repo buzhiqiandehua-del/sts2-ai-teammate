@@ -129,6 +129,7 @@ namespace AiTeammate
         private static readonly HashSet<Assembly> _patchedAssemblies = new HashSet<Assembly>();
         private static Harmony _harmonyInstance;
         private static HextechReflectionCache _activeCache;
+        private static bool _assemblyLoadHookRegistered = false;
 
         private static readonly object _stateLock = new object();
         private static readonly Dictionary<ChoiceKey, CapturedRuneChoice> _runeChoices =
@@ -170,14 +171,52 @@ namespace AiTeammate
         }
 
         /// <summary>
+        /// Registers an AppDomain.AssemblyLoad listener at mod startup so that even when HextechRunes'
+        /// thin loader dynamically loads lib/&lt;ver&gt;/HextechRunes.dll right before LoadRunPatch,
+        /// Harmony hooks are installed immediately (zero race with load-run recovery).
+        /// </summary>
+        public static void RegisterAssemblyLoadHook()
+        {
+            if (HeadlessClimbRuntime.IsHeadlessActive) return;
+            lock (_hookLock)
+            {
+                if (!_assemblyLoadHookRegistered)
+                {
+                    _assemblyLoadHookRegistered = true;
+                    try
+                    {
+                        AppDomain.CurrentDomain.AssemblyLoad += OnDomainAssemblyLoaded;
+                    }
+                    catch (Exception ex)
+                    {
+                        BattleTraceRecorder.SafePrint("[AiTeammate][HextechCompat] AssemblyLoad subscribe warning: " + ex.Message);
+                    }
+                }
+            }
+            EnsureHooksInstalledIfLoaded();
+        }
+
+        private static void OnDomainAssemblyLoaded(object sender, AssemblyLoadEventArgs args)
+        {
+            try
+            {
+                if (args == null || args.LoadedAssembly == null) return;
+                string name = null;
+                try { name = args.LoadedAssembly.GetName().Name; } catch { return; }
+                if (!string.Equals(name, HextechAssemblyName, StringComparison.OrdinalIgnoreCase)) return;
+                EnsureHooksInstalledIfLoaded();
+            }
+            catch { }
+        }
+
+        /// <summary>
         /// Lazily scans loaded assemblies for HextechRunes and installs Harmony hooks strictly once per Assembly instance.
-        /// Zero overhead and zero logs when HextechRunes is not loaded.
+        /// Hooks themselves strictly gate on CanAutoRespondForBot(player), so installing early at startup/load-run
+        /// has zero effect on vanilla singleplayer or real remote multiplayer.
         /// </summary>
         public static bool EnsureHooksInstalledIfLoaded()
         {
-            if (ObserverMode.IsObserverOnlyActive()
-                || ObserverMode.IsVanillaSingleplayerSilent()
-                || HeadlessClimbRuntime.IsHeadlessActive)
+            if (HeadlessClimbRuntime.IsHeadlessActive)
             {
                 return false;
             }
@@ -454,7 +493,7 @@ namespace AiTeammate
                 object rawOptions = cache.PendingOptionsProp != null ? cache.PendingOptionsProp.GetValue(selection, null) : null;
                 List<RelicModel> options = ExtractRelicOptions(rawOptions);
 
-                RecordRuneChoice(player.NetId, choiceId, actIndex, choiceOrdinal, options, rawOptions, modifier, ReloadGenerationWatchdog5_262.RoomGen);
+                RecordRuneChoice(player.NetId, choiceId, actIndex, choiceOrdinal, options, rawOptions, modifier, ReloadGenerationWatchdog5_262.RunGen);
             }
             catch (Exception ex)
             {
@@ -467,7 +506,7 @@ namespace AiTeammate
             try
             {
                 if (!CanAutoRespondForBot(player)) return;
-                RecordActSelectionApplied(player.NetId, choiceId, actIndex, choiceOrdinal, ReloadGenerationWatchdog5_262.RoomGen);
+                RecordActSelectionApplied(player.NetId, choiceId, actIndex, choiceOrdinal, ReloadGenerationWatchdog5_262.RunGen);
             }
             catch (Exception ex)
             {
@@ -489,7 +528,7 @@ namespace AiTeammate
                 if (codecKind == null || string.IsNullOrEmpty(opKind) || string.IsNullOrEmpty(ctxPrefix)) return;
 
                 List<RelicModel> relicList = ExtractRelicOptions(options);
-                RecordSyncedRelicChoice(player.NetId, codecKind, opKind, ctxPrefix, context ?? "", relicList, ReloadGenerationWatchdog5_262.RoomGen);
+                RecordSyncedRelicChoice(player.NetId, codecKind, opKind, ctxPrefix, context ?? "", relicList, ReloadGenerationWatchdog5_262.RunGen);
             }
             catch (Exception ex)
             {
@@ -502,7 +541,7 @@ namespace AiTeammate
             try
             {
                 if (!CanAutoRespondForBot(player)) return;
-                RecordRandomRuneGrant(player, candidateTypes, count, blockedIds, operationContext ?? "", ReloadGenerationWatchdog5_262.RoomGen);
+                RecordRandomRuneGrant(player, candidateTypes, count, blockedIds, operationContext ?? "", ReloadGenerationWatchdog5_262.RunGen);
             }
             catch (Exception ex)
             {
@@ -523,13 +562,13 @@ namespace AiTeammate
             {
                 if (!CanAutoRespondForBot(player)) return true;
 
-                int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+                int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
                 string safeContext = context ?? "";
                 HextechReflectionCache cache = _activeCache;
                 if (cache == null) return true;
 
                 PlayerChoiceResult result = BuildChoiceResultForContext(
-                    cache, runState, player, choiceId, safeContext, capturedRoomGen);
+                    cache, runState, player, choiceId, safeContext, capturedRunGen);
                 if (result == null) return true;
 
                 if (isExpected != null)
@@ -554,17 +593,17 @@ namespace AiTeammate
                     }
                 }
 
-                if (!ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+                if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen))
                 {
                     BattleTraceRecorder.SafePrint(string.Format(
                         CultureInfo.InvariantCulture,
-                        "[AiTeammate][HextechCompat] Dropped stale reply before dispatch: P{0} choiceId={1} context={2}",
+                        "[AiTeammate][HextechCompat] Dropped stale reply before dispatch (run changed): P{0} choiceId={1} context={2}",
                         player.NetId, choiceId, safeContext));
                     return true;
                 }
 
                 NetPlayerChoiceResult netRes = result.ToNetData();
-                bool scheduled = LocalDuoHost.SendBotPlayerChoiceFromBridge(player.NetId, choiceId, netRes, capturedRoomGen);
+                bool scheduled = LocalDuoHost.SendBotPlayerChoiceFromBridge(player.NetId, choiceId, netRes, capturedRunGen);
                 BattleTraceRecorder.SafePrint(string.Format(
                     CultureInfo.InvariantCulture,
                     "[AiTeammate][HextechCompat] Auto-replied P{0} choiceId={1} context=\"{2}\" scheduled={3}",

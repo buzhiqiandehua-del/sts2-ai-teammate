@@ -140,6 +140,8 @@ namespace AiTeammate
 
 		public static volatile bool IsExecutingP2AutoRemoval = false;
 
+		public static Player CurrentAutoRemovalPlayer = null;
+
 		public static volatile bool IsExecutingP2AutoShop = false;
 
 		public static string LastShopRemovalTargetCardId = null;
@@ -725,31 +727,77 @@ namespace AiTeammate
 
 		private static async void ExecuteAllBotsShopVisitAsync(List<Player> bots, MerchantRoom room, string roomId)
 		{
-			if (bots == null || bots.Count == 0 || room == null)
+			try
 			{
-				return;
-			}
-			for (int bi = 0; bi < bots.Count; bi++)
-			{
-				Player bot = bots[bi];
-				if (bot != null && (bot.Creature == null || !bot.Creature.IsDead))
+				if (bots == null || bots.Count == 0 || room == null)
 				{
-					MerchantInventory botInv = GetOrCreateP2MerchantInventory(room, bot, roomId);
-					if (botInv == null)
-					{
-						GD.Print(string.Format("[AiTeammate][Shop] shop-skip owner=P{0} reason=null-bot-inventory", bot.NetId));
-						continue;
-					}
-					GD.Print(string.Format("[AiTeammate][Shop] shop-entry owner=P{0} trigger=merchant-room-enter room={1}", bot.NetId, roomId));
-					await ExecuteP2ShopVisitAsync(bot, botInv, roomId);
+					return;
 				}
+				int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
+				int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+				// Defer off the synchronous RunManager.EnterRoom / NMerchantRoom._Ready stack so Godot's
+				// fade-in transition settles cleanly before AI bots build inventories or run ONNX shop inference.
+				if (!HeadlessClimbRuntime.IsHeadlessActive)
+				{
+					await Task.Delay(150);
+				}
+				else
+				{
+					await Task.Yield();
+				}
+				if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+					|| !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+				{
+					return;
+				}
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				for (int bi = 0; bi < bots.Count; bi++)
+				{
+					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+						|| !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+					{
+						return;
+					}
+					Player bot = bots[bi];
+					if (bot != null && (bot.Creature == null || !bot.Creature.IsDead))
+					{
+						MerchantInventory botInv = null;
+						try
+						{
+							botInv = GetOrCreateP2MerchantInventory(room, bot, roomId);
+						}
+						catch (Exception exInv)
+						{
+							GD.PrintErr(string.Format("[AiTeammate][Shop] GetOrCreateP2MerchantInventory exception owner=P{0}: {1}", bot.NetId, exInv));
+							continue;
+						}
+						if (botInv == null)
+						{
+							GD.Print(string.Format("[AiTeammate][Shop] shop-skip owner=P{0} reason=null-bot-inventory", bot.NetId));
+							continue;
+						}
+						GD.Print(string.Format("[AiTeammate][Shop] shop-entry owner=P{0} trigger=merchant-room-enter room={1}", bot.NetId, roomId));
+						await ExecuteP2ShopVisitAsync(bot, botInv, roomId);
+					}
+				}
+			}
+			catch (Exception exAllShop)
+			{
+				GD.PrintErr("[AiTeammate][Shop] ExecuteAllBotsShopVisitAsync exception: " + exAllShop);
 			}
 		}
 
 		private static async Task ExecuteP2ShopVisitAsync(Player p2, MerchantInventory p2Inventory, string roomId)
 		{
+			if (p2 == null || p2Inventory == null)
+			{
+				return;
+			}
 			IsExecutingP2AutoShop = true;
-			int initialGold = p2.Gold;
+			int initialGold = 0;
 			int removedCount = 0;
 			int relicsBought = 0;
 			int cardsBought = 0;
@@ -757,6 +805,7 @@ namespace AiTeammate
 			List<string> rejectedCandidates = new List<string>();
 			try
 			{
+				initialGold = p2.Gold;
 				List<MerchantCardEntry> availableCards = new List<MerchantCardEntry>();
 				if (p2Inventory.CardEntries != null)
 				{
@@ -5814,6 +5863,7 @@ namespace AiTeammate
 				if (p2ShopPlanItem.Kind == "remove")
 				{
 					IsExecutingP2AutoRemoval = true;
+					CurrentAutoRemovalPlayer = p2;
 					LastShopRemovalTargetCardId = ((p2ShopPlanItem.TargetRemovalCard != null) ? p2ShopPlanItem.TargetRemovalCard.Id.ToString() : null);
 					try
 					{
@@ -5822,6 +5872,7 @@ namespace AiTeammate
 					finally
 					{
 						IsExecutingP2AutoRemoval = false;
+						CurrentAutoRemovalPlayer = null;
 					}
 				}
 				else
@@ -12446,7 +12497,7 @@ namespace AiTeammate
 				{
 					if (FlowCoordinator.IsExecutingP2AutoRemoval)
 					{
-						Player player = FlowCoordinator.GetPlayer2();
+						Player player = FlowCoordinator.CurrentAutoRemovalPlayer ?? FlowCoordinator.GetPlayer2();
 						if (player != null)
 						{
 							MethodInfo methodInfo = AccessTools.Method(typeof(OneOffSynchronizer), "DoMerchantCardRemoval", new Type[3]
@@ -15343,30 +15394,39 @@ namespace AiTeammate
 					if (ObserverMode.IsObserverOnlyActive())
 					{
 						TurnCoordinator.TraceEndBattleOnRoomExit();
+						return;
+					}
+					if (!ObserverMode.IsVanillaSingleplayerSilent())
+					{
+						TurnCoordinator.CheckAndRecoverRunIdentity("RunManager.EnterRoom");
+						TurnCoordinator.GuardPendingChoicesBeforeLeave("RunManager.EnterRoom");
+						TurnCoordinator.OnRoomEnterBegin("RunManager.EnterRoom");
+						try { HextechCompatBridge.EnsureHooksInstalledIfLoaded(); } catch { }
+						try { ModAdaptiveLedger.FlushIfDirty("room-enter", false); } catch { }
 					}
 				}
-				catch
+				catch (Exception ex)
 				{
-				}
-				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
-				{
-					TurnCoordinator.CheckAndRecoverRunIdentity("RunManager.EnterRoom");
-					TurnCoordinator.GuardPendingChoicesBeforeLeave("RunManager.EnterRoom");
-					TurnCoordinator.OnRoomEnterBegin("RunManager.EnterRoom");
-					try { HextechCompatBridge.EnsureHooksInstalledIfLoaded(); } catch { }
-					try { ModAdaptiveLedger.FlushIfDirty("room-enter", false); } catch { }
+					GD.PrintErr("[AiTeammate][Flow] RunManagerEnterRoomPrefix exception: " + ex);
 				}
 			}
 
 			public static void RunManagerEnterRoomPostfix(AbstractRoom room)
 			{
-				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
+				try
 				{
-					TurnCoordinator.OnRoomSettled("RunManager.EnterRoom");
-					if (room is MerchantRoom)
+					if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
 					{
-						FlowCoordinator.OnMerchantRoomEnteredOrSettled("RunManager.EnterRoom");
+						TurnCoordinator.OnRoomSettled("RunManager.EnterRoom");
+						if (room is MerchantRoom)
+						{
+							FlowCoordinator.OnMerchantRoomEnteredOrSettled("RunManager.EnterRoom");
+						}
 					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] RunManagerEnterRoomPostfix exception: " + ex);
 				}
 			}
 
@@ -15377,23 +15437,32 @@ namespace AiTeammate
 					if (ObserverMode.IsObserverOnlyActive())
 					{
 						TurnCoordinator.TraceEndBattleOnRoomExit();
+						return;
+					}
+					if (!ObserverMode.IsVanillaSingleplayerSilent())
+					{
+						TurnCoordinator.GuardPendingChoicesBeforeLeave("AbstractRoom.Enter");
+						TurnCoordinator.OnRoomEnterBegin("AbstractRoom.Enter");
 					}
 				}
-				catch
+				catch (Exception ex)
 				{
-				}
-				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
-				{
-					TurnCoordinator.GuardPendingChoicesBeforeLeave("AbstractRoom.Enter");
-					TurnCoordinator.OnRoomEnterBegin("AbstractRoom.Enter");
+					GD.PrintErr("[AiTeammate][Flow] AbstractRoomEnterPrefix exception: " + ex);
 				}
 			}
 
 			public static void AbstractRoomEnterPostfix(AbstractRoom __instance)
 			{
-				if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
+				try
 				{
-					TurnCoordinator.OnRoomSettled("AbstractRoom.Enter");
+					if (!ObserverMode.IsObserverOnlyActive() && !ObserverMode.IsVanillaSingleplayerSilent())
+					{
+						TurnCoordinator.OnRoomSettled("AbstractRoom.Enter");
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Flow] AbstractRoomEnterPostfix exception: " + ex);
 				}
 			}
 		}

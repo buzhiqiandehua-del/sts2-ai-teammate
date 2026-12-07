@@ -36,6 +36,11 @@ namespace AiTeammate
             return capturedRunGen == RunGen && capturedRoomGen == RoomGen && capturedCombatGen == CombatGen;
         }
 
+        public static bool IsRunGenCurrent(int capturedRunGen)
+        {
+            return capturedRunGen == Volatile.Read(ref _runGen);
+        }
+
         public static bool IsRoomGenCurrent(int capturedRoomGen)
         {
             return capturedRoomGen == RoomGen;
