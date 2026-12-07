@@ -1,4 +1,4 @@
-# AiTeammate v1.1.1 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.1.2 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,14 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+### v1.1.2 热修更新（宝箱房选遗物卡死根治 + 急救脱困按钮）
+1. **根治联机宝箱房选遗物卡死与误投 P1 缺陷**：
+   - 修复重试升级时误调 `PickRelicLocally`（原版绑定 `_localPlayerId = P1`）导致覆盖玩家投票且 AI 投票失效的问题，改为直接走 `sts2.dll` 权威入口 `TreasureRoomRelicSynchronizer.OnPicked(bot, chosenIdx, currentRound)`。
+   - 修复与人类 P1 选同一件遗物触发**平票猜拳（Round 1+）**时未按 `(floor, _currentRound)` 复位重试冷却及 `AutopilotFuse` 跨轮误熔断的问题。
+   - 解除宝箱轮询对 `_activeHost` 的单一门禁依赖（严格保留原版单人与远程真人联机静默保护），移除轮询静默空 `catch`。
+2. **新增 HUD 动态急救按钮「强制AI选遗物」与 `[TreasureDiag]` 3 秒强诊断日志**：
+   - 平时完全隐藏；仅在本地 AI 联机局的宝箱房内出现 AI 超过 3 秒未完成选遗物时自动弹出（折叠态同样可见），点击即可一键强制所有未投票 AI 选定遗物并推进，并在 `godot.log` 输出精确状态诊断行。
 
 ### v1.1.1 重点更新（《海克斯大乱斗》兼容 + 第三方 Mod 自适应学习）
 1. **《海克斯大乱斗（HextechRunes）》AI 队友联机全流程兼容**：

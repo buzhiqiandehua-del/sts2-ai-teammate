@@ -1043,27 +1043,118 @@ namespace AiTeammate
         /// Directive #5.237 Task 1.1: Rendered human-duo fallback poll (every 0.5s) while in TreasureRoom
         /// with an open relic collection, ensuring P2/bot relic votes never rely solely on BeginRelicPicking.
         /// </summary>
+        private static int _treasureDiagFloor = -1;
+        private static int _treasureDiagRound = -1;
+        private static double _treasureStallSinceSec = -1.0;
+        private static double _lastTreasureDiagLogAtSec = -1.0;
+        private static volatile bool _treasureRescueVisible = false;
+        private static string _lastTreasureVoteMode = "none";
+        private static string _lastTreasureVoteErr = "none";
+
+        public static void RecordTreasureVoteDiag(string mode, string err)
+        {
+            if (!string.IsNullOrEmpty(mode)) _lastTreasureVoteMode = mode;
+            if (!string.IsNullOrEmpty(err)) _lastTreasureVoteErr = err;
+            else if (!string.IsNullOrEmpty(mode) && mode != "bot-exception" && mode != "outer-exception") _lastTreasureVoteErr = "none";
+        }
+
+        public static bool CanShowTreasureRescueUi()
+        {
+            return _treasureRescueVisible
+                && !ObserverMode.IsObserverOnlyActive()
+                && !ObserverMode.IsVanillaSingleplayerSilent();
+        }
+
+        private static void ResetTreasureDiagTracking()
+        {
+            _treasureDiagFloor = -1;
+            _treasureDiagRound = -1;
+            _treasureStallSinceSec = -1.0;
+            _treasureRescueVisible = false;
+        }
+
+        public static bool TryTriggerManualTreasureRescue(out string summary)
+        {
+            summary = "not-in-treasure-room";
+            try
+            {
+                if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+                {
+                    summary = "observer-or-vanilla1p";
+                    return false;
+                }
+                if (RunManager.Instance == null)
+                {
+                    summary = "no-run-manager";
+                    return false;
+                }
+                var treasSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
+                if (treasSync == null)
+                {
+                    summary = "no-sync";
+                    return false;
+                }
+                int votedCount;
+                bool ok = FlowPatches.TreasureRoomRelicProbePatch.ForcePickAllUnvotedTreasureRelics(treasSync, out votedCount, out summary);
+                GD.Print(string.Format("[AiTeammate][TreasureDiag] manual-rescue ok={0} voted={1} summary={2}", ok ? 1 : 0, votedCount, summary ?? "none"));
+                if (ok)
+                {
+                    _treasureRescueVisible = false;
+                    _treasureStallSinceSec = -1.0;
+                }
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                summary = ex.GetType().Name + ":" + ex.Message;
+                RecordTreasureVoteDiag("manual-rescue-ex", summary);
+                GD.PrintErr("[AiTeammate][TreasureDiag] manual-rescue exception: " + ex);
+                return false;
+            }
+        }
+
         private static void PollRenderedTreasureRoomRelicPick(double now)
         {
             if ((now - _lastRenderedTreasurePollAt) < FlowPatches.TreasureVoteRetryPolicy5_237.RenderedPollIntervalSeconds) return;
             try
             {
-                if (_activeHost == null || !_activeHost.IsConnected || ObserverMode.IsObserverOnlyActive()) return;
-                if (RunManager.Instance == null) return;
+                bool obsActive = ObserverMode.IsObserverOnlyActive();
+                bool vanilla1p = ObserverMode.IsVanillaSingleplayerSilent();
+                if (obsActive || vanilla1p)
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
+                if (RunManager.Instance == null)
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
                 RunState rs = RunManager.Instance.DebugOnlyGetState();
-                if (rs == null || !(rs.CurrentRoom is MegaCrit.Sts2.Core.Rooms.TreasureRoom)) return;
+                if (rs == null || !(rs.CurrentRoom is MegaCrit.Sts2.Core.Rooms.TreasureRoom))
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
                 var treasSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
-                if (treasSync == null || treasSync.CurrentRelics == null || treasSync.CurrentRelics.Count == 0) return;
+                if (treasSync == null || treasSync.CurrentRelics == null || treasSync.CurrentRelics.Count == 0)
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
 
-                var treasRoom = FindLiveNodeByType<MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom>();
-                if (treasRoom == null || !GodotObject.IsInstanceValid(treasRoom)) return;
-
-                FieldInfo fOpen = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom), "_isRelicCollectionOpen");
-                bool isRelicOpen = fOpen != null && (bool)fOpen.GetValue(treasRoom);
-                FieldInfo fCol = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom), "_relicCollection");
-                Control relicCol = (fCol != null) ? (fCol.GetValue(treasRoom) as Control) : null;
-                bool relicColVisible = relicCol != null && GodotObject.IsInstanceValid(relicCol) && relicCol.Visible;
-                if (!isRelicOpen && !relicColVisible) return;
+                int curFloor = rs.TotalFloor;
+                int curRound = 0;
+                try
+                {
+                    FieldInfo fRound = AccessTools.Field(treasSync.GetType(), "_currentRound");
+                    if (fRound != null)
+                    {
+                        object rv = fRound.GetValue(treasSync);
+                        if (rv is int) curRound = (int)rv;
+                    }
+                }
+                catch { }
 
                 var bots = LocalSquadManager5_209.GetManagedBotPlayers(rs);
                 if (bots.Count == 0 && rs.Players != null)
@@ -1074,27 +1165,112 @@ namespace AiTeammate
                         if (rp != null && rp.NetId >= 2UL) bots.Add(rp);
                     }
                 }
+                if (bots.Count == 0)
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
+
                 bool anyBotUnvoted = false;
+                List<string> botDiagParts = new List<string>(bots.Count);
                 for (int bi = 0; bi < bots.Count; bi++)
                 {
                     Player b = bots[bi];
                     if (b == null) continue;
+                    bool voted = false;
                     try
                     {
                         var vote = treasSync.GetPlayerVote(b);
-                        if (!vote.voteReceived) { anyBotUnvoted = true; break; }
+                        voted = vote.voteReceived;
                     }
-                    catch { anyBotUnvoted = true; break; }
+                    catch { voted = false; }
+                    if (!voted) anyBotUnvoted = true;
+                    int att = FlowPatches.TreasureVoteRetryPolicy5_237.GetAttemptCountForDiag(b.NetId);
+                    botDiagParts.Add(string.Format("P{0}:{1}(att={2})", b.NetId, voted ? 1 : 0, att));
                 }
 
-                if (FlowPatches.TreasureVoteRetryPolicy5_237.ShouldPollRenderedTreasureRoom(
+                if (!anyBotUnvoted)
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
+
+                var treasRoom = FindLiveNodeByType<MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom>();
+                bool hasRoomNode = treasRoom != null && GodotObject.IsInstanceValid(treasRoom);
+                bool isRelicOpen = false;
+                bool relicColVisible = false;
+                if (hasRoomNode)
+                {
+                    FieldInfo fOpen = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom), "_isRelicCollectionOpen");
+                    isRelicOpen = fOpen != null && (bool)fOpen.GetValue(treasRoom);
+                    FieldInfo fCol = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NTreasureRoom), "_relicCollection");
+                    Control relicCol = (fCol != null) ? (fCol.GetValue(treasRoom) as Control) : null;
+                    relicColVisible = relicCol != null && GodotObject.IsInstanceValid(relicCol) && relicCol.Visible;
+                }
+
+                bool collectionVisible = isRelicOpen || relicColVisible;
+                string stepTag = !hasRoomNode ? "no-room-node" : (!collectionVisible ? "chest-not-open" : "poll-vote");
+
+                if (collectionVisible)
+                {
+                    if (_treasureDiagFloor != curFloor || _treasureDiagRound != curRound || _treasureStallSinceSec < 0.0)
+                    {
+                        _treasureDiagFloor = curFloor;
+                        _treasureDiagRound = curRound;
+                        _treasureStallSinceSec = now;
+                        _treasureRescueVisible = false;
+                    }
+                    else if ((now - _treasureStallSinceSec) >= 3.0)
+                    {
+                        _treasureRescueVisible = true;
+                    }
+                }
+                else
+                {
+                    _treasureRescueVisible = false;
+                }
+
+                bool hostActive = _activeHost != null && _activeHost.IsConnected;
+                if (collectionVisible && FlowPatches.TreasureVoteRetryPolicy5_237.ShouldPollRenderedTreasureRoom(
                     true, false, true, true, anyBotUnvoted, now, _lastRenderedTreasurePollAt))
                 {
                     _lastRenderedTreasurePollAt = now;
                     FlowPatches.TreasureRoomRelicProbePatch.CheckAndPickP2TreasureRelic(treasSync, null);
                 }
+
+                if (_treasureStallSinceSec >= 0.0 && (now - _treasureStallSinceSec) >= 3.0
+                    && (_lastTreasureDiagLogAtSec < 0.0 || (now - _lastTreasureDiagLogAtSec) >= 3.0))
+                {
+                    _lastTreasureDiagLogAtSec = now;
+                    string p1VoteStr = "none";
+                    try
+                    {
+                        Player p1 = FlowCoordinator.GetPlayer1();
+                        if (p1 != null)
+                        {
+                            var pv = treasSync.GetPlayerVote(p1);
+                            p1VoteStr = string.Format("{0}(idx={1})", pv.voteReceived ? 1 : 0, pv.index.HasValue ? pv.index.Value.ToString() : "null");
+                        }
+                    }
+                    catch { p1VoteStr = "err"; }
+                    GD.Print(string.Format(
+                        "[AiTeammate][TreasureDiag] floor={0} round={1} step={2} hostActive={3} obs={4} open={5} colVis={6} relics={7} p1Vote={8} bots=[{9}] lastMode={10} lastErr={11}",
+                        curFloor, curRound, stepTag, hostActive ? 1 : 0, obsActive ? 1 : 0,
+                        isRelicOpen ? 1 : 0, relicColVisible ? 1 : 0, treasSync.CurrentRelics.Count,
+                        p1VoteStr, string.Join(",", botDiagParts.ToArray()),
+                        _lastTreasureVoteMode ?? "none", _lastTreasureVoteErr ?? "none"));
+                }
             }
-            catch { }
+            catch (Exception exPoll)
+            {
+                string errText = exPoll.GetType().Name + ": " + exPoll.Message;
+                _lastTreasureVoteErr = errText;
+                if (_lastTreasureDiagLogAtSec < 0.0 || (now - _lastTreasureDiagLogAtSec) >= 3.0)
+                {
+                    _lastTreasureDiagLogAtSec = now;
+                    GD.PrintErr("[AiTeammate][TreasureDiag] poll-exception: " + errText);
+                }
+            }
         }
 
         public static void Tick()
@@ -1107,21 +1283,27 @@ namespace AiTeammate
             // #5.176: pure observer mode = zero AI/automation intrusion. Trace hooks stay read-only.
             if (AiTeammate.ObserverMode.IsObserverOnlyActive())
             {
+                ResetTreasureDiagTracking();
                 try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
                 return;
             }
             TickLocalRoomRestartSl();
+            double tickNowSec = 0.0;
+            try { tickNowSec = Time.GetTicksMsec() / 1000.0; } catch { }
+            if (tickNowSec > 0.0)
+            {
+                PollRenderedTreasureRoomRelicPick(tickNowSec);
+            }
             try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
             if (_activeHost != null && _activeHost.IsConnected)
             {
-                double nowSec = Time.GetTicksMsec() / 1000.0;
+                double nowSec = tickNowSec > 0.0 ? tickNowSec : (Time.GetTicksMsec() / 1000.0);
                 _activeHost.DrainBotOutbound();
                 if (_activeService != null)
                 {
                     try { _activeService.Update(); } catch { }
                 }
                 CheckEndTurnPhaseOneWatchdog();
-                PollRenderedTreasureRoomRelicPick(nowSec);
                 if (!HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active)
                 {
                     ModCompatModalAndVoteGuard.TickObserveUi(nowSec);
@@ -1329,30 +1511,11 @@ namespace AiTeammate
             {
                 if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2Treas.NetId; }
 
-                // Escalate at attempt >= 3 when ActionQueueSynchronizer silently dropped earlier attempts
+                // Escalate at attempt >= 3 when ActionQueueSynchronizer silently dropped earlier attempts.
+                // IL verified (sts2.dll): PickRelicLocally binds to _localPlayerId (P1) and would overwrite P1's vote;
+                // PickRelicAction.ExecuteAction directly invokes TreasureRoomRelicSynchronizer.OnPicked(player, index, roundIndex).
                 if (FlowPatches.TreasureVoteRetryPolicy5_237.ShouldEscalateToDirectPick(attemptNumber) && treasSync != null)
                 {
-                    try
-                    {
-                        MethodInfo mPickLocally = AccessTools.Method(treasSync.GetType(), "PickRelicLocally", new Type[] { typeof(Nullable<int>) });
-                        if (mPickLocally != null)
-                        {
-                            mPickLocally.Invoke(treasSync, new object[] { (int?)chosenIdx2 });
-                            MethodInfo mVoteCheck = AccessTools.Method(treasSync.GetType(), "GetPlayerVote", new Type[] { typeof(Player) });
-                            bool received = false;
-                            if (mVoteCheck != null)
-                            {
-                                object vObj = mVoteCheck.Invoke(treasSync, new object[] { p2Treas });
-                                if (vObj != null)
-                                {
-                                    FieldInfo fRec = AccessTools.Field(vObj.GetType(), "voteReceived");
-                                    if (fRec != null && (bool)fRec.GetValue(vObj)) received = true;
-                                }
-                            }
-                            if (received) return "pick_relic_locally_escalated";
-                        }
-                    }
-                    catch { }
                     try
                     {
                         MethodInfo mOnPicked3 = AccessTools.Method(treasSync.GetType(), "OnPicked", new Type[] { typeof(Player), typeof(Nullable<int>), typeof(int) });
@@ -1362,7 +1525,10 @@ namespace AiTeammate
                             return "on_picked_escalated";
                         }
                     }
-                    catch { }
+                    catch (Exception exEsc)
+                    {
+                        RecordTreasureVoteDiag("on_picked_escalated_error", exEsc.GetType().Name + ": " + exEsc.Message);
+                    }
                 }
 
                 var aqs = RunManager.Instance != null ? RunManager.Instance.ActionQueueSynchronizer : null;

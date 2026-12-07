@@ -10453,6 +10453,7 @@ namespace AiTeammate
 
 		private static readonly object _sync = new object();
 		private static int _lastFloor = -1;
+		private static int _lastRound = -1;
 		private static readonly HashSet<ulong> _confirmedBots = new HashSet<ulong>();
 		private static readonly Dictionary<ulong, double> _lastAttemptSec = new Dictionary<ulong, double>();
 		private static readonly Dictionary<ulong, int> _attemptCount = new Dictionary<ulong, int>();
@@ -10460,6 +10461,16 @@ namespace AiTeammate
 		public static bool ShouldEscalateToDirectPick(int attemptNumber)
 		{
 			return attemptNumber >= DirectPickEscalationAttemptThreshold;
+		}
+
+		public static int GetAttemptCountForDiag(ulong botNetId)
+		{
+			lock (_sync)
+			{
+				int cnt = 0;
+				_attemptCount.TryGetValue(botNetId, out cnt);
+				return cnt;
+			}
 		}
 
 		public static int SelectFirstUnclaimedRelicIndex(int relicCount, ICollection<int> takenIndices)
@@ -10480,6 +10491,7 @@ namespace AiTeammate
 			lock (_sync)
 			{
 				_lastFloor = -1;
+				_lastRound = -1;
 				_confirmedBots.Clear();
 				_lastAttemptSec.Clear();
 				_attemptCount.Clear();
@@ -10504,12 +10516,18 @@ namespace AiTeammate
 
 		public static bool ShouldAttemptVote(ulong botNetId, int floor, bool voteReceived, double nowSec, out int attemptNumber)
 		{
+			return ShouldAttemptVote(botNetId, floor, 0, voteReceived, nowSec, out attemptNumber);
+		}
+
+		public static bool ShouldAttemptVote(ulong botNetId, int floor, int roundIndex, bool voteReceived, double nowSec, out int attemptNumber)
+		{
 			attemptNumber = 0;
 			lock (_sync)
 			{
-				if (_lastFloor != floor)
+				if (_lastFloor != floor || _lastRound != roundIndex)
 				{
 					_lastFloor = floor;
+					_lastRound = roundIndex;
 					_confirmedBots.Clear();
 					_lastAttemptSec.Clear();
 					_attemptCount.Clear();
@@ -10703,6 +10721,18 @@ namespace AiTeammate
 						}
 					}
 					string text = string.Join(",", list.ToArray());
+					int roundIndex = 0;
+					try
+					{
+						FieldInfo fCurRound = AccessTools.Field(__instance.GetType(), "_currentRound");
+						if (fCurRound != null)
+						{
+							object rVal = fCurRound.GetValue(__instance);
+							if (rVal is int) roundIndex = (int)rVal;
+						}
+					}
+					catch { }
+					int roomGen = ReloadGenerationWatchdog5_262.RoomGen;
 					double nowSec = Time.GetTicksMsec() / 1000.0;
 					bool emittedVoteThisTick = false;
 					for (int j = 0; j < managedBotPlayers.Count; j++)
@@ -10738,17 +10768,18 @@ namespace AiTeammate
 								continue;
 							}
 							int attemptNumber;
-							if (!TreasureVoteRetryPolicy5_237.ShouldAttemptVote(player2.NetId, num, false, nowSec, out attemptNumber))
+							if (!TreasureVoteRetryPolicy5_237.ShouldAttemptVote(player2.NetId, num, roundIndex, false, nowSec, out attemptNumber))
 							{
 								continue;
 							}
-							string fingerprint = text + ":p" + player2.NetId + ":r" + attemptNumber;
+							string fingerprint = text + ":f" + num + ":rd" + roundIndex + ":g" + roomGen + ":p" + player2.NetId + ":r" + attemptNumber;
 							if (attemptNumber <= 1 && !AutopilotFuse.TryBeginOffer("relic", fingerprint))
 							{
 								GD.Print("[AiTeammate][Flow] treasure relic circuit-open for P" + player2.NetId + ": skipping auto-pick");
+								LocalDuoHost.RecordTreasureVoteDiag("circuit-open", null);
 								continue;
 							}
-							GD.Print(string.Format("[AiTeammate][Flow] probe: TreasureRoomRelicSynchronizer votes={0} player={1} attempt={2} taken={3}", readOnlyList.Count, player2.NetId, attemptNumber, takenIndices.Count));
+							GD.Print(string.Format("[AiTeammate][Flow] probe: TreasureRoomRelicSynchronizer votes={0} player={1} round={2} attempt={3} taken={4}", readOnlyList.Count, player2.NetId, roundIndex, attemptNumber, takenIndices.Count));
 							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=B owner=P{0} count={1} relics={2}", player2.NetId, readOnlyList.Count, text));
 							string pickId;
 							string source;
@@ -10772,18 +10803,126 @@ namespace AiTeammate
 								GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason={3} scores=none relic={4}", player2.NetId, pickId, num2, text2, pickId));
 							}
 							string arg = LocalDuoHost.EnqueueP2RelicVote(player2, num2, __instance, attemptNumber);
-							GD.Print(string.Format("[AiTeammate][Flow] p2-relic-vote-enqueued path=B owner=P{0} mode={1} idx={2} attempt={3}", player2.NetId, arg, num2, attemptNumber));
+							LocalDuoHost.RecordTreasureVoteDiag(arg, null);
+							GD.Print(string.Format("[AiTeammate][Flow] p2-relic-vote-enqueued path=B owner=P{0} mode={1} idx={2} round={3} attempt={4}", player2.NetId, arg, num2, roundIndex, attemptNumber));
 							emittedVoteThisTick = true;
 						}
 						catch (Exception botEx)
 						{
+							LocalDuoHost.RecordTreasureVoteDiag("bot-exception", botEx.GetType().Name + ": " + botEx.Message);
 							GD.PrintErr("[AiTeammate][Flow] treasure relic per-bot P" + player2.NetId + " exception: " + botEx);
 						}
 					}
 				}
 				catch (Exception ex)
 				{
+					LocalDuoHost.RecordTreasureVoteDiag("outer-exception", ex.GetType().Name + ": " + ex.Message);
 					GD.PrintErr("[AiTeammate][Flow] CheckAndPickP2TreasureRelic exception: " + ex);
+				}
+			}
+
+			public static bool ForcePickAllUnvotedTreasureRelics(object treasSync, out int votedCount, out string summary)
+			{
+				votedCount = 0;
+				summary = "none";
+				if (treasSync == null || ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					summary = "blocked-or-null";
+					return false;
+				}
+				try
+				{
+					IRunState runState = FlowCoordinator.GetRunState();
+					PropertyInfo pRelics = AccessTools.Property(treasSync.GetType(), "CurrentRelics");
+					IReadOnlyList<RelicModel> relics = (pRelics != null) ? (pRelics.GetValue(treasSync, null) as IReadOnlyList<RelicModel>) : null;
+					if (relics == null || relics.Count == 0)
+					{
+						summary = "no-relics";
+						return false;
+					}
+					List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState as RunState);
+					if (runState != null && runState.Players != null)
+					{
+						for (int pi = 0; pi < runState.Players.Count; pi++)
+						{
+							Player cand = runState.Players[pi];
+							if (cand == null || cand.NetId < 2UL) continue;
+							bool seen = false;
+							for (int bi = 0; bi < bots.Count; bi++)
+							{
+								if (bots[bi] != null && bots[bi].NetId == cand.NetId) { seen = true; break; }
+							}
+							if (!seen) bots.Add(cand);
+						}
+					}
+					if (bots.Count == 0)
+					{
+						summary = "no-bots";
+						return false;
+					}
+					MethodInfo mGetVote = AccessTools.Method(treasSync.GetType(), "GetPlayerVote", new Type[1] { typeof(Player) });
+					HashSet<int> takenIndices = new HashSet<int>();
+					if (mGetVote != null && runState != null && runState.Players != null)
+					{
+						for (int pi = 0; pi < runState.Players.Count; pi++)
+						{
+							Player rp = runState.Players[pi];
+							if (rp == null) continue;
+							try
+							{
+								object vObj = mGetVote.Invoke(treasSync, new object[1] { rp });
+								if (vObj != null)
+								{
+									FieldInfo fRec = AccessTools.Field(vObj.GetType(), "voteReceived");
+									FieldInfo fIdx = AccessTools.Field(vObj.GetType(), "index");
+									if (fRec != null && (bool)fRec.GetValue(vObj) && fIdx != null)
+									{
+										object rawIdx = fIdx.GetValue(vObj);
+										if (rawIdx is int) takenIndices.Add((int)rawIdx);
+									}
+								}
+							}
+							catch { }
+						}
+					}
+					List<string> parts = new List<string>();
+					for (int bi = 0; bi < bots.Count; bi++)
+					{
+						Player bot = bots[bi];
+						if (bot == null) continue;
+						bool alreadyVoted = false;
+						if (mGetVote != null)
+						{
+							try
+							{
+								object vObj = mGetVote.Invoke(treasSync, new object[1] { bot });
+								if (vObj != null)
+								{
+									FieldInfo fRec = AccessTools.Field(vObj.GetType(), "voteReceived");
+									if (fRec != null && (bool)fRec.GetValue(vObj)) alreadyVoted = true;
+								}
+							}
+							catch { }
+						}
+						if (alreadyVoted) continue;
+						string pickId, source, coreError, scoresStr;
+						int chosenIndex;
+						FlowCoordinator.EvaluateRelicSelection(bot, relics, takenIndices, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+						takenIndices.Add(chosenIndex);
+						string mode = LocalDuoHost.EnqueueP2RelicVote(bot, chosenIndex, treasSync, TreasureVoteRetryPolicy5_237.DirectPickEscalationAttemptThreshold);
+						LocalDuoHost.RecordTreasureVoteDiag(mode, null);
+						parts.Add(string.Format("P{0}->idx={1}({2})", bot.NetId, chosenIndex, mode));
+						votedCount++;
+					}
+					summary = parts.Count > 0 ? string.Join(",", parts.ToArray()) : "all-already-voted";
+					return votedCount > 0;
+				}
+				catch (Exception ex)
+				{
+					summary = ex.GetType().Name + ":" + ex.Message;
+					LocalDuoHost.RecordTreasureVoteDiag("manual-rescue-error", summary);
+					GD.PrintErr("[AiTeammate][TreasureDiag] ForcePickAllUnvotedTreasureRelics error: " + ex);
+					return false;
 				}
 			}
 

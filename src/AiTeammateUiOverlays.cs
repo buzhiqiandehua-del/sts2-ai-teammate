@@ -208,6 +208,10 @@ namespace AiTeammate
 
 		private bool _lastLocalSlVisibleUi = false;
 
+		private Button _btnForceTreasurePick;
+
+		private bool _lastTreasureRescueVisibleUi = false;
+
 		private StyleBoxFlat _panelStyle;
 
 		private PanelContainer _treePanel;
@@ -438,6 +442,16 @@ namespace AiTeammate
 						_instance._btnLocalRoomRestart.Visible = false;
 						_instance._btnLocalRoomRestart.Pressed += OnLocalRoomRestartPressed;
 						_instance._vbox.AddChild(_instance._btnLocalRoomRestart, false, InternalMode.Disabled);
+						_instance._btnForceTreasurePick = new Button();
+						_instance._btnForceTreasurePick.CustomMinimumSize = new Vector2(185f, 28f);
+						_instance._btnForceTreasurePick.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnForceTreasurePick.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnForceTreasurePick.Text = "强制AI选遗物";
+						_instance._btnForceTreasurePick.TooltipText = "检测到宝箱房 AI 超过 3 秒未完成选遗物：点击立即强制所有未投票 AI 选定遗物并推进";
+						_instance._btnForceTreasurePick.AddThemeColorOverride("font_color", new Color(1f, 0.78f, 0.28f));
+						_instance._btnForceTreasurePick.Visible = false;
+						_instance._btnForceTreasurePick.Pressed += OnForceTreasurePickPressed;
+						_instance._vbox.AddChild(_instance._btnForceTreasurePick, false, InternalMode.Disabled);
 						_instance._modCompatHintLabel = new Label();
 						_instance._modCompatHintLabel.AddThemeFontSizeOverride("font_size", 11);
 						_instance._modCompatHintLabel.AddThemeColorOverride("font_color", new Color(1f, 0.85f, 0.35f, 0.98f));
@@ -681,6 +695,10 @@ namespace AiTeammate
 				bool slAllowed = LocalDuoHost.CanShowLocalRoomRestartUi();
 				_btnLocalRoomRestart.Visible = !_isCollapsed && slAllowed;
 			}
+			if (_btnForceTreasurePick != null)
+			{
+				_btnForceTreasurePick.Visible = LocalDuoHost.CanShowTreasureRescueUi();
+			}
 			if (_modCompatHintLabel != null)
 			{
 				_modCompatHintLabel.Text = compatNotice;
@@ -875,6 +893,13 @@ namespace AiTeammate
 				_instance._lastLocalSlStateUi = slState;
 				_instance._lastLocalSlVisibleUi = slAllowed;
 			}
+			if (_instance._btnForceTreasurePick != null)
+			{
+				bool rescueAllowed = LocalDuoHost.CanShowTreasureRescueUi();
+				_instance._btnForceTreasurePick.Visible = rescueAllowed;
+				_instance._btnForceTreasurePick.AddThemeColorOverride("font_color", new Color(1f, 0.78f, 0.28f));
+				_instance._lastTreasureRescueVisibleUi = rescueAllowed;
+			}
 			_instance.ApplyCollapsedState();
 			if (_instance._treePanel != null)
 			{
@@ -966,6 +991,20 @@ namespace AiTeammate
 				BattleTraceRecorder.SafePrint("[AiTeammate][LocalSL] OnLocalRoomRestartPressed error: " + ex.Message);
 				LocalRoomRestartSlController.NotifyReloadFailed(ex.GetType().Name);
 				UpdateButtons();
+			}
+		}
+
+		private static void OnForceTreasurePickPressed()
+		{
+			try
+			{
+				string summary;
+				LocalDuoHost.TryTriggerManualTreasureRescue(out summary);
+				UpdateButtons();
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][TreasureDiag] OnForceTreasurePickPressed error: " + ex.Message);
 			}
 		}
 
@@ -1546,16 +1585,19 @@ namespace AiTeammate
 				bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
 				LocalSlState slStateNow = LocalRoomRestartSlController.State;
 				bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
+				bool treasureRescueNow = LocalDuoHost.CanShowTreasureRescueUi();
 				if (waitingNow != _instance._lastWaitingForP1Ui
 					|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
 					|| slExpired
 					|| slStateNow != _instance._lastLocalSlStateUi
-					|| slVisibleNow != _instance._lastLocalSlVisibleUi)
+					|| slVisibleNow != _instance._lastLocalSlVisibleUi
+					|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi)
 				{
 					_instance._lastWaitingForP1Ui = waitingNow;
 					_instance._lastModCompatNoticeUi = noticeNow;
 					_instance._lastLocalSlStateUi = slStateNow;
 					_instance._lastLocalSlVisibleUi = slVisibleNow;
+					_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
 					UpdateButtons();
 				}
 			}
