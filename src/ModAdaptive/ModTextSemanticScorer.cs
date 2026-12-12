@@ -137,30 +137,35 @@ namespace AiTeammate
             }
         }
 
+        private static readonly ConcurrentDictionary<Type, MethodInfo> _rawTextMethodCache =
+            new ConcurrentDictionary<Type, MethodInfo>();
+
         private static string ReadTextMember(Type t, object instance, string propName, BindingFlags flags)
         {
             try
             {
-                PropertyInfo pi = t.GetProperty(propName, flags);
+                PropertyInfo pi = null;
+                Type cur = t;
+                while (cur != null && pi == null)
+                {
+                    pi = cur.GetProperty(propName, flags | BindingFlags.DeclaredOnly);
+                    cur = cur.BaseType;
+                }
                 if (pi == null) return "";
                 object val = pi.GetValue(instance, null);
                 if (val == null) return "";
                 string str = val as string;
                 if (str != null) return str;
 
-                // Compatible with LocString.GetFormattedText() / GetRawText() / ToString()
+                // Directive v1.2.1-Perf-1 (Task 2): ALWAYS prefer GetRawText() and NEVER call GetFormattedText()
+                // to prevent SmartFormat from throwing 40-line exceptions into godot.log on unbound DynamicVars.
                 Type vt = val.GetType();
-                MethodInfo mFmt = vt.GetMethod("GetFormattedText", Type.EmptyTypes);
-                if (mFmt != null)
+                MethodInfo mRaw;
+                if (!_rawTextMethodCache.TryGetValue(vt, out mRaw))
                 {
-                    try
-                    {
-                        string formatted = mFmt.Invoke(val, null) as string;
-                        if (!string.IsNullOrEmpty(formatted)) return formatted;
-                    }
-                    catch { }
+                    mRaw = vt.GetMethod("GetRawText", Type.EmptyTypes);
+                    _rawTextMethodCache[vt] = mRaw;
                 }
-                MethodInfo mRaw = vt.GetMethod("GetRawText", Type.EmptyTypes);
                 if (mRaw != null)
                 {
                     try
@@ -221,21 +226,41 @@ namespace AiTeammate
             double cached;
             if (_cardTextCache.TryGetValue(key, out cached)) return cached;
 
-            string title;
-            string desc;
-            TryExtractLocalizedText(card, out title, out desc);
-
-            int cost = 1;
+            double computed = 0.0;
             try
             {
-                if (card.EnergyCost != null)
-                {
-                    cost = card.EnergyCost.GetAmountToSpend();
-                }
-            }
-            catch { cost = 1; }
+                string title;
+                string desc;
+                TryExtractLocalizedText(card, out title, out desc);
 
-            double computed = ScoreCardText(title, desc, cost);
+                int cost = 1;
+                try
+                {
+                    if (card.EnergyCost != null)
+                    {
+                        cost = card.EnergyCost.GetAmountToSpend();
+                    }
+                }
+                catch { cost = 1; }
+
+                computed = ScoreCardText(title, desc, cost);
+
+                // Safely supplement numeric hint from card.DynamicVars without triggering SmartFormat.
+                try
+                {
+                    if (card.DynamicVars != null)
+                    {
+                        if (card.DynamicVars.ContainsKey("Damage")) computed += Math.Min(4.0, (double)card.DynamicVars.Damage.BaseValue * 0.2);
+                        if (card.DynamicVars.ContainsKey("Block")) computed += Math.Min(4.0, (double)card.DynamicVars.Block.BaseValue * 0.2);
+                        computed = Clamp(computed, CardMinScore, CardMaxScore);
+                    }
+                }
+                catch { }
+            }
+            catch
+            {
+                computed = 0.0;
+            }
             _cardTextCache[key] = computed;
             return computed;
         }

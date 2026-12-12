@@ -95,16 +95,21 @@ namespace AiTeammate
             return ids;
         }
 
-        public static bool IsManagedBotNetId(ulong netId, int squadSize, bool isLocalDuoHostActive, bool isObserverActive)
+        public static bool IsLoopbackManagedBotNetId(ulong netId, int squadSize)
         {
-            if (isObserverActive || !isLocalDuoHostActive) return false;
             int sz = ClampSquadSize(squadSize);
             return netId >= 2UL && netId <= (ulong)sz;
         }
 
+        public static bool IsManagedBotNetId(ulong netId, int squadSize, bool isLocalDuoHostActive, bool isObserverActive)
+        {
+            if (isObserverActive || !isLocalDuoHostActive) return false;
+            return IsLoopbackManagedBotNetId(netId, squadSize);
+        }
+
         public static bool IsAiBotNetId(ulong netId)
         {
-            return IsManagedBotNetId(netId, ResolveActivePartySize(), LocalDuoHost.IsLocalDuoHostActive, ObserverMode.IsObserverOnlyActive());
+            return HybridRoomRoster.IsHostManagedBot(netId);
         }
 
         public static bool IsAiBot(Player p)
@@ -114,12 +119,14 @@ namespace AiTeammate
 
         public static bool IsMultiAiSquad()
         {
-            return !ObserverMode.IsObserverOnlyActive() && LocalDuoHost.IsLocalDuoHostActive && ResolveActivePartySize() >= 3;
+            if (ObserverMode.IsObserverOnlyActive()) return false;
+            if (LocalDuoHost.IsLocalDuoHostActive) return ResolveActivePartySize() >= 3;
+            return HybridRoomRoster.GetRegisteredBotCount() >= 2 && HybridRoomRoster.HasHybridRealMultiplayerBots();
         }
 
         public static void RecordCombatBotActed(ulong botNetId)
         {
-            if (botNetId >= 2UL) _lastActedBotNetId = botNetId;
+            if (IsAiBotNetId(botNetId)) _lastActedBotNetId = botNetId;
         }
 
         public static ulong ActiveCombatBotNetId
@@ -212,7 +219,7 @@ namespace AiTeammate
         public static Player PickNextActiveCombatBot(CombatState cs, CombatManager cm)
         {
             if (cs == null || cm == null || cs.Players == null) return null;
-            if (ObserverMode.IsObserverOnlyActive() || !LocalDuoHost.IsLocalDuoHostActive) return null;
+            if (ObserverMode.IsObserverOnlyActive() || !HybridRoomRoster.HasAnyManagedAiBot()) return null;
 
             // Defensive backstop: even if SetupPlayerTurnPostfix was skipped, never carry a bot
             // cursor across a round or combat boundary.
@@ -245,11 +252,48 @@ namespace AiTeammate
         {
             var list = new List<Player>();
             if (rs == null || rs.Players == null) return list;
-            if (ObserverMode.IsObserverOnlyActive() || !LocalDuoHost.IsLocalDuoHostActive) return list;
+            if (ObserverMode.IsObserverOnlyActive() || !HybridRoomRoster.HasAnyManagedAiBot()) return list;
             for (int i = 0; i < rs.Players.Count; i++)
             {
                 Player p = rs.Players[i];
-                if (p != null && p.NetId >= 2UL) list.Add(p);
+                if (p != null && IsAiBotNetId(p.NetId)) list.Add(p);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// M2 Module 3: Returns all living human players in combat (!IsAiBot),
+        /// used across multi-human co-op gates so remote humans are treated first-class alongside Host P1.
+        /// </summary>
+        public static List<Player> GetLivingHumanPlayers(CombatState cs)
+        {
+            var list = new List<Player>();
+            if (cs == null || cs.Players == null) return list;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player p = cs.Players[i];
+                if (p != null && !IsAiBot(p) && p.Creature != null && p.Creature.IsAlive && p.Creature.CurrentHp > 0)
+                {
+                    list.Add(p);
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// M2 Module 3: Returns all human players in the current run state (!IsAiBot).
+        /// </summary>
+        public static List<Player> GetHumanPlayers(IRunState rs)
+        {
+            var list = new List<Player>();
+            if (rs == null || rs.Players == null) return list;
+            for (int i = 0; i < rs.Players.Count; i++)
+            {
+                Player p = rs.Players[i];
+                if (p != null && !IsAiBot(p))
+                {
+                    list.Add(p);
+                }
             }
             return list;
         }
@@ -276,7 +320,12 @@ namespace AiTeammate
             {
                 CharacterModel c = allChars[i];
                 if (c == null || c.Id == null) continue;
+                bool isPlayable = false;
+                try { isPlayable = c.IsPlayable; }
+                catch { isPlayable = false; }
+                if (!isPlayable) continue;
                 string entry = c.Id.Entry ?? "";
+                if (entry.Length == 0) continue;
                 if (!used.Contains(entry)) remaining.Add(c);
             }
             lock (_charRngLock)

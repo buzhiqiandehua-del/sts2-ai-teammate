@@ -158,6 +158,7 @@ namespace AiTeammate.AlphaDefect
         public static bool IsSupportedCharacter(Player player)
         {
             if (player == null || player.Character == null || player.Character.Id == null) return false;
+            if (AiTeammate.ModTextSemanticScorer.IsThirdPartyModEntity(player.Character)) return false;
             return IsSupportedCharacterKey(player.Character.Id.Entry);
         }
 

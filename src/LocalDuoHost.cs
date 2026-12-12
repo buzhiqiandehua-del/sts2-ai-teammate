@@ -1,4 +1,4 @@
-// Clean-Room Original Local Duo Kernel (LocalDuoHost Phase 1)
+﻿// Clean-Room Original Local Duo Kernel (LocalDuoHost Phase 1)
 // Directive #5.106: Built strictly from official sts2.dll (v0.113.0) native interfaces.
 // Strict C# 5 compatible (csc.exe 4.8.9221.0). Zero third-party multi-control dependency.
 
@@ -995,11 +995,24 @@ namespace AiTeammate
             {
                 _activeHost.NotifyPlayerTurnStarted();
             }
+            HybridMultiplayerHostBridge.NotifyPlayerTurnStarted();
+        }
+
+        public static bool ShouldTriggerEndTurnPhaseOneWatchdog(bool inPhaseOne, bool allHumansReady, bool anyBotUnready, int livingHumanCount)
+        {
+            return inPhaseOne && allHumansReady && (anyBotUnready || livingHumanCount == 0);
+        }
+
+        public static bool ResolveHoldKillNow(bool holdKillEnabled, int livingHumanCount)
+        {
+            return holdKillEnabled && livingHumanCount > 0;
         }
 
         private static void CheckEndTurnPhaseOneWatchdog()
         {
-            if (_activeHost == null || !_activeHost.IsConnected || !IsGodotNativeLoaded()) return;
+            TurnCoordinator.WatchdogCheckPotionInFlight();
+            if ((!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected) && !HybridRoomRoster.HasHybridRealMultiplayerBots()) return;
+            if (!IsGodotNativeLoaded()) return;
             try
             {
                 CombatManager cm = CombatManager.Instance;
@@ -1014,19 +1027,44 @@ namespace AiTeammate
                     _endTurnPhaseOneWaitStartTicks = 0;
                     return;
                 }
-                Player p1 = cs.Players[0];
-                Player p2 = cs.Players[1];
+                var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+                bool allHumansReady = true;
+                for (int hi = 0; hi < livingHumans.Count; hi++)
+                {
+                    if (!cm.IsPlayerReadyToEndTurn(livingHumans[hi]))
+                    {
+                        allHumansReady = false;
+                        break;
+                    }
+                }
+                bool anyBotUnready = false;
+                for (int bi = 0; bi < cs.Players.Count; bi++)
+                {
+                    Player bp = cs.Players[bi];
+                    if (bp != null && LocalSquadManager5_209.IsAiBot(bp) && bp.Creature != null && bp.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(bp))
+                    {
+                        anyBotUnready = true;
+                        break;
+                    }
+                }
                 bool inPhaseOne = cm.EndingPlayerTurnPhaseOne ||
                     (RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null &&
                      RunManager.Instance.ActionQueueSynchronizer.CombatState == MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.EndTurnPhaseOne);
-                if (inPhaseOne && p1 != null && p2 != null && cm.IsPlayerReadyToEndTurn(p1) && !cm.IsPlayerReadyToEndTurn(p2))
+                if (ShouldTriggerEndTurnPhaseOneWatchdog(inPhaseOne, allHumansReady, anyBotUnready, livingHumans.Count) && !TurnCoordinator.IsPlayer2ActionInFlight())
                 {
                     long nowTicks = (long)Time.GetTicksMsec();
                     if (_endTurnPhaseOneWaitStartTicks == 0) _endTurnPhaseOneWaitStartTicks = nowTicks;
                     else if (nowTicks - _endTurnPhaseOneWaitStartTicks >= 1500 && nowTicks - _endTurnPhaseOneLastResendTicks >= 1500)
                     {
                         _endTurnPhaseOneLastResendTicks = nowTicks;
-                        _activeHost.ForceResendEnemyTurnReadyIfPending();
+                        if (_activeHost != null && _activeHost.IsConnected)
+                        {
+                            _activeHost.ForceResendEnemyTurnReadyIfPending();
+                        }
+                        else if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+                        {
+                            HybridMultiplayerHostBridge.ForceResendEnemyTurnReadyIfPending();
+                        }
                     }
                 }
                 else
@@ -1118,20 +1156,20 @@ namespace AiTeammate
             if ((now - _lastRenderedTreasurePollAt) < FlowPatches.TreasureVoteRetryPolicy5_237.RenderedPollIntervalSeconds) return;
             try
             {
-                bool obsActive = ObserverMode.IsObserverOnlyActive();
-                bool vanilla1p = ObserverMode.IsVanillaSingleplayerSilent();
-                if (obsActive || vanilla1p)
-                {
-                    ResetTreasureDiagTracking();
-                    return;
-                }
-                if (RunManager.Instance == null)
+                if (RunManager.Instance == null || !RunManager.Instance.IsInProgress)
                 {
                     ResetTreasureDiagTracking();
                     return;
                 }
                 RunState rs = RunManager.Instance.DebugOnlyGetState();
                 if (rs == null || !(rs.CurrentRoom is MegaCrit.Sts2.Core.Rooms.TreasureRoom))
+                {
+                    ResetTreasureDiagTracking();
+                    return;
+                }
+                bool obsActive = ObserverMode.IsObserverOnlyActive();
+                bool vanilla1p = ObserverMode.IsVanillaSingleplayerSilent();
+                if (obsActive || vanilla1p)
                 {
                     ResetTreasureDiagTracking();
                     return;
@@ -1157,12 +1195,12 @@ namespace AiTeammate
                 catch { }
 
                 var bots = LocalSquadManager5_209.GetManagedBotPlayers(rs);
-                if (bots.Count == 0 && rs.Players != null)
+                if (bots.Count == 0 && rs.Players != null && LocalDuoHost.IsLocalDuoHostActive)
                 {
                     for (int pi = 0; pi < rs.Players.Count; pi++)
                     {
                         Player rp = rs.Players[pi];
-                        if (rp != null && rp.NetId >= 2UL) bots.Add(rp);
+                        if (rp != null && LocalSquadManager5_209.IsAiBotNetId(rp.NetId)) bots.Add(rp);
                     }
                 }
                 if (bots.Count == 0)
@@ -1273,8 +1311,96 @@ namespace AiTeammate
             }
         }
 
+        private static int _perFrameSearchCount = 0;
+
+        public static void ResetPerFrameSearchQuota()
+        {
+            _perFrameSearchCount = 0;
+        }
+
+        public static bool TryConsumePerFrameSearchQuota()
+        {
+            if (HeadlessClimbRuntime.IsHeadlessActive || IsDualAiTestEnv())
+            {
+                return true;
+            }
+            if (_perFrameSearchCount >= 1)
+            {
+                return false;
+            }
+            _perFrameSearchCount++;
+            return true;
+        }
+
+        /// <summary>
+        /// #5.297 Task 3 lane B: bot egress for LOCAL LOOPBACK rooms.
+        /// The hybrid virtual-peer pump is never flushed while a loopback host is active:
+        /// HybridRoomRoster.HasHybridRealMultiplayerBots() returns false when IsLocalDuoHostActive
+        /// (HybridMultiplayerHostBridge.cs:303), so TickFrame early-returns before
+        /// FlushPendingBotMessages (HybridMultiplayerHostBridge.cs:2315-2318), and the observer-only
+        /// rescue pump explicitly excludes local duo (LocalDuoHost.cs:1362). Loopback bots therefore
+        /// must egress through _activeHost and be drained here, otherwise an emergency
+        /// RestSiteSkippedMessage would be enqueued and never delivered (black screen stays).
+        /// Non-loopback (singleplayer / client) returns false with zero side effects.
+        /// </summary>
+        public static bool EnqueueAndFlushLoopbackBotMessage(ulong botNetId, INetMessage message)
+        {
+            if (message == null)
+            {
+                return false;
+            }
+            if (!IsLocalDuoHostActive)
+            {
+                return false;
+            }
+            LocalLoopbackTestNetHost host = _activeHost;
+            if (host == null)
+            {
+                // Save/load and act transitions can reset the static field while the loopback
+                // service is still the live one; recover it so the emergency skip never dead-ends.
+                try
+                {
+                    NetHostGameService svc = RunManager.Instance != null ? (RunManager.Instance.NetService as NetHostGameService) : null;
+                    if (svc != null && svc.IsConnected && svc.NetHost is LocalLoopbackTestNetHost)
+                    {
+                        host = (LocalLoopbackTestNetHost)svc.NetHost;
+                    }
+                }
+                catch { }
+            }
+            if (host == null || !host.IsConnected)
+            {
+                return false;
+            }
+            try
+            {
+                host.EnqueueBotMessage(botNetId, message);
+                host.DrainBotOutbound();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr("[AiTeammate][LocalDuo] loopback bot egress failed for " + message.GetType().Name + ": " + ex);
+                return false;
+            }
+        }
+
         public static void Tick()
         {
+            long perfTickStart = PerfDiagTracker.BeginTimestamp();
+            try
+            {
+                TickInner();
+            }
+            finally
+            {
+                PerfDiagTracker.RecordTick(perfTickStart);
+            }
+        }
+
+        private static void TickInner()
+        {
+            ResetPerFrameSearchQuota();
             try { ReloadGenerationWatchdog5_262.TickObserveLive(); } catch { }
             try { SimWorkerServer.ProcessMainThreadQueue(); } catch { }
             // #5.187: headless batch supervisor (stall watchdog + run budget + clean exit).
@@ -1285,6 +1411,18 @@ namespace AiTeammate
             {
                 ResetTreasureDiagTracking();
                 try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
+                // Directive v1.2.0-M2.1 (B5): Even if ObserverMode is transiently true, never starve hybrid virtual bot packet pump.
+                if (HybridRoomRoster.GetRegisteredBotCount() > 0 && !LocalDuoHost.IsLocalDuoHostActive)
+                {
+                    double transientNowSec = 0.0;
+                    try { transientNowSec = Time.GetTicksMsec() / 1000.0; } catch { }
+                    if (transientNowSec <= 0.0)
+                    {
+                        transientNowSec = (double)System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+                    }
+                    try { HybridVirtualPeerPump.FlushPendingBotMessages(16); } catch { }
+                    try { HybridMultiplayerHostBridge.TryDrainPendingCombatSyncRetries(transientNowSec); } catch { }
+                }
                 return;
             }
             TickLocalRoomRestartSl();
@@ -1295,6 +1433,7 @@ namespace AiTeammate
                 PollRenderedTreasureRoomRelicPick(tickNowSec);
             }
             try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
+            HybridMultiplayerHostBridge.TickFrame(tickNowSec);
             if (_activeHost != null && _activeHost.IsConnected)
             {
                 double nowSec = tickNowSec > 0.0 ? tickNowSec : (Time.GetTicksMsec() / 1000.0);
@@ -1320,6 +1459,20 @@ namespace AiTeammate
                 System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_CLIMB") == "1")
             {
                 TickAutoTestDriver();
+            }
+        }
+
+        public static void TickHybridManagedBots(double nowSec)
+        {
+            if (ObserverMode.IsObserverOnlyActive()) return;
+            CheckEndTurnPhaseOneWatchdog();
+            if (!HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active)
+            {
+                ModCompatModalAndVoteGuard.TickObserveUi(nowSec);
+            }
+            if (!IsAutoClimbP1Active && TurnCoordinator.ShouldUseMultiBotSerialEngine())
+            {
+                try { TickP2NativeCombat(nowSec); } catch { }
             }
         }
 
@@ -1511,6 +1664,18 @@ namespace AiTeammate
             {
                 if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2Treas.NetId; }
 
+                // In hybrid real multiplayer rooms, always enqueue PickRelicAction through HybridVirtualPeerPump
+                // so all remote human clients stay synchronized (never skip straight to local-only OnPicked).
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2Treas))
+                {
+                    var pickActHybrid = new MegaCrit.Sts2.Core.GameActions.PickRelicAction(p2Treas, (int?)chosenIdx2, roundIndex);
+                    if (HybridVirtualPeerPump.EnqueueBotActionToHost(p2Treas.NetId, pickActHybrid, "HybridTreasurePick"))
+                    {
+                        return "hybrid_virtual_peer_r" + roundIndex;
+                    }
+                    return "hybrid_enqueue_failed";
+                }
+
                 // Escalate at attempt >= 3 when ActionQueueSynchronizer silently dropped earlier attempts.
                 // IL verified (sts2.dll): PickRelicLocally binds to _localPlayerId (P1) and would overwrite P1's vote;
                 // PickRelicAction.ExecuteAction directly invokes TreasureRoomRelicSynchronizer.OnPicked(player, index, roundIndex).
@@ -1672,6 +1837,57 @@ namespace AiTeammate
             { "愚者", "FOOL" }
         };
 
+        internal static bool IsOfficialPlayableCharacterEntry(string entry)
+        {
+            if (string.IsNullOrEmpty(entry)) return false;
+            for (int i = 0; i < OfficialPlayableCharacterIds.Length; i++)
+            {
+                if (string.Equals(entry, OfficialPlayableCharacterIds[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int GetOfficialCharacterOrderIndex(CharacterModel c)
+        {
+            if (c == null || c.Id == null || string.IsNullOrEmpty(c.Id.Entry)) return -1;
+            if (ModTextSemanticScorer.IsThirdPartyModEntity(c)) return -1;
+            string entry = c.Id.Entry;
+            for (int i = 0; i < OfficialPlayableCharacterIds.Length; i++)
+            {
+                if (string.Equals(entry, OfficialPlayableCharacterIds[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        internal static bool IsThirdPartyModCharacter(CharacterModel ch)
+        {
+            if (ch == null) return false;
+            if (ModTextSemanticScorer.IsThirdPartyModEntity(ch)) return true;
+            string entry = (ch.Id != null) ? ch.Id.Entry : "";
+            return !IsOfficialPlayableCharacterEntry(entry);
+        }
+
+        internal static bool ShouldRandomizeVanillaOnlyCharacters()
+        {
+            try
+            {
+                string raw = System.Environment.GetEnvironmentVariable("AITEAMMATE_RANDOM_VANILLA_ONLY");
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                string norm = raw.Trim();
+                return norm == "1" || string.Equals(norm, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static CharacterModel ResolvePinnedCharacter(List<CharacterModel> allChars, string rawSpec)
         {
             if (allChars == null || allChars.Count == 0 || string.IsNullOrWhiteSpace(rawSpec)) return null;
@@ -1692,10 +1908,29 @@ namespace AiTeammate
             {
                 CharacterModel c = allChars[i];
                 if (c == null || c.Id == null || string.IsNullOrEmpty(c.Id.Entry)) continue;
-                if (string.Equals(c.Id.Entry, canonical, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(c.Id.Entry, canonical, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(c.Id.Entry, spec, StringComparison.OrdinalIgnoreCase))
                 {
                     return c;
                 }
+            }
+            for (int i = 0; i < allChars.Count; i++)
+            {
+                CharacterModel c = allChars[i];
+                if (c == null) continue;
+                try
+                {
+                    if (c.Title != null)
+                    {
+                        string title = c.Title.GetFormattedText();
+                        if (!string.IsNullOrWhiteSpace(title)
+                            && string.Equals(title.Trim(), spec, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return c;
+                        }
+                    }
+                }
+                catch { }
             }
             return null;
         }
@@ -1717,25 +1952,79 @@ namespace AiTeammate
             return allChars[rng.Next(allChars.Count)];
         }
 
-        private static List<CharacterModel> GetOfficialPlayableCharacters()
+        // Verified against sts2.dll: NCharacterSelectScreen.InitCharacterButtons iterates ModelDb.AllCharacters,
+        // while CharacterModel.IsPlayable rejects non-playable stubs (DeprecatedCharacter, Deprived, RandomCharacter, RotatingCharacter).
+        internal static List<CharacterModel> GetAllPlayableCharacters(bool includeModCharacters)
         {
-            List<CharacterModel> result = new List<CharacterModel>();
-            foreach (CharacterModel c in ModelDb.AllCharacters)
+            return GetAllPlayableCharactersFromSource(ModelDb.AllCharacters, includeModCharacters);
+        }
+
+        internal static List<CharacterModel> GetAllPlayableCharactersFromSource(IEnumerable<CharacterModel> source, bool includeModCharacters)
+        {
+            List<CharacterModel> official = new List<CharacterModel>();
+            List<CharacterModel> mods = new List<CharacterModel>();
+            if (source == null) return official;
+
+            HashSet<string> seenEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (CharacterModel c in source)
             {
                 if (c == null || c.Id == null || string.IsNullOrEmpty(c.Id.Entry)) continue;
-                string entry = c.Id.Entry;
-                bool isOfficial = false;
-                for (int i = 0; i < OfficialPlayableCharacterIds.Length; i++)
+                string entry = c.Id.Entry.Trim();
+                if (entry.Length == 0 || seenEntries.Contains(entry)) continue;
+
+                bool isPlayable = false;
+                try { isPlayable = c.IsPlayable; }
+                catch { isPlayable = false; }
+                if (!isPlayable) continue;
+
+                bool hasStartingDeck = false;
+                try
                 {
-                    if (string.Equals(entry, OfficialPlayableCharacterIds[i], StringComparison.OrdinalIgnoreCase))
-                    {
-                        isOfficial = true;
-                        break;
-                    }
+                    hasStartingDeck = (c.StartingDeck != null);
                 }
-                if (isOfficial) result.Add(c);
+                catch (KeyNotFoundException)
+                {
+                    // Offline unit tests construct uninitialized sts2.dll official CharacterModels without booting ModelDb.
+                    hasStartingDeck = (GetOfficialCharacterOrderIndex(c) >= 0);
+                }
+                catch
+                {
+                    hasStartingDeck = false;
+                }
+                if (!hasStartingDeck) continue;
+
+                seenEntries.Add(entry);
+                int officialOrder = GetOfficialCharacterOrderIndex(c);
+                if (officialOrder >= 0)
+                {
+                    official.Add(c);
+                }
+                else if (includeModCharacters)
+                {
+                    mods.Add(c);
+                }
             }
+
+            official.Sort(delegate(CharacterModel a, CharacterModel b)
+            {
+                return GetOfficialCharacterOrderIndex(a).CompareTo(GetOfficialCharacterOrderIndex(b));
+            });
+            mods.Sort(delegate(CharacterModel a, CharacterModel b)
+            {
+                string ea = (a != null && a.Id != null && a.Id.Entry != null) ? a.Id.Entry : "";
+                string eb = (b != null && b.Id != null && b.Id.Entry != null) ? b.Id.Entry : "";
+                return string.Compare(ea, eb, StringComparison.OrdinalIgnoreCase);
+            });
+
+            List<CharacterModel> result = new List<CharacterModel>(official.Count + mods.Count);
+            for (int i = 0; i < official.Count; i++) result.Add(official[i]);
+            for (int i = 0; i < mods.Count; i++) result.Add(mods[i]);
             return result;
+        }
+
+        private static List<CharacterModel> GetOfficialPlayableCharacters()
+        {
+            return GetAllPlayableCharacters(false);
         }
 
         private static void RandomizeDuoCharacters(NCharacterSelectScreen charScreen)
@@ -1748,8 +2037,13 @@ namespace AiTeammate
             if (!hasEnvP1 && !hasEnvP2 && System.Environment.GetEnvironmentVariable("AITEAMMATE_FIXED_CHARS") == "1") return;
             try
             {
-                List<CharacterModel> allChars = GetOfficialPlayableCharacters();
+                List<CharacterModel> allChars = GetAllPlayableCharacters(true);
                 if (allChars.Count == 0) return;
+
+                List<CharacterModel> randomPool = ShouldRandomizeVanillaOnlyCharacters()
+                    ? GetAllPlayableCharacters(false)
+                    : allChars;
+                if (randomPool.Count == 0) randomPool = allChars;
 
                 CharacterModel p1Char = hasEnvP1 ? ResolvePinnedCharacter(allChars, envP1) : null;
                 CharacterModel p2Char = hasEnvP2 ? ResolvePinnedCharacter(allChars, envP2) : null;
@@ -1770,16 +2064,16 @@ namespace AiTeammate
                 bool p2Pinned = p2Char != null;
                 if (!p1Pinned)
                 {
-                    p1Char = PickRandomNonDuplicateCharacter(allChars, p2Pinned ? p2Char : null, charRng);
+                    p1Char = PickRandomNonDuplicateCharacter(randomPool, p2Pinned ? p2Char : null, charRng);
                 }
                 if (!p2Pinned)
                 {
-                    p2Char = PickRandomNonDuplicateCharacter(allChars, p1Char, charRng);
+                    p2Char = PickRandomNonDuplicateCharacter(randomPool, p1Char, charRng);
                 }
 
                 // Set P2..P4 characters (pass already-randomized p2Char so it isn't re-picked from index 0)
                 int botCount = (_activeHost != null && _activeHost.BotNetIds != null) ? _activeHost.BotNetIds.Count : 1;
-                var botChars = LocalSquadManager5_209.PickDistinctCharacters(allChars, p1Char, botCount, p2Char);
+                var botChars = LocalSquadManager5_209.PickDistinctCharacters(randomPool, p1Char, botCount, p2Char);
                 if (botChars.Count > 0)
                 {
                     p2Char = botChars[0];
@@ -2985,7 +3279,7 @@ namespace AiTeammate
                     for (int bi = 0; bi < cs.Players.Count; bi++)
                     {
                         Player bp = cs.Players[bi];
-                        if (bp != null && bp.NetId >= 2UL && bp.Creature != null && bp.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(bp))
+                        if (bp != null && LocalSquadManager5_209.IsAiBot(bp) && bp.Creature != null && bp.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(bp))
                         {
                             anyBotAliveUnready = true;
                             break;
@@ -5098,6 +5392,109 @@ namespace AiTeammate
             return null;
         }
 
+        private static readonly HashSet<string> _failedPotionBlacklistThisTurn = new HashSet<string>();
+        private static int _failedPotionBlacklistRound = -1;
+        private static ulong _lastDispatchedPotionBotId = 0UL;
+        private static MegaCrit.Sts2.Core.Models.PotionModel _lastDispatchedPotion = null;
+        private static int _lastDispatchedPotionRound = -1;
+
+        public static void ClearFailedPotionBlacklist()
+        {
+            _failedPotionBlacklistThisTurn.Clear();
+            _failedPotionBlacklistRound = -1;
+            _lastDispatchedPotionBotId = 0UL;
+            _lastDispatchedPotion = null;
+            _lastDispatchedPotionRound = -1;
+        }
+
+        private static string BuildFailedPotionKey(ulong botNetId, MegaCrit.Sts2.Core.Models.PotionModel potion)
+        {
+            string entry = (potion != null && potion.Id != null) ? potion.Id.Entry : "unknown";
+            return botNetId + ":" + entry + ":" + (potion != null ? potion.GetHashCode() : 0);
+        }
+
+        public static void RefreshFailedPotionBlacklistForRound(CombatState cs, int round)
+        {
+            if (round != _failedPotionBlacklistRound)
+            {
+                _failedPotionBlacklistThisTurn.Clear();
+                _failedPotionBlacklistRound = round;
+                _lastDispatchedPotionBotId = 0UL;
+                _lastDispatchedPotion = null;
+                _lastDispatchedPotionRound = -1;
+                return;
+            }
+            if (_lastDispatchedPotion != null && _lastDispatchedPotionRound == round && _lastDispatchedPotionBotId != 0UL
+                && TurnCoordinator.P2PotionOpInFlightCount == 0 && cs != null && cs.Players != null)
+            {
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player bp = cs.Players[i];
+                    if (bp != null && bp.NetId == _lastDispatchedPotionBotId && bp.PotionSlots != null)
+                    {
+                        for (int s = 0; s < bp.PotionSlots.Count; s++)
+                        {
+                            if (object.ReferenceEquals(bp.PotionSlots[s], _lastDispatchedPotion))
+                            {
+                                string key = BuildFailedPotionKey(bp.NetId, _lastDispatchedPotion);
+                                if (_failedPotionBlacklistThisTurn.Add(key))
+                                {
+                                    LogInfo("[AiTeammate][Potion] blacklisted-unconsumed-potion-for-turn key=" + key);
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                _lastDispatchedPotion = null;
+            }
+        }
+
+        public static bool IsPotionBlacklistedForTurn(ulong botNetId, MegaCrit.Sts2.Core.Models.PotionModel potion, int round)
+        {
+            if (round != _failedPotionBlacklistRound)
+            {
+                _failedPotionBlacklistThisTurn.Clear();
+                _failedPotionBlacklistRound = round;
+                return false;
+            }
+            return potion != null && _failedPotionBlacklistThisTurn.Contains(BuildFailedPotionKey(botNetId, potion));
+        }
+
+        public static void MarkPotionFailedForTurn(ulong botNetId, MegaCrit.Sts2.Core.Models.PotionModel potion, int round)
+        {
+            if (potion == null) return;
+            if (round != _failedPotionBlacklistRound)
+            {
+                _failedPotionBlacklistThisTurn.Clear();
+                _failedPotionBlacklistRound = round;
+            }
+            _failedPotionBlacklistThisTurn.Add(BuildFailedPotionKey(botNetId, potion));
+        }
+
+        public static bool ValidatePotionTargetForBot(Player bot, MegaCrit.Sts2.Core.Models.PotionModel potion, MegaCrit.Sts2.Core.Entities.Creatures.Creature target)
+        {
+            if (bot == null || bot.Creature == null || !bot.Creature.IsAlive) return false;
+            if (potion == null || potion.Owner != bot) return false;
+            var tt = potion.TargetType;
+            if (tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy ||
+                tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyAlly ||
+                tt == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyPlayer)
+            {
+                if (target == null || !target.IsAlive) return false;
+            }
+            try
+            {
+                if (!potion.IsValidTarget(target)) return false;
+            }
+            catch
+            {
+                return false;
+            }
+            return true;
+        }
+
         private static bool TryDispatchBotActionStep(
             CombatState cs,
             Player p2,
@@ -5108,8 +5505,26 @@ namespace AiTeammate
             long nowTicks)
         {
             if (nextPlay == null || nextPlay.Action == null || cs == null || p2 == null) return false;
+            RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
             if (nextPlay.Action.Kind == "use_potion" && nextPlay.PotionModel != null)
             {
+                if (IsPotionBlacklistedForTurn(p2.NetId, nextPlay.PotionModel, cs.RoundNumber))
+                {
+                    LogInfo("[AiTeammate][Potion] skipped-blacklisted-potion P" + p2.NetId);
+                    return false;
+                }
+                if (!ValidatePotionTargetForBot(p2, nextPlay.PotionModel, nextPlay.TargetCreature))
+                {
+                    LogInfo(string.Format("[AiTeammate][Potion] skipped-invalid-target bot=P{0} potion={1} target={2}",
+                        p2.NetId,
+                        nextPlay.PotionModel.Id != null ? nextPlay.PotionModel.Id.Entry : "unknown",
+                        nextPlay.TargetCreature != null ? nextPlay.TargetCreature.Name : "null"));
+                    MarkPotionFailedForTurn(p2.NetId, nextPlay.PotionModel, cs.RoundNumber);
+                    return false;
+                }
+                _lastDispatchedPotionBotId = p2.NetId;
+                _lastDispatchedPotion = nextPlay.PotionModel;
+                _lastDispatchedPotionRound = cs.RoundNumber;
                 ulong? prevNetId = LocalContext.NetId;
                 try
                 {
@@ -5218,7 +5633,7 @@ namespace AiTeammate
             for (int i = 0; i < cs.Players.Count; i++)
             {
                 Player pl = cs.Players[i];
-                if (pl != null && pl.NetId >= 2UL && pl.Creature != null && pl.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(pl))
+                if (pl != null && LocalSquadManager5_209.IsAiBot(pl) && pl.Creature != null && pl.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(pl))
                 {
                     return pl;
                 }
@@ -5418,6 +5833,35 @@ namespace AiTeammate
             return false;
         }
 
+        private static readonly object _hybridUndoLock = new object();
+        private static readonly HashSet<string> _hybridInFlightUndoKeys = new HashSet<string>();
+
+        public static bool TryReserveHybridUndoEndTurnKey(int combatGen, int roundNumber, ulong botNetId)
+        {
+            string key = combatGen + ":" + roundNumber + ":" + botNetId;
+            lock (_hybridUndoLock)
+            {
+                return _hybridInFlightUndoKeys.Add(key);
+            }
+        }
+
+        public static void ClearHybridUndoEndTurnKeyForBot(ulong botNetId)
+        {
+            string suffix = ":" + botNetId;
+            lock (_hybridUndoLock)
+            {
+                _hybridInFlightUndoKeys.RemoveWhere(delegate(string k) { return k != null && k.EndsWith(suffix, StringComparison.Ordinal); });
+            }
+        }
+
+        public static void ClearAllHybridUndoEndTurnKeys()
+        {
+            lock (_hybridUndoLock)
+            {
+                _hybridInFlightUndoKeys.Clear();
+            }
+        }
+
         private static bool TryAutoUndoEndTurnForBots(double now, CombatManager cm, CombatState cs)
         {
             if (cm == null || cs == null || cs.Players == null || RunManager.Instance == null || RunManager.Instance.ActionQueueSynchronizer == null)
@@ -5431,8 +5875,12 @@ namespace AiTeammate
             for (int i = 0; i < cs.Players.Count; i++)
             {
                 Player bot = cs.Players[i];
-                if (bot == null || bot.NetId < 2UL || bot.Creature == null || !bot.Creature.IsAlive) continue;
-                if (!cm.IsPlayerReadyToEndTurn(bot)) continue;
+                if (bot == null || !LocalSquadManager5_209.IsAiBot(bot) || bot.Creature == null || !bot.Creature.IsAlive) continue;
+                if (!cm.IsPlayerReadyToEndTurn(bot))
+                {
+                    ClearHybridUndoEndTurnKeyForBot(bot.NetId);
+                    continue;
+                }
 
                 int energyNow, handNow, starsNow;
                 ReadBotCombatResources(bot, out energyNow, out handNow, out starsNow);
@@ -5493,16 +5941,33 @@ namespace AiTeammate
                 int prevE = snap.EndTurnEnergy;
                 int prevH = snap.EndTurnHandCount;
                 int prevS = snap.EndTurnStars;
-                ulong? prevNetId = LocalContext.NetId;
-                try
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(bot))
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                    int combatGenUndo = ReloadGenerationWatchdog5_262.CombatGen;
+                    if (!TryReserveHybridUndoEndTurnKey(combatGenUndo, cs.RoundNumber, bot.NetId))
+                    {
+                        continue;
+                    }
                     var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
-                    RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
+                    if (!HybridVirtualPeerPump.EnqueueBotActionToHost(bot.NetId, undoAct, "TryAutoUndoEndTurn"))
+                    {
+                        ClearHybridUndoEndTurnKeyForBot(bot.NetId);
+                        continue;
+                    }
                 }
-                finally
+                else
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    ulong? prevNetId = LocalContext.NetId;
+                    try
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                        var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
+                        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
+                    }
+                    finally
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    }
                 }
 
                 snap.UndoCountThisRound++;
@@ -5556,16 +6021,29 @@ namespace AiTeammate
                 if (!cm.CanUnEndTurn(bot)) return false;
                 if (!P1EmergencyPotionRescue.CanBotUndoForRescue(combatGen, cs.RoundNumber, bot.NetId, nowMs)) return false;
 
-                ulong? prevNetId = LocalContext.NetId;
-                try
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(bot))
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                    if (!TryReserveHybridUndoEndTurnKey(combatGen, cs.RoundNumber, bot.NetId)) return false;
                     var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
-                    RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
+                    if (!HybridVirtualPeerPump.EnqueueBotActionToHost(bot.NetId, undoAct, "TryP1EmergencyPotionRescue"))
+                    {
+                        ClearHybridUndoEndTurnKeyForBot(bot.NetId);
+                        return false;
+                    }
                 }
-                finally
+                else
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    ulong? prevNetId = LocalContext.NetId;
+                    try
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                        var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
+                        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
+                    }
+                    finally
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    }
                 }
 
                 P1EmergencyPotionRescue.MarkRescueUndoExecuted(combatGen, cs.RoundNumber, bot.NetId, nowMs);
@@ -5592,6 +6070,18 @@ namespace AiTeammate
             {
                 return false;
             }
+            RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+            if (IsPotionBlacklistedForTurn(bot.NetId, plan.Potion, cs.RoundNumber) ||
+                !ValidatePotionTargetForBot(bot, plan.Potion, plan.TargetCreature))
+            {
+                LogInfo(string.Format("[AiTeammate][Potion] skipped-invalid-target bot=P{0} potion={1} target={2}",
+                    bot.NetId, plan.PotionId ?? "unknown", plan.TargetCreature != null ? plan.TargetCreature.Name : "null"));
+                MarkPotionFailedForTurn(bot.NetId, plan.Potion, cs.RoundNumber);
+                return false;
+            }
+            _lastDispatchedPotionBotId = bot.NetId;
+            _lastDispatchedPotion = plan.Potion;
+            _lastDispatchedPotionRound = cs.RoundNumber;
 
             ulong? prevPotNetId = LocalContext.NetId;
             try
@@ -5661,9 +6151,8 @@ namespace AiTeammate
 
             if (cm.PlayerActionsDisabled)
             {
-                Player p1Entry = (cs.Players != null && cs.Players.Count > 0) ? cs.Players[0] : null;
-                bool p1Dead = p1Entry == null || p1Entry.Creature == null || !p1Entry.Creature.IsAlive;
-                if (p1Dead)
+                bool allHumansDead = LocalSquadManager5_209.GetLivingHumanPlayers(cs).Count == 0;
+                if (allHumansDead)
                 {
                     try
                     {
@@ -5753,8 +6242,20 @@ namespace AiTeammate
                 InvalidateBotCombatPlans("enemy-weak-changed");
             }
             _lastObservedEnemyWeakStacks = enemyWeakStacksNow;
+            List<Player> livingHumansGate = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
             Player p1Gate = (cs.Players != null && cs.Players.Count > 0) ? cs.Players[0] : null;
-            bool p1DeadOrReady = p1Gate == null || p1Gate.Creature == null || !p1Gate.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(p1Gate);
+            bool p1DeadOrReady = true;
+            if (livingHumansGate.Count > 0)
+            {
+                for (int hi = 0; hi < livingHumansGate.Count; hi++)
+                {
+                    if (!cm.IsPlayerReadyToEndTurn(livingHumansGate[hi]))
+                    {
+                        p1DeadOrReady = false;
+                        break;
+                    }
+                }
+            }
             if (cm.PlayerActionsDisabled && !p1DeadOrReady) return false;
             if (cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo || cm.IsEnemyTurnStarted) return false;
             if (RunManager.Instance == null || RunManager.Instance.ActionQueueSynchronizer == null || RunManager.Instance.ActionQueueSet == null) return false;
@@ -5767,8 +6268,8 @@ namespace AiTeammate
             if (FlowCoordinator.CheckCombatReviewPause(cs)) return false;
 
             bool isHeadlessOrAutoP1 = HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active;
-            bool p1AliveForGate = p1Gate != null && p1Gate.Creature != null && p1Gate.Creature.IsAlive;
-            bool p1ReadyForGate = p1Gate != null && cm.IsPlayerReadyToEndTurn(p1Gate);
+            bool p1AliveForGate = livingHumansGate.Count > 0 || (p1Gate != null && p1Gate.Creature != null && p1Gate.Creature.IsAlive && !LocalSquadManager5_209.IsAiBot(p1Gate));
+            bool p1ReadyForGate = livingHumansGate.Count > 0 ? p1DeadOrReady : (p1Gate != null && cm.IsPlayerReadyToEndTurn(p1Gate));
             HumanFirstTurnGate.GateState gateState = HumanFirstTurnGate.Evaluate(
                 HumanFirstTurnGate.WaitForHumanFirstEnabled,
                 isHeadlessOrAutoP1,
@@ -5880,6 +6381,7 @@ namespace AiTeammate
             }
             if (plan == null)
             {
+                if (!TryConsumePerFrameSearchQuota()) return false;
                 var engine = P2DecisionEngineRegistry.GetNativeFallback();
                 plan = engine.DecideLiveDetailed(cs, p2);
                 planStartIdx = 0;
@@ -5925,13 +6427,44 @@ namespace AiTeammate
             }
 
             Player p1 = (cs.Players != null && cs.Players.Count >= 1) ? cs.Players[0] : null;
-            bool p1StillActing = p1 != null && p1.Creature != null && p1.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(p1);
-
-            // #5.216 Task 2 & Task 3: Hold-Kill (F9) or P1 kill-reward card (Feed/RitualDagger/LessonLearned/HandOfGreed)
-            bool holdKillNow = TurnCoordinator.HoldKillEnabled;
+            List<Player> livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+            bool p1StillActing = false;
             int p1KillRewardDmg = 0;
-            bool p1HasKillReward = !HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active && p1StillActing
-                && HasPlayableKillRewardCard(cs, p1, out p1KillRewardDmg);
+            bool p1HasKillReward = false;
+            bool anyActingHumanHasVuln = false;
+            if (livingHumans.Count > 0)
+            {
+                for (int hi = 0; hi < livingHumans.Count; hi++)
+                {
+                    Player h = livingHumans[hi];
+                    if (h == null || h.Creature == null || !h.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(h)) continue;
+                    p1StillActing = true;
+                    if (!HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active)
+                    {
+                        int hKillDmg = 0;
+                        if (HasPlayableKillRewardCard(cs, h, out hKillDmg))
+                        {
+                            p1HasKillReward = true;
+                            if (hKillDmg > p1KillRewardDmg) p1KillRewardDmg = hKillDmg;
+                        }
+                        if (HasPlayableVulnerableCard(cs, h))
+                        {
+                            anyActingHumanHasVuln = true;
+                        }
+                    }
+                }
+            }
+            else if (p1 != null && p1.Creature != null && p1.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(p1))
+            {
+                p1StillActing = true;
+                p1HasKillReward = !HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active
+                    && HasPlayableKillRewardCard(cs, p1, out p1KillRewardDmg);
+                anyActingHumanHasVuln = !HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active
+                    && HasPlayableVulnerableCard(cs, p1);
+            }
+
+            // #5.216 Task 2 & Task 3: Hold-Kill (F9) or ANY acting human kill-reward card (Feed/RitualDagger/LessonLearned/HandOfGreed)
+            bool holdKillNow = ResolveHoldKillNow(TurnCoordinator.HoldKillEnabled, livingHumansGate.Count);
             if ((holdKillNow || p1HasKillReward) && nextPlay != null && WouldStepKillEnemy(cs, p2, nextPlay, holdKillNow, p1KillRewardDmg))
             {
                 NativePlannedAction safeAlt = null;
@@ -5970,7 +6503,7 @@ namespace AiTeammate
                     !IsDebuffOrSetupCard(nextPlay.CardModel);
                 bool p2WantsEndTurn = nextPlay == null;
                 bool isHumanP1Rendered = !HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active;
-                bool p1HasPlayableVuln = isHumanP1Rendered && HasPlayableVulnerableCard(cs, p1);
+                bool p1HasPlayableVuln = isHumanP1Rendered && anyActingHumanHasVuln;
                 bool allEnemiesVulnNow = CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs);
                 var p1Phase = isHumanP1Rendered ? CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn : CoopPhaseScheduler5_232.EvaluatePlayerPhase(cs, cm, p1, allEnemiesVulnNow);
                 var p2Phase = isHumanP1Rendered ? CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn : CoopPhaseScheduler5_232.EvaluatePlayerPhase(cs, cm, p2, allEnemiesVulnNow);
@@ -5979,7 +6512,7 @@ namespace AiTeammate
                     || p1Phase == CoopPhaseScheduler5_232.CoopTurnPhase.CycleSetup
                     || p1Phase == CoopPhaseScheduler5_232.CoopTurnPhase.LethalBypass);
                 bool shouldYieldForOpener = p1HasPlayableVuln || (!isHumanP1Rendered && (aiP1HigherPriority || (HasPlayableOpenerOrDebuff(cs, p1) && p2Phase == CoopPhaseScheduler5_232.CoopTurnPhase.DamageOrBlock)));
-                long yieldCapMs = p1HasPlayableVuln ? 12000L : (p2WantsEndTurn ? CoopPhaseScheduler5_232.MaxEndTurnDeferMs : 2500L);
+                long yieldCapMs = p1HasPlayableVuln ? 5000L : (p2WantsEndTurn ? CoopPhaseScheduler5_232.MaxEndTurnDeferMs : 2500L);
 
                 if (p2NextIsTeamBuff)
                 {
@@ -6047,7 +6580,7 @@ namespace AiTeammate
                 CardModel cooldownOnlyPlayableCard;
                 if (HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, _p2LastPlayedCardInstance, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard))
                 {
-                    if (EndTurnReplanGuard5_236.TryConsume(p2.NetId, cs.RoundNumber))
+                    if (TryConsumePerFrameSearchQuota() && EndTurnReplanGuard5_236.TryConsume(p2.NetId, cs.RoundNumber))
                     {
                         _cachedBotCombatPlans.Remove(p2.NetId);
                         var replanEngine = P2DecisionEngineRegistry.GetNativeFallback();
@@ -9235,6 +9768,46 @@ namespace AiTeammate
             return p1Ready && !p2Ready;
         }
 
+        /// <summary>
+        /// M2.13 D4: pure slot selector for the act-transition vote. `readyPlayers` is
+        /// ActChangeSynchronizer._readyPlayers (List&lt;bool&gt;) indexed by
+        /// RunState.GetPlayerSlotIndex(player); `botSlots` are the slots of every managed bot
+        /// (P2, P3, P4). Returns the slots that must vote: P1 ready AND that bot not ready.
+        /// A 4-player squad therefore votes for P2/P3/P4, while p1Ready == false votes for nobody.
+        /// </summary>
+        public static int[] SelectActTransitionVoterSlots(System.Collections.IList readyPlayers, int[] botSlots, bool p1Ready)
+        {
+            if (!p1Ready || readyPlayers == null || botSlots == null || botSlots.Length == 0)
+            {
+                return new int[0];
+            }
+            List<int> picked = new List<int>();
+            for (int i = 0; i < botSlots.Length; i++)
+            {
+                int slot = botSlots[i];
+                if (slot < 0 || slot >= readyPlayers.Count) continue;
+                bool ready = false;
+                object raw = readyPlayers[slot];
+                if (raw is bool) ready = (bool)raw;
+                if (ShouldVoteActTransition(p1Ready, ready)) picked.Add(slot);
+            }
+            return picked.ToArray();
+        }
+
+        private static bool ReadActReadyFlag(System.Collections.IList readyPlayers, int slot)
+        {
+            try
+            {
+                if (readyPlayers == null || slot < 0 || slot >= readyPlayers.Count) return false;
+                object raw = readyPlayers[slot];
+                return (raw is bool) && (bool)raw;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static bool TryEnsureActTransitionVotedByP2()
         {
             try
@@ -9247,46 +9820,71 @@ namespace AiTeammate
                 Player p2 = (rs.Players != null && rs.Players.Count >= 2) ? rs.Players[1] : null;
                 if (p2 == null) return false;
 
-                bool p1Ready = false;
-                bool p2Ready = false;
+                System.Collections.IList readyPlayers = null;
                 try
                 {
                     var fReady = AccessTools.Field(sync.GetType(), "_readyPlayers");
-                    if (fReady != null)
-                    {
-                        var list = fReady.GetValue(sync) as System.Collections.IList;
-                        if (list != null && list.Count >= 2)
-                        {
-                            int p1Slot = p1 != null ? rs.GetPlayerSlotIndex(p1) : 0;
-                            int p2Slot = rs.GetPlayerSlotIndex(p2);
-                            if (p1Slot >= 0 && p1Slot < list.Count && list[p1Slot] is bool) p1Ready = (bool)list[p1Slot];
-                            if (p2Slot >= 0 && p2Slot < list.Count && list[p2Slot] is bool) p2Ready = (bool)list[p2Slot];
-                        }
-                    }
+                    if (fReady != null) readyPlayers = fReady.GetValue(sync) as System.Collections.IList;
                 }
                 catch { }
+                if (readyPlayers == null || readyPlayers.Count < 2) return false;
 
-                // #5.162 Task2: strictly require P1 ready; IsWaitingForOtherPlayers() alone is
-                // true on normal floors and must never trigger a premature act vote.
-                if (ShouldVoteActTransition(p1Ready, p2Ready))
+                int p1Slot = p1 != null ? rs.GetPlayerSlotIndex(p1) : 0;
+                bool p1Ready = ReadActReadyFlag(readyPlayers, p1Slot);
+                bool p2Ready = ReadActReadyFlag(readyPlayers, rs.GetPlayerSlotIndex(p2));
+
+                int actIdx = rs.CurrentActIndex;
+
+                // M2.13 D4: hybrid rooms keep the M2.1 host-bridge vote for ALL virtual bots.
+                if (HybridRoomRoster.HasHybridRealMultiplayerBots())
                 {
-                    int actIdx = rs.CurrentActIndex;
-                    LogInfo(string.Format("[AiTeammate][LocalDuo] Act transition pending (p1Ready={0}, p2Ready={1}) -> voting act={2} for P2", p1Ready, p2Ready, actIdx));
-                    if (_activeHost != null)
+                    if (!ShouldVoteActTransition(p1Ready, p2Ready)) return false;
+                    LogInfo(string.Format("[AiTeammate][Hybrid] Act transition pending (p1Ready={0}, p2Ready={1}) -> voting act={2} for all hybrid bots", p1Ready, p2Ready, actIdx));
+                    HybridMultiplayerHostBridge.TryVoteActChangeForAllHybridBots(actIdx);
+                    return true;
+                }
+
+                // M2.13 D4: loopback rooms vote for EVERY managed bot (P2 / P3 / P4), not just P2.
+                // #5.162 semantics are preserved: strictly `p1Ready && !botReady`, never
+                // IsWaitingForOtherPlayers() alone.
+                List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(rs);
+                if (bots.Count == 0 && p2 != null) bots.Add(p2);   // legacy P2 fallback
+                int[] botSlots = new int[bots.Count];
+                for (int i = 0; i < bots.Count; i++) botSlots[i] = rs.GetPlayerSlotIndex(bots[i]);
+                int[] voterSlots = SelectActTransitionVoterSlots(readyPlayers, botSlots, p1Ready);
+                if (voterSlots.Length == 0) return false;
+
+                string slotList = "";
+                for (int i = 0; i < voterSlots.Length; i++)
+                {
+                    if (i > 0) slotList += ",";
+                    slotList += voterSlots[i].ToString();
+                }
+                LogInfo(string.Format("[AiTeammate][LocalDuo] Act transition pending (p1Ready={0}) -> voting act={1} for {2} bot(s) slots=[{3}]",
+                    p1Ready, actIdx, voterSlots.Length, slotList));
+                if (_activeHost != null)
+                {
+                    _activeHost.TryVoteActChange(actIdx);
+                }
+                for (int i = 0; i < voterSlots.Length; i++)
+                {
+                    Player bot = null;
+                    for (int j = 0; j < botSlots.Length; j++)
                     {
-                        _activeHost.TryVoteActChange(actIdx);
+                        if (botSlots[j] == voterSlots[i]) { bot = bots[j]; break; }
                     }
+                    if (bot == null) continue;
                     try
                     {
-                        sync.OnPlayerReady(p2, actIdx);
-                        LogInfo("[AiTeammate][LocalDuo] sync.OnPlayerReady(p2, " + actIdx + ") invoked directly");
+                        sync.OnPlayerReady(bot, actIdx);
+                        LogInfo("[AiTeammate][LocalDuo] sync.OnPlayerReady(P" + bot.NetId + ", " + actIdx + ") invoked directly");
                     }
                     catch (Exception ex)
                     {
-                        LogInfo("[AiTeammate][LocalDuo] sync.OnPlayerReady error: " + ex.Message);
+                        LogInfo("[AiTeammate][LocalDuo] sync.OnPlayerReady(P" + bot.NetId + ") error: " + ex.Message);
                     }
-                    return true;
                 }
+                return true;
             }
             catch { }
             return false;
@@ -10533,16 +11131,8 @@ namespace AiTeammate
             get
             {
                 if (IsThirdPartyMultiControlLoaded()) return false;
-                if (_activeHost != null && _activeHost.IsConnected) return true;
-                try
-                {
-                    if (RunManager.Instance != null && RunManager.Instance.NetService != null)
-                    {
-                        NetHostGameService svc = RunManager.Instance.NetService as NetHostGameService;
-                        if (svc != null && svc.NetHost is LocalLoopbackTestNetHost) return true;
-                    }
-                }
-                catch { }
+                if (IsLocalDuoHostActive) return true;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return true;
                 return false;
             }
         }
@@ -10740,6 +11330,7 @@ namespace AiTeammate
                 }
 
                 EnsureTickerAttached();
+                HybridMultiplayerHostBridge.InstallPatches(harmony);
                 GD.Print("[AiTeammate][LocalDuo] Clean-Room LocalDuoHost Phase 1 initialized.");
             }
             catch (Exception ex)
@@ -10809,7 +11400,7 @@ namespace AiTeammate
                 if (entry != null)
                 {
                     string name = entry.GetName().Name ?? "";
-                    if (name.StartsWith("test_", StringComparison.OrdinalIgnoreCase)) return false;
+                    if (name.StartsWith("test", StringComparison.OrdinalIgnoreCase)) return false;
                 }
             }
             catch { }
@@ -10938,7 +11529,7 @@ namespace AiTeammate
         // --- Harmony UI & Lobby Postfixes ---
 
         public static void MultiplayerSubmenuReadyPostfix(NMultiplayerSubmenu __instance)
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.ObserverOnlyModeRaw) return;  // #5.184 P0 zero-intrusion (manual observer only)
 
             try
             {
@@ -11023,7 +11614,7 @@ namespace AiTeammate
         }
 
         public static void MultiplayerSubmenuUpdateButtonsPostfix(NMultiplayerSubmenu __instance)
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {            if (ObserverMode.ObserverOnlyModeRaw) return;  // #5.184 P0 zero-intrusion (manual observer only)
 
             try
             {
@@ -11102,6 +11693,7 @@ namespace AiTeammate
                 if (HeadlessClimbRuntime.IsHeadlessActive) return false;
                 if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent()) return false;
                 if (IsThirdPartyMultiControlLoaded()) return false;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return false;
                 if (!IsLocalDuoHostActive) return false;
                 RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
                 bool inProgress = rs != null && RunManager.Instance.IsInProgress && !RunManager.Instance.IsGameOver;
@@ -11561,8 +12153,32 @@ namespace AiTeammate
 
         public static string GetBotCharacterButtonLabel(ulong botNetId, CharacterModel ch)
         {
-            string name = ch != null && ch.Id != null ? ch.Id.Entry : "SILENT";
-            return string.Format("AI P{0}: {1} [点击切换]", botNetId, name);
+            string displayName = null;
+            if (ch != null)
+            {
+                try
+                {
+                    if (ch.Title != null)
+                    {
+                        string locTitle = ch.Title.GetFormattedText();
+                        if (!string.IsNullOrWhiteSpace(locTitle))
+                        {
+                            displayName = locTitle.Trim();
+                        }
+                    }
+                }
+                catch { }
+                if (string.IsNullOrEmpty(displayName) && ch.Id != null && !string.IsNullOrEmpty(ch.Id.Entry))
+                {
+                    displayName = ch.Id.Entry;
+                }
+            }
+            if (string.IsNullOrEmpty(displayName)) displayName = "SILENT";
+            if (IsThirdPartyModCharacter(ch))
+            {
+                return string.Format("AI P{0}: {1} [MOD] [点击切换]", botNetId, displayName);
+            }
+            return string.Format("AI P{0}: {1} [点击切换]", botNetId, displayName);
         }
 
         public static int ComputeNextCycledCharacterIndex(IList<CharacterModel> chars, CharacterModel current)
@@ -11650,7 +12266,26 @@ namespace AiTeammate
         }
 
         public static void CharacterSelectInitHostPostfix(NCharacterSelectScreen __instance, INetGameService gameService)
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {
+            // M2 real multiplayer lobby injection must run even before bots join (while Host still reports pure-human observer).
+            try
+            {
+                NetHostGameService realSvc = gameService as NetHostGameService;
+                if (realSvc != null && !(realSvc.NetHost is LocalLoopbackTestNetHost))
+                {
+                    StartRunLobby lobbyObj = null;
+                    try
+                    {
+                        FieldInfo fLobby = AccessTools.Field(typeof(NCharacterSelectScreen), "_lobby");
+                        if (fLobby != null) lobbyObj = fLobby.GetValue(__instance) as StartRunLobby;
+                    }
+                    catch { }
+                    HybridMultiplayerHostBridge.OnCharacterSelectInitMultiplayerAsHostPostfix(__instance, gameService, lobbyObj);
+                }
+            }
+            catch { }
+
+            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
             try
             {
@@ -11661,11 +12296,56 @@ namespace AiTeammate
             catch { }
         }
 
+        internal static List<CharacterModel> GetHybridCharactersInScreenOrder(NCharacterSelectScreen screen)
+        {
+            return GetCharactersInScreenOrder(screen);
+        }
+
+        private static List<CharacterModel> GetCharactersInScreenOrder(NCharacterSelectScreen screen)
+        {
+            List<CharacterModel> fallback = GetAllPlayableCharacters(true);
+            if (screen == null) return fallback;
+            try
+            {
+                FieldInfo fCont = AccessTools.Field(typeof(NCharacterSelectScreen), "_charButtonContainer");
+                Node cont = fCont != null ? fCont.GetValue(screen) as Node : null;
+                if (cont == null) return fallback;
+
+                List<CharacterModel> ordered = new List<CharacterModel>();
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int childCount = cont.GetChildCount();
+                for (int i = 0; i < childCount; i++)
+                {
+                    Node child = cont.GetChild(i);
+                    NCharacterSelectButton charBtn = child as NCharacterSelectButton;
+                    if (charBtn == null || charBtn.IsRandom) continue;
+                    CharacterModel ch = charBtn.Character;
+                    if (ch == null || ch.Id == null || string.IsNullOrEmpty(ch.Id.Entry)) continue;
+                    if (!seen.Add(ch.Id.Entry)) continue;
+                    ordered.Add(ch);
+                }
+                if (ordered.Count == 0) return fallback;
+                for (int i = 0; i < fallback.Count; i++)
+                {
+                    CharacterModel ch = fallback[i];
+                    if (ch != null && ch.Id != null && !string.IsNullOrEmpty(ch.Id.Entry) && seen.Add(ch.Id.Entry))
+                    {
+                        ordered.Add(ch);
+                    }
+                }
+                return ordered;
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
         private static void CycleBotCharacter(NCharacterSelectScreen screen, ulong botNetId, Button btn)
         {
             try
             {
-                List<CharacterModel> chars = GetOfficialPlayableCharacters();
+                List<CharacterModel> chars = GetCharactersInScreenOrder(screen);
                 if (chars.Count == 0) return;
 
                 CharacterModel current = GetSelectedBotCharacter(botNetId);
@@ -11842,17 +12522,45 @@ namespace AiTeammate
             return true;
         }
 
+        public static bool ShouldMirrorSharedEventVote(bool isHybrid, ulong voterNetId, ulong hostNetId, bool isHostAlive, bool isVoterManagedBot)
+        {
+            if (isVoterManagedBot) return false;
+            if (!isHybrid) return voterNetId != 0UL && voterNetId == hostNetId;
+            if (isHostAlive) return voterNetId != 0UL && voterNetId == hostNetId;
+            return voterNetId != 0UL;
+        }
+
         public static void SharedEventVotedPostfix(EventSynchronizer __instance, Player player, uint optionIndex, uint pageIndex)
         {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
             try
             {
                 if (!IsActive || __instance == null || player == null) return;
-                if (player.NetId != HostNetId) return;
+                bool isVoterBot = LocalSquadManager5_209.IsAiBot(player);
+                if (isVoterBot) return;
+                bool isLoopback = _activeHost != null && _activeHost.IsConnected;
+                bool isHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+                if (!isLoopback && !isHybrid) return;
 
                 RunState runState = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                ulong hostId = TurnCoordinator.GetPlayer1NetId();
+                if (hostId == 0UL) hostId = HostNetId;
+                bool isHostAlive = true;
+                if (runState != null && runState.Players != null)
+                {
+                    for (int pi = 0; pi < runState.Players.Count; pi++)
+                    {
+                        Player rp = runState.Players[pi];
+                        if (rp != null && rp.NetId == hostId)
+                        {
+                            isHostAlive = (rp.Creature == null || !rp.Creature.IsDead);
+                            break;
+                        }
+                    }
+                }
+                if (!ShouldMirrorSharedEventVote(isHybrid, player.NetId, hostId, isHostAlive, isVoterBot)) return;
                 var bots = LocalSquadManager5_209.GetManagedBotPlayers(runState);
-                if (bots.Count == 0)
+                if (bots.Count == 0 && isLoopback)
                 {
                     Player p2Fallback = GetBotPlayer();
                     if (p2Fallback != null) bots.Add(p2Fallback);
@@ -11862,8 +12570,6 @@ namespace AiTeammate
                 RunLocation loc = RunManager.Instance != null && RunManager.Instance.RunLocationTargetedBuffer != null
                     ? RunManager.Instance.RunLocationTargetedBuffer.CurrentLocation
                     : new RunLocation(runState != null ? runState.CurrentActIndex : 0, null, null);
-
-                if (_activeHost == null || !_activeHost.IsConnected) return;
 
                 bool sentAny = false;
                 for (int bi = 0; bi < bots.Count; bi++)
@@ -11883,17 +12589,29 @@ namespace AiTeammate
                     catch (InvalidOperationException) { continue; }
                     catch { continue; }
 
-                    _activeHost.EnqueueBotMessage(bot.NetId, new VotedForSharedEventOptionMessage
+                    VotedForSharedEventOptionMessage evVote = new VotedForSharedEventOptionMessage
                     {
                         optionIndex = (uint)safeOptionIndex,
                         pageIndex = pageIndex,
                         location = loc
-                    });
-                    sentAny = true;
+                    };
+                    if (isHybrid && HybridRoomRoster.IsHybridRealMultiplayerBot(bot.NetId))
+                    {
+                        HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(null, bot.NetId, evVote, delegate(RunLocation settledLoc)
+                        {
+                            evVote.location = settledLoc;
+                            return evVote;
+                        }, "HybridSharedEventVote");
+                    }
+                    else if (isLoopback)
+                    {
+                        _activeHost.EnqueueBotMessage(bot.NetId, evVote);
+                        sentAny = true;
+                    }
                     GD.Print(string.Format("[AiTeammate][LocalDuo] Bot P{0} mirrored shared event vote option={1} page={2} (rawOption={3}, clamped={4})",
                         bot.NetId, safeOptionIndex, pageIndex, optionIndex, safeOptionIndex != (int)optionIndex));
                 }
-                if (sentAny) _activeHost.DrainBotOutbound();
+                if (sentAny && _activeHost != null) _activeHost.DrainBotOutbound();
             }
             catch (Exception ex)
             {
@@ -11907,6 +12625,12 @@ namespace AiTeammate
             if (rawIndex < 0) return 0;
             if (rawIndex >= bundleCount) return bundleCount - 1;
             return rawIndex;
+        }
+
+        public static bool IsStaleCombatCardChoiceOutsideCombat(bool hasExactNetResult, MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType choiceType, bool useCardResult, bool inCombatChoice, bool preferCombatCardChoice)
+        {
+            bool isCombatCardResult = useCardResult || (hasExactNetResult && choiceType == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+            return isCombatCardResult && !inCombatChoice && !preferCombatCardChoice;
         }
 
         public static bool WaitForRemoteChoicePrefix(PlayerChoiceSynchronizer __instance, Player player, uint choiceId)
@@ -11956,6 +12680,48 @@ namespace AiTeammate
                         catch { }
                         if (TryTakeP2PendingChoice(out pending, player.NetId, preferCombatCardChoice || inCombatChoice) && pending != null)
                         {
+                            bool isCombatCardResult = pending.UseCardResult ||
+                                (pending.HasExactNetResult && pending.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                            if (isCombatCardResult && !inCombatChoice && !preferCombatCardChoice)
+                            {
+                                BattleTraceRecorder.SafePrintErr(string.Format(
+                                    "[AiTeammate][WARN] Discarded stale CombatCard P2PendingChoice outside combat (bot=P{0} src={1})",
+                                    player.NetId, pending.ExpectedSource ?? pending.Source ?? "unknown"));
+                                pending = null;
+                            }
+                        }
+                        if (pending != null)
+                        {
+                            if (pending.HasExactNetResult)
+                            {
+                                FlowPatches.HybridCardSelectBridge.ClearLastTokenIfMatch(player.NetId, pending.PrecomputedToken);
+                                NetPlayerChoiceResult exactRes = pending.ExactNetResult;
+                                string exactSrc = pending.ExpectedSource ?? pending.Source ?? "card-select";
+                                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player))
+                                {
+                                    HybridVirtualPeerPump.EnqueueBotMessageToHost(null, player.NetId, new PlayerChoiceMessage
+                                    {
+                                        choiceId = choiceId,
+                                        result = exactRes
+                                    }, "HybridCardSelectChoice");
+                                    GD.Print(string.Format("[AiTeammate][HybridChoiceWire] Bot P{0} choiceId={1} src={2}",
+                                        player.NetId, choiceId, exactSrc));
+                                }
+                                else if (_activeHost != null && _activeHost.IsConnected)
+                                {
+                                    _activeHost.EnqueueBotMessage(player.NetId, new PlayerChoiceMessage
+                                    {
+                                        choiceId = choiceId,
+                                        result = exactRes
+                                    });
+                                    _activeHost.DrainBotOutbound();
+                                }
+                                else
+                                {
+                                    __instance.ReceiveReplayChoice(player, choiceId, exactRes);
+                                }
+                                return;
+                            }
                             chosenIdx = pending.Index < 0 ? 0 : pending.Index;
                             chosenCardId = pending.CardId ?? "none";
                             choiceSource = pending.Source ?? "scored";
@@ -12049,7 +12815,15 @@ namespace AiTeammate
                         NetPlayerChoiceResult netRes = cardResultCards != null
                             ? PlayerChoiceResult.FromMutableCombatCards(cardResultCards).ToNetData()
                             : PlayerChoiceResult.FromIndex(chosenIdx).ToNetData();
-                        if (_activeHost != null && _activeHost.IsConnected)
+                        if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player))
+                        {
+                            HybridVirtualPeerPump.EnqueueBotMessageToHost(null, player.NetId, new PlayerChoiceMessage
+                            {
+                                choiceId = choiceId,
+                                result = netRes
+                            }, "HybridRemoteChoice");
+                        }
+                        else if (_activeHost != null && _activeHost.IsConnected)
                         {
                             _activeHost.EnqueueBotMessage(player.NetId, new PlayerChoiceMessage
                             {
@@ -12097,7 +12871,9 @@ namespace AiTeammate
         {
             try
             {
-                if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected)
+                bool isLoopback = IsLocalDuoHostActive && _activeHost != null && _activeHost.IsConnected;
+                bool isHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots() && HybridRoomRoster.IsHybridRealMultiplayerBot(botNetId);
+                if (!isLoopback && !isHybrid)
                 {
                     return;
                 }
@@ -12108,12 +12884,20 @@ namespace AiTeammate
                         botNetId, choiceId));
                     return;
                 }
-                _activeHost.EnqueueBotMessage(botNetId, new PlayerChoiceMessage
+                var msg = new PlayerChoiceMessage
                 {
                     choiceId = choiceId,
                     result = netRes
-                });
-                _activeHost.DrainBotOutbound();
+                };
+                if (isHybrid)
+                {
+                    HybridVirtualPeerPump.EnqueueBotMessageToHost(null, botNetId, msg, "HybridHextechChoice");
+                }
+                else
+                {
+                    _activeHost.EnqueueBotMessage(botNetId, msg);
+                    _activeHost.DrainBotOutbound();
+                }
             }
             catch (Exception exDispatch)
             {
@@ -12130,7 +12914,9 @@ namespace AiTeammate
 
         public static bool SendBotPlayerChoiceFromBridge(ulong botNetId, uint choiceId, NetPlayerChoiceResult netRes, int capturedRunGen)
         {
-            if (!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected || botNetId < 2UL)
+            bool isLoopback = IsLocalDuoHostActive && _activeHost != null && _activeHost.IsConnected && LocalSquadManager5_209.IsAiBotNetId(botNetId);
+            bool isHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots() && HybridRoomRoster.IsHybridRealMultiplayerBot(botNetId);
+            if (!isLoopback && !isHybrid)
             {
                 return false;
             }
@@ -12225,8 +13011,28 @@ namespace AiTeammate
 
                         try
                         {
-                            Task t = mSelect.Invoke(sync, new object[] { p2, i }) as Task;
-                            if (t != null) await t;
+                            if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
+                            {
+                                var rewardMsg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.RewardSelectedMessage();
+                                rewardMsg.location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+                                rewardMsg.setId = set.Id;
+                                rewardMsg.rewardIndex = i;
+                                HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(null, p2.NetId, rewardMsg, delegate(RunLocation settledLoc)
+                                {
+                                    rewardMsg.location = settledLoc;
+                                    return rewardMsg;
+                                }, "HybridRewardSelected");
+                                for (int w = 0; w < 100; w++)
+                                {
+                                    await Task.Delay(30);
+                                    if (reward.SuccessfullySelected || sync.IsRewardsSetCompleted(set)) break;
+                                }
+                            }
+                            else
+                            {
+                                Task t = mSelect.Invoke(sync, new object[] { p2, i }) as Task;
+                                if (t != null) await t;
+                            }
                         }
                         catch (Exception exPick)
                         {
@@ -12235,16 +13041,27 @@ namespace AiTeammate
                     }
                 }
 
-                if (!sync.IsRewardsSetCompleted(set) && mSkip != null)
+                if (!sync.IsRewardsSetCompleted(set))
                 {
-                    try
+                    if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
                     {
-                        mSkip.Invoke(sync, new object[] { p2 });
-                        GD.Print("[AiTeammate][LocalDuo] P2 skipped remaining rewards for RewardsSet id=" + set.Id);
+                        var skipMsg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.RewardSetSkippedMessage();
+                        skipMsg.location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+                        skipMsg.setId = set.Id;
+                        HybridVirtualPeerPump.EnqueueBotMessageToHost(null, p2.NetId, skipMsg, "HybridRewardSetSkipped");
+                        GD.Print("[AiTeammate][Hybrid] Routed RewardSetSkippedMessage for P" + p2.NetId + " setId=" + set.Id);
                     }
-                    catch (Exception exSkip)
+                    else if (mSkip != null)
                     {
-                        GD.PrintErr("[AiTeammate][LocalDuo] P2 SkipRewardsSetOnStackTopForPlayer warning: " + exSkip.Message);
+                        try
+                        {
+                            mSkip.Invoke(sync, new object[] { p2 });
+                            GD.Print("[AiTeammate][LocalDuo] P2 skipped remaining rewards for RewardsSet id=" + set.Id);
+                        }
+                        catch (Exception exSkip)
+                        {
+                            GD.PrintErr("[AiTeammate][LocalDuo] P2 SkipRewardsSetOnStackTopForPlayer warning: " + exSkip.Message);
+                        }
                     }
                 }
             }
@@ -12284,6 +13101,11 @@ namespace AiTeammate
             public bool UseCardResult;
             public List<CardModel> Cards;
             public ulong OwnerNetId;
+            // Directive v1.2.0-M2.4: Exact serialized NetPlayerChoiceResult for hybrid CardSelectCmd passthrough.
+            public NetPlayerChoiceResult ExactNetResult;
+            public bool HasExactNetResult;
+            public int PrecomputedToken;
+            public string ExpectedSource;
         }
 
         // #5.213: a List (not a FIFO Queue) lets the resolver pick the entry that actually
@@ -12291,7 +13113,85 @@ namespace AiTeammate
         private static readonly List<P2PendingChoice> _p2PendingChoices = new List<P2PendingChoice>();
         private static readonly object _p2PendingChoiceLock = new object();
         private static long _p2PendingChoiceSuppressUntilMsec;
+        private static int _nextPrecomputedToken = 0;
         private const int P2PendingChoiceMaxAgeMsec = 15000;
+
+        private static long SafeNowMsec()
+        {
+            if (IsGodotNativeLoaded())
+            {
+                try { return (long)Time.GetTicksMsec(); } catch { }
+            }
+            return (System.Diagnostics.Stopwatch.GetTimestamp() * 1000L) / Math.Max(1L, System.Diagnostics.Stopwatch.Frequency);
+        }
+
+        public static int EnqueueHybridPrecomputedChoice(ulong botNetId, NetPlayerChoiceResult netRes, string source, string cardSummary)
+        {
+            try
+            {
+                int token = System.Threading.Interlocked.Increment(ref _nextPrecomputedToken);
+                lock (_p2PendingChoiceLock)
+                {
+                    if (_p2PendingChoices.Count >= 16) _p2PendingChoices.RemoveAt(0);
+                    var e = new P2PendingChoice();
+                    e.Index = 0;
+                    e.CardId = cardSummary ?? "exact-net-result";
+                    e.Scores = "";
+                    e.Source = source ?? "card-select";
+                    e.ExpectedSource = source ?? "card-select";
+                    e.RegisteredAtMsec = SafeNowMsec();
+                    e.OwnerNetId = botNetId;
+                    e.ExactNetResult = netRes;
+                    e.HasExactNetResult = true;
+                    e.PrecomputedToken = token;
+                    _p2PendingChoices.Add(e);
+                }
+                return token;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        public static bool DiscardUnconsumedPrecomputedChoice(ulong botNetId, int token)
+        {
+            if (token <= 0) return false;
+            try
+            {
+                lock (_p2PendingChoiceLock)
+                {
+                    for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)
+                    {
+                        P2PendingChoice c = _p2PendingChoices[i];
+                        if (c != null && c.PrecomputedToken == token && (botNetId == 0UL || c.OwnerNetId == botNetId))
+                        {
+                            _p2PendingChoices.RemoveAt(i);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool TryTakeHybridPrecomputedChoiceForTests(ulong botNetId, out NetPlayerChoiceResult netRes, out int token, out string source)
+        {
+            netRes = default(NetPlayerChoiceResult);
+            token = 0;
+            source = null;
+            P2PendingChoice p;
+            if (TryTakeP2PendingChoice(out p, botNetId, false) && p != null && p.HasExactNetResult)
+            {
+                netRes = p.ExactNetResult;
+                token = p.PrecomputedToken;
+                source = p.ExpectedSource ?? p.Source;
+                FlowPatches.HybridCardSelectBridge.ClearLastTokenIfMatch(botNetId, token);
+                return true;
+            }
+            return false;
+        }
 
         public static void ClearP2PendingChoices(string reason)
         {
@@ -12369,7 +13269,7 @@ namespace AiTeammate
             choice = null;
             try
             {
-                long now = (long)Time.GetTicksMsec();
+                long now = SafeNowMsec();
                 lock (_p2PendingChoiceLock)
                 {
                     int fallbackIndex = -1;
@@ -12584,7 +13484,7 @@ namespace AiTeammate
                 Player owner = null;
                 try { owner = cardReward.Player; } catch { }
                 if (owner == null) return;
-                if (!TurnCoordinator.IsPlayer2(owner) && (BotNetId == 0 || owner.NetId != BotNetId)) return;
+                if (!LocalSquadManager5_209.IsAiBot(owner)) return;
                 // This entry point runs AFTER the natives filled `_cards`, so the suppression guard
                 // that protects the rewards-set pass must not swallow it.
                 _p2PendingChoiceSuppressUntilMsec = 0;
@@ -12666,7 +13566,7 @@ namespace AiTeammate
             {
                 if (!IsActive || player == null || candidates == null || candidates.Count < 2) return;
                 if (BotNetId != 0 && player.NetId != BotNetId && !TurnCoordinator.IsPlayer2(player)) return;
-                long now = (long)Time.GetTicksMsec();
+                long now = SafeNowMsec();
                 if (now < _p2PendingChoiceSuppressUntilMsec) return;
 
                 string purpose = ClassifyCardSelectPurpose(methodName);
@@ -12776,7 +13676,12 @@ namespace AiTeammate
         }
 
         public static void RunCleanUpPostfix()
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {
+            ObserverMode.InvalidateCache();
+            ClearP2PendingChoices("RunManager.CleanUp");
+            bool wasHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+            HybridMultiplayerHostBridge.ResetForCleanRunOrMenu("RunManager.CleanUp");
+            if (!wasHybrid && ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
             _resolvedChoiceIds.Clear();
             _handledRewardsSetIds.Clear();

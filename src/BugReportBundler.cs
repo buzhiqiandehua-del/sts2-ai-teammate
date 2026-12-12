@@ -403,6 +403,8 @@ namespace AiTeammate
             try
             {
                 sb.AppendLine("IsLocalDuoHostActive:        " + LocalDuoHost.IsLocalDuoHostActive);
+                sb.AppendLine("HasHybridRealMultiBots:      " + HybridRoomRoster.HasHybridRealMultiplayerBots());
+                sb.AppendLine("HybridBotCount:              " + HybridRoomRoster.GetRegisteredBotCount());
                 sb.AppendLine("IsObserverOnlyActive:        " + ObserverMode.IsObserverOnlyActive());
                 sb.AppendLine("IsVanillaSingleplayerSilent: " + ObserverMode.IsVanillaSingleplayerSilent());
                 sb.AppendLine("IsHeadlessActive:            " + HeadlessClimbRuntime.IsHeadlessActive);

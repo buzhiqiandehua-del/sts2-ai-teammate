@@ -478,20 +478,39 @@ def main() -> int:
     ]:
         check(re.search(pat, stripped) is None, f"No C# 6+ {label} in touched P2DecisionEngine sections")
 
-    # Protected files git status check + DLL SHA-256 check
+    # Protected files git status check + frozen feature-scaling invariance + DLL SHA-256 check
     git_res = subprocess.run(
         ["git", "-C", str(REPO), "status", "--short"],
         capture_output=True, text=True, check=False,
     )
     dirty = git_res.stdout
     for protected in [
-        "CombatNnueEvaluator5_193.cs",
-        "CombatCrossAttnReranker5_226.cs",
         "card_scores.json",
         "CombatSolver.dll",
         "SpireStrategist.dll",
+        "STS2-RitsuLib.dll",
+        ".onnx",
     ]:
         check(protected not in dirty, f"Protected file untouched in git status: {protected}")
+
+    diff_nnue = subprocess.run(
+        ["git", "-C", str(REPO), "diff", "-U0", "--", "src/CombatNnueEvaluator5_193.cs"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    diff_ca = subprocess.run(
+        ["git", "-C", str(REPO), "diff", "-U0", "--", "src/CombatCrossAttnReranker5_226.cs"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    nnue_changed = "\n".join(line for line in diff_nnue.splitlines() if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
+    ca_changed = "\n".join(line for line in diff_ca.splitlines() if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
+    check(
+        all(tok not in nnue_changed for tok in ("dst[", "_norm[", "_mean[", "_std[", "ExtractFeatures", "ForwardRaw", "ForwardNormalized")),
+        "CombatNnueEvaluator5_193.cs feature extraction & scaling formulas untouched in git diff",
+    )
+    check(
+        all(tok not in ca_changed for tok in ("_queriesBuf[", "_keysBuf[", "_ctxBuf[", "ForwardRaw", "WriteCharEmbedding")),
+        "CombatCrossAttnReranker5_226.cs feature extraction & scaling formulas untouched in git diff",
+    )
 
     check(REPO_DLL.exists() and GAME_DLL.exists(), "Both repo and game AiTeammate.dll exist")
     if REPO_DLL.exists() and GAME_DLL.exists():

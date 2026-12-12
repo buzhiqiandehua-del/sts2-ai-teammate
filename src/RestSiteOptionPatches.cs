@@ -126,7 +126,22 @@ namespace AiTeammate
                 if (__instance == null) return true;
                 Player owner = RestSiteAiOwnership.GetOwner(__instance);
                 if (owner == null) return true;
-                if (!RestSiteAiOwnership.IsAiDriven(owner)) return true;   // human P1: native targeting UI
+                if (!LocalSquadManager5_209.IsAiBot(owner) && !RestSiteAiOwnership.IsAiDriven(owner)) return true;   // human P1 / remote humans: native targeting UI
+
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(owner))
+                {
+                    Player target = PickTarget(owner);
+                    ulong? targetNetId = target != null ? (ulong?)target.NetId : (ulong?)null;
+                    if (FlowPatches.HybridCardSelectBridge.TryPassThrough(
+                        owner,
+                        delegate { return PlayerChoiceResult.FromPlayerId(targetNetId).ToNetData(); },
+                        "MendRestSiteOption",
+                        target != null ? ("target=P" + target.NetId) : "target=null"))
+                    {
+                        _takeOvers++;
+                        return true;
+                    }
+                }
 
                 _takeOvers++;
                 __result = ExecuteAsync(__instance, owner);
@@ -135,10 +150,33 @@ namespace AiTeammate
             catch (Exception ex)
             {
                 _failures++;
-                GD.PrintErr("[AiTeammate][Rest] mend-prefix-failed exception=" + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] mend-prefix-failed exception=" + ex);
                 // Never fall through to the native body: it would call NTargetManager and deadlock.
-                __result = Task.FromResult(false);
+                // M2.13 D1: the fallback MUST resolve `true`. RestSiteSynchronizer.ChooseOption
+                // (`<ChooseOption>d__31`, IL_02A6-02AC) returns immediately WITHOUT calling
+                // completionTaskSource.SetResult() whenever OnSelect resolves false, which leaves
+                // RestSiteRoom.Exit -> AfterAllRestSitesCompleted() awaiting forever (black screen).
+                // true => ChooseOption still clears/consumes the option and completes the room.
+                __result = Task.FromResult(true);
                 return false;
+            }
+        }
+
+        public static void CleanupPostfix(MendRestSiteOption __instance, Task<bool> __result)
+        {
+            // M2.13 D3: a throw here escapes into ChooseOption AFTER the option ran and turns into a
+            // SetException that never completes completionTaskSource. Log and swallow instead.
+            try
+            {
+                Player owner = __instance != null ? RestSiteAiOwnership.GetOwner(__instance) : null;
+                if (owner != null)
+                {
+                    FlowPatches.HybridCardSelectBridge.CleanupIfSyncCompleted(new object[] { owner }, __result);
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] mend-cleanup-failed exception=" + ex);
             }
         }
 
@@ -190,7 +228,8 @@ namespace AiTeammate
                         synced = true;
                     }
                     GD.Print("[AiTeammate][Rest] mend-auto-target: no living teammate, choice resolved as null choice_id=" + choiceId);
-                    return false;
+                    // M2.13 D1: `true` so ChooseOption still completes the PlayerRestSite TCS.
+                    return true;
                 }
 
                 if (reserved)
@@ -211,7 +250,7 @@ namespace AiTeammate
             catch (Exception ex)
             {
                 _failures++;
-                GD.PrintErr("[AiTeammate][Rest] mend-auto-target exception owner=" + (owner != null ? owner.NetId : 0)
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] mend-auto-target exception owner=" + (owner != null ? owner.NetId : 0)
                     + " choice_id=" + choiceId + " reserved=" + reserved + " synced=" + synced + " ex=" + ex);
                 // Best-effort: if the id was reserved but never synced, still resolve it so the room
                 // can never sit on a dangling choice.
@@ -222,9 +261,10 @@ namespace AiTeammate
                 }
                 catch (Exception ex2)
                 {
-                    GD.PrintErr("[AiTeammate][Rest] mend-auto-target cleanup failed: " + ex2.Message);
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] mend-auto-target cleanup failed: " + ex2.Message);
                 }
-                return false;
+                // M2.13 D1: `true` (not false) so ChooseOption still completes the room TCS.
+                return true;
             }
         }
     }
@@ -243,6 +283,7 @@ namespace AiTeammate
                 if (__instance == null) return true;
                 Player owner = RestSiteAiOwnership.GetOwner(__instance);
                 if (owner == null) return true;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(owner)) return true;
                 if (!RestSiteAiOwnership.IsAiDriven(owner)) return true;   // human P1 keeps the VFX
 
                 _takeOvers++;
@@ -251,8 +292,9 @@ namespace AiTeammate
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Rest] evolve-prefix-failed exception=" + ex);
-                __result = Task.FromResult(false);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] evolve-prefix-failed exception=" + ex);
+                // M2.13 D1: `true` keeps ChooseOption's completionTaskSource.SetResult() alive.
+                __result = Task.FromResult(true);
                 return false;
             }
         }
@@ -273,7 +315,8 @@ namespace AiTeammate
                 if (pip == null)
                 {
                     GD.Print("[AiTeammate][Rest] evolve-auto: no Byrdpip on owner=" + owner.NetId);
-                    return false;
+                    // M2.13 D1: `true` => the campfire still completes for this player.
+                    return true;
                 }
 
                 string skin = pip.Skin;
@@ -283,8 +326,9 @@ namespace AiTeammate
                 Byrdine byrdine = ModelDb.Relic<Byrdine>().ToMutable() as Byrdine;
                 if (byrdine == null)
                 {
-                    GD.PrintErr("[AiTeammate][Rest] evolve-auto: Byrdine canonical instance unavailable");
-                    return false;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] evolve-auto: Byrdine canonical instance unavailable");
+                    // M2.13 D1: never resolve false (ChooseOption would skip SetResult).
+                    return true;
                 }
                 byrdine.Hair = skin;
 
@@ -294,8 +338,9 @@ namespace AiTeammate
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Rest] evolve-auto exception owner=" + (owner != null ? owner.NetId : 0) + " ex=" + ex);
-                return false;
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] evolve-auto exception owner=" + (owner != null ? owner.NetId : 0) + " ex=" + ex);
+                // M2.13 D1: `true` => the campfire still completes for this player.
+                return true;
             }
         }
     }
@@ -518,6 +563,7 @@ namespace AiTeammate
                 if (__instance == null) return true;
                 Player owner = RestSiteAiOwnership.GetOwner(__instance);
                 if (owner == null || !RestSiteAiOwnership.IsAiDriven(owner)) return true;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(owner)) return true;
                 _takeOvers++;
                 __result = ExecuteAsync(owner);
                 return false;
@@ -595,6 +641,7 @@ namespace AiTeammate
                 if (__instance == null) return true;
                 Player owner = RestSiteAiOwnership.GetOwner(__instance);
                 if (owner == null || !RestSiteAiOwnership.IsAiDriven(owner)) return true;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(owner)) return true;
                 _takeOvers++;
                 __result = ExecuteAsync(owner);
                 return false;
@@ -692,6 +739,7 @@ namespace AiTeammate
                 if (__instance == null) return true;
                 Player owner = RestSiteAiOwnership.GetOwner(__instance);
                 if (owner == null || !RestSiteAiOwnership.IsAiDriven(owner)) return true;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(owner)) return true;
                 _takeOvers++;
                 __result = ExecuteAsync(owner);
                 return false;
@@ -869,8 +917,10 @@ namespace AiTeammate
                 System.Reflection.MethodInfo mend = AccessTools.Method(typeof(MendRestSiteOption), "OnSelect", Type.EmptyTypes);
                 if (mend != null)
                 {
-                    harmony.Patch(mend, new HarmonyMethod(typeof(MendRestSiteOptionAutoTarget), "Prefix"), null);
-                    GD.Print("[AiTeammate] Patched MendRestSiteOption.OnSelect (AI auto-target, no NTargetManager).");
+                    harmony.Patch(mend,
+                        new HarmonyMethod(typeof(MendRestSiteOptionAutoTarget), "Prefix"),
+                        new HarmonyMethod(typeof(MendRestSiteOptionAutoTarget), "CleanupPostfix"));
+                    GD.Print("[AiTeammate] Patched MendRestSiteOption.OnSelect (AI auto-target + hybrid CleanupPostfix).");
                 }
                 else GD.PrintErr("[AiTeammate] INIT-FAIL: MendRestSiteOption.OnSelect not found");
 

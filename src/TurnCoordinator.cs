@@ -51,6 +51,8 @@ namespace AiTeammate
 		{
 			private bool _active;
 
+			private bool _swappedLocalContext;
+
 			private bool _hadPrevious;
 
 			private ulong _previous;
@@ -62,6 +64,7 @@ namespace AiTeammate
 			public P2ActionSenderScope(string tag)
 			{
 				_tag = tag ?? "p2-scope";
+				_swappedLocalContext = false;
 				if (ObserverMode.IsObserverOnlyActive())
 				{
 					_active = false;
@@ -79,11 +82,12 @@ namespace AiTeammate
 					_previousSuppressUi = ModEntry.SuppressControlSwitchUi;
 					P2ActionSenderScopeDepth++;
 					ModEntry.SuppressControlSwitchUi = true;
-					if (!ObserverMode.IsObserverOnlyActive())
+					if (!ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
 					{
 						LocalContext.NetId = player2NetId;
+						_swappedLocalContext = true;
 					}
-					GD.Print("[AiTeammate][Coord] p2-action-sender-scope begin owner=P2 tag=" + _tag);
+					BattleTraceRecorder.SafePrint("[AiTeammate][Coord] p2-action-sender-scope begin owner=P2 tag=" + _tag + (_swappedLocalContext ? "" : " (hybrid-no-ctx-swap)"));
 				}
 				else
 				{
@@ -101,13 +105,13 @@ namespace AiTeammate
 					return;
 				}
 				_active = false;
-				if (_hadPrevious)
+				if (_swappedLocalContext && !ObserverMode.IsObserverOnlyActive())
 				{
-					if (!ObserverMode.IsObserverOnlyActive())
+					if (_hadPrevious)
 					{
 						LocalContext.NetId = _previous;
 					}
-					else if (!ObserverMode.IsObserverOnlyActive())
+					else
 					{
 						LocalContext.NetId = null;
 					}
@@ -122,7 +126,7 @@ namespace AiTeammate
 				{
 					QueueP1RestoreAfterP2Scope();
 				}
-				GD.Print("[AiTeammate][Coord] p2-action-sender-scope end owner=P2 tag=" + _tag);
+				BattleTraceRecorder.SafePrint("[AiTeammate][Coord] p2-action-sender-scope end owner=P2 tag=" + _tag);
 			}
 		}
 
@@ -419,6 +423,98 @@ namespace AiTeammate
 		public static int P2CardPileOpInFlightCount = 0;
 
 		public static int P2PotionOpInFlightCount = 0;
+
+		private static readonly object _potionFlightLock = new object();
+		private static readonly HashSet<MegaCrit.Sts2.Core.GameActions.UsePotionAction> _trackedInFlightPotions =
+			new HashSet<MegaCrit.Sts2.Core.GameActions.UsePotionAction>();
+		private static long _potionInFlightSinceTicks = 0;
+
+		public static bool IsTrackedPotionOp(MegaCrit.Sts2.Core.GameActions.UsePotionAction action)
+		{
+			if (action == null) return false;
+			lock (_potionFlightLock)
+			{
+				return _trackedInFlightPotions.Contains(action);
+			}
+		}
+
+		public static bool TryBeginTrackedPotionOp(MegaCrit.Sts2.Core.GameActions.UsePotionAction action)
+		{
+			if (action == null) return false;
+			lock (_potionFlightLock)
+			{
+				if (_trackedInFlightPotions.Add(action))
+				{
+					if (P2PotionOpInFlightCount == 0)
+					{
+						_potionInFlightSinceTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+					}
+					P2PotionOpInFlightCount++;
+					return true;
+				}
+				return false;
+			}
+		}
+
+		public static bool TryEndTrackedPotionOp(MegaCrit.Sts2.Core.GameActions.UsePotionAction action)
+		{
+			if (action == null) return false;
+			lock (_potionFlightLock)
+			{
+				if (_trackedInFlightPotions.Remove(action))
+				{
+					if (P2PotionOpInFlightCount > 0) P2PotionOpInFlightCount--;
+					if (P2PotionOpInFlightCount == 0) _potionInFlightSinceTicks = 0;
+					return true;
+				}
+				return false;
+			}
+		}
+
+		public static void ResetTrackedPotionOps(string reason)
+		{
+			lock (_potionFlightLock)
+			{
+				_trackedInFlightPotions.Clear();
+				P2PotionOpInFlightCount = 0;
+				_potionInFlightSinceTicks = 0;
+			}
+		}
+
+		public static void WatchdogCheckPotionInFlight()
+		{
+			lock (_potionFlightLock)
+			{
+				if (P2PotionOpInFlightCount <= 0) return;
+				if (_potionInFlightSinceTicks <= 0)
+				{
+					_potionInFlightSinceTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+					return;
+				}
+				double elapsedSec = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - _potionInFlightSinceTicks) / (double)Math.Max(1L, System.Diagnostics.Stopwatch.Frequency);
+				if (elapsedSec < 15.0) return;
+
+				bool hasLive = false;
+				try
+				{
+					if (RunManager.Instance != null && RunManager.Instance.ActionExecutor != null &&
+						RunManager.Instance.ActionExecutor.CurrentlyRunningAction is MegaCrit.Sts2.Core.GameActions.UsePotionAction)
+					{
+						hasLive = true;
+					}
+				}
+				catch { }
+				if (!hasLive)
+				{
+					BattleTraceRecorder.SafePrintErr(string.Format(
+						"[AiTeammate][WARN] P2PotionOpInFlightCount stuck={0} for {1:F1}s with no live UsePotionAction -> force reset to 0",
+						P2PotionOpInFlightCount, elapsedSec));
+					_trackedInFlightPotions.Clear();
+					P2PotionOpInFlightCount = 0;
+					_potionInFlightSinceTicks = 0;
+				}
+			}
+		}
 
 		public static bool IsP2HandOrUiTransitioning = false;
 
@@ -772,18 +868,18 @@ namespace AiTeammate
 			}
 		}
 
-		public static bool ShouldUseMultiBotSerialEngine(bool isLocalDuoHostActive, bool observerOnlyActive)
+		public static bool ShouldUseMultiBotSerialEngine(bool hasAnyManagedAiBot, bool observerOnlyActive)
 		{
 			if (observerOnlyActive)
 			{
 				return false;
 			}
-			return isLocalDuoHostActive;
+			return hasAnyManagedAiBot;
 		}
 
 		public static bool ShouldUseMultiBotSerialEngine()
 		{
-			return ShouldUseMultiBotSerialEngine(LocalDuoHost.IsLocalDuoHostActive, ObserverMode.IsObserverOnlyActive());
+			return ShouldUseMultiBotSerialEngine(HybridRoomRoster.HasAnyManagedAiBot(), ObserverMode.IsObserverOnlyActive());
 		}
 
 		public static bool IsPureNativeMode()
@@ -980,10 +1076,36 @@ namespace AiTeammate
 			}
 		}
 
+		private static readonly HashSet<string> _hybridEndTurnSentKeys = new HashSet<string>();
+
+		public static bool TryReserveHybridEndTurnKey(int combatGen, int roundNumber, ulong botNetId, bool isRetry)
+		{
+			string key = combatGen + ":" + roundNumber + ":" + botNetId;
+			lock (P2EndTurnStateLock)
+			{
+				if (isRetry)
+				{
+					_hybridEndTurnSentKeys.Add(key);
+					return true;
+				}
+				return _hybridEndTurnSentKeys.Add(key);
+			}
+		}
+
+		public static void InvalidateHybridEndTurnKey(int combatGen, int roundNumber, ulong botNetId)
+		{
+			string key = combatGen + ":" + roundNumber + ":" + botNetId;
+			lock (P2EndTurnStateLock)
+			{
+				_hybridEndTurnSentKeys.Remove(key);
+			}
+		}
+
 		public static void ClearPerBotEndTurnState(string source)
 		{
 			lock (P2EndTurnStateLock)
 			{
+				_hybridEndTurnSentKeys.Clear();
 				P2EndTurnEnqueuedTurnByBot.Clear();
 				P2EndTurnEnqueuedCountByBot.Clear();
 				P2EndTurnSeenTurnByBot.Clear();
@@ -1816,18 +1938,38 @@ namespace AiTeammate
 			}
 			try
 			{
-				Player player = FlowCoordinator.GetPlayer2();
-				if (player == null)
+				// M2.12 T4.1: cover EVERY managed bot (P2/P3/P4). The P2-only version let a 4-player
+				// local squad leave the room with P3/P4 choices still pending -> room transition hang.
+				MegaCrit.Sts2.Core.Runs.IRunState runState = FlowCoordinator.GetRunState();
+				Player legacyPlayer2 = FlowCoordinator.GetPlayer2();
+				List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState);
+				if (bots.Count == 0)
 				{
-					return true;
+					if (legacyPlayer2 == null)
+					{
+						return true;
+					}
+					bots.Add(legacyPlayer2);
 				}
-				if (P2PendingChoiceCount <= 0 && !FlowCoordinator.HasPendingP2Choice(player))
+				bool pending = P2PendingChoiceCount > 0;
+				if (!pending)
+				{
+					for (int i = 0; i < bots.Count; i++)
+					{
+						if (bots[i] != null && FlowCoordinator.HasPendingP2Choice(bots[i]))
+						{
+							pending = true;
+							break;
+						}
+					}
+				}
+				if (!pending)
 				{
 					return true;
 				}
 				ForcedResolveOnLeaveInProgress = true;
 				LastForcedResolveOnLeave = DateTime.UtcNow;
-				GD.Print(string.Format("[AiTeammate][Flow] forced-resolve-on-leave begin reason={0} pendingChoice={1}", reason ?? "unknown", P2PendingChoiceCount));
+				GD.Print(string.Format("[AiTeammate][Flow] forced-resolve-on-leave begin reason={0} pendingChoice={1} bots={2}", reason ?? "unknown", P2PendingChoiceCount, bots.Count));
 				bool flag = FlowCoordinator.ResolveAllPendingP2Choices("forced-resolve-on-leave:" + (reason ?? "unknown"));
 				if (flag)
 				{
@@ -2059,12 +2201,7 @@ namespace AiTeammate
 			{
 				return false;
 			}
-			if (LocalDuoHost.IsLocalDuoHostActive)
-			{
-				return LocalSquadManager5_209.IsManagedBotNetId(netId, LocalSquadManager5_209.ResolveActivePartySize(), true, false);
-			}
-			ulong player2NetId = GetPlayer2NetId();
-			return player2NetId != 0 && netId == player2NetId;
+			return HybridRoomRoster.IsHostManagedBot(netId);
 		}
 
 		public static void NoteSolverEvent(string tag)
@@ -2183,6 +2320,10 @@ namespace AiTeammate
 
 		public static void QueueP1RestoreAfterP2Scope()
 		{
+			if (!LocalDuoHost.IsGodotNativeLoaded())
+			{
+				return;
+			}
 			bool lockTaken = false;
 			object p1RestoreGate = default(object);
 			try
@@ -2592,8 +2733,14 @@ namespace AiTeammate
 			return 0uL;
 		}
 
+		public static ulong TestPlayer2NetIdOverride = 0uL;
+
 		public static ulong GetPlayer2NetId()
 		{
+			if (TestPlayer2NetIdOverride != 0uL)
+			{
+				return TestPlayer2NetIdOverride;
+			}
 			try
 			{
 				Player player = FlowCoordinator.GetPlayer2();
@@ -3170,6 +3317,7 @@ namespace AiTeammate
 			{
 				IsTerminalCombatFinalized = false;
 				HasLoggedTerminalCombatFinalized = false;
+				ResetTrackedPotionOps(source);
 			}
 			if (source == "SetUpCombat" || source == "CombatStart" || flag)
 			{
@@ -3181,6 +3329,11 @@ namespace AiTeammate
 					EnsureOptimalCombatSolverSettings();
 				}
 				ClearAllP1Choices(source);
+				LocalDuoHost.ClearAllHybridUndoEndTurnKeys();
+				if (source == "SetUpCombat" || source == "CombatStart" || source == "ResetForNewRun" || source == "RunCleanUp")
+				{
+					LocalDuoHost.ClearP2PendingChoices(source);
+				}
 				P1InputLockDepth = 0;
 				IsDeploying = false;
 			}
@@ -6108,9 +6261,16 @@ namespace AiTeammate
 					return;
 				}
 				Player player = FlowCoordinator.GetPlayer1();
-				if (player == null || player.Creature == null || !player.Creature.IsAlive || instance.IsPlayerReadyToEndTurn(player) || !LocalContext.NetId.HasValue || LocalContext.NetId.Value != player.NetId)
+				if (player == null || player.Creature == null || !player.Creature.IsAlive || instance.IsPlayerReadyToEndTurn(player))
 				{
 					return;
+				}
+				if (!LocalContext.NetId.HasValue || LocalContext.NetId.Value != player.NetId)
+				{
+					// Do not refresh P1's button while LocalContext is temporarily pointing elsewhere unless it's safe;
+					// if LocalContext is host, proceed; otherwise skip to avoid misattributing remote client UI.
+					ulong hostId = (RunManager.Instance != null && RunManager.Instance.NetService != null) ? RunManager.Instance.NetService.NetId : 0UL;
+					if (hostId == 0UL || player.NetId != hostId) return;
 				}
 				NEndTurnButton nEndTurnButton = LocalDuoHost.FindLiveNodeByType<NEndTurnButton>();
 				if (nEndTurnButton == null || !GodotObject.IsInstanceValid(nEndTurnButton))
@@ -7049,21 +7209,18 @@ namespace AiTeammate
 				{
 					return;
 				}
-				ulong player2NetId = GetPlayer2NetId();
-				if (action.OwnerId != player2NetId)
+				if (!TryEndTrackedPotionOp(action))
 				{
 					return;
 				}
-				string text = string.Format("turn={0}|action={1}", TurnNumber, action.Id);
-				if (LastHandledPotionActionId == action.Id.Value && LastPotionContinuationMarker == text)
+				if (!IsP2Target(action.OwnerId) && !LocalSquadManager5_209.IsAiBotNetId(action.OwnerId))
 				{
 					return;
 				}
-				LastHandledPotionActionId = action.Id.Value;
-				LastPotionContinuationMarker = text;
-				if (P2PotionOpInFlightCount > 0)
+				if (action.Id.HasValue)
 				{
-					P2PotionOpInFlightCount--;
+					LastHandledPotionActionId = action.Id.Value;
+					LastPotionContinuationMarker = string.Format("turn={0}|action={1}", TurnNumber, action.Id);
 				}
 				ActivePotionId = null;
 				ActivePotionResolvedCard = null;
@@ -8043,10 +8200,17 @@ namespace AiTeammate
 				}
 				try
 				{
-					using (EnterP2ActionSenderScope("ForceEndTurnForPlayer2"))
+					if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player2))
 					{
-						GD.Print("[AiTeammate][Coord] ForceEndTurnForPlayer2: invoking PlayerCmd.EndTurn for P2");
-						PlayerCmd.EndTurn(player2, false);
+						EnqueueP2EndTurnInternal(player2, "DirectEndTurnHybridRedirect");
+					}
+					else
+					{
+						using (EnterP2ActionSenderScope("ForceEndTurnForPlayer2"))
+						{
+							GD.Print("[AiTeammate][Coord] ForceEndTurnForPlayer2: invoking PlayerCmd.EndTurn for P2");
+							PlayerCmd.EndTurn(player2, false);
+						}
 					}
 				}
 				catch (Exception ex2)
@@ -8402,8 +8566,15 @@ namespace AiTeammate
 				ModEntry.SuppressControlSwitchUi = true;
 				try
 				{
-					GD.Print("[AiTeammate][Coord] Dispatching P2 end turn after hold release.");
-					PlayerCmd.EndTurn(player, false);
+					if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player))
+					{
+						EnqueueP2EndTurnInternal(player, "DirectEndTurnHybridRedirect");
+					}
+					else
+					{
+						GD.Print("[AiTeammate][Coord] Dispatching P2 end turn after hold release.");
+						PlayerCmd.EndTurn(player, false);
+					}
 				}
 				catch (Exception ex)
 				{
@@ -8972,6 +9143,31 @@ namespace AiTeammate
 				if (instance != null && instance.IsPlayerReadyToEndTurn(p2))
 				{
 					return true;
+				}
+				if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
+				{
+					if (p2.Creature == null || !p2.Creature.IsAlive)
+					{
+						return false;
+					}
+					if (!TryReserveHybridEndTurnKey(CombatGeneration, num, p2.NetId, isRetry))
+					{
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] hybrid-end-turn-deduped gen={0} turn={1} owner=P{2}", CombatGeneration, num, p2.NetId));
+						return false;
+					}
+					var endAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(p2, num2);
+					bool enqueued = HybridVirtualPeerPump.EnqueueBotActionToHost(p2.NetId, endAct, caller ?? "EnqueueP2EndTurn");
+					if (enqueued)
+					{
+						string hyReason;
+						TryRegisterP2EndTurnForRound(p2.NetId, num, caller, out hyReason, isRetry);
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] hybrid-end-turn-enqueued gen={0} turn={1} owner=P{2} caller={3}", CombatGeneration, num, p2.NetId, caller ?? "unknown"));
+					}
+					else
+					{
+						InvalidateHybridEndTurnKey(CombatGeneration, num, p2.NetId);
+					}
+					return enqueued;
 				}
 				ActionQueueSet actionQueueSet = ((RunManager.Instance != null) ? RunManager.Instance.ActionQueueSet : null);
 				if (actionQueueSet == null)

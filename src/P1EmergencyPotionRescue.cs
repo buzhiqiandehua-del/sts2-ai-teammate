@@ -446,48 +446,91 @@ namespace AiTeammate
 
             try
             {
-                Player p1 = cs.Players[0];
-                if (p1 == null || p1.Creature == null || !p1.Creature.IsAlive || p1.Creature.CurrentHp <= 0) return false;
-
-                bool p1Ready = cm.IsPlayerReadyToEndTurn(p1);
-                int p1Energy = (p1.PlayerCombatState != null) ? p1.PlayerCombatState.Energy : 0;
-                bool p1ZeroCostDef = !p1Ready && p1Energy <= 0 && HasPlayableZeroCostDefenseCard(p1, cs);
-                if (!CanTriggerRescueTiming(p1Ready, p1Energy, p1ZeroCostDef)) return false;
-
-                bool p1Intangible = LearnedValueStore.HasPowerExact(p1.Creature, "INTANGIBLE_POWER", "IntangiblePower");
-                int p1Buffer = LearnedValueStore.GetPowerAmountExact(p1.Creature, "BUFFER_POWER", "BufferPower");
-
-                List<Creature> liveEnemies = new List<Creature>();
-                List<EnemyThreatSnapshot> enemySnaps = new List<EnemyThreatSnapshot>();
-                int totalIncomingToP1 = 0;
-
-                if (cs.Enemies != null)
+                // M2 Module 3: Evaluate ALL living human players (Host P1 + remote humans),
+                // picking the human in the most critical danger instead of hardcoding Players[0].
+                List<Player> livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+                if (livingHumans.Count == 0 && cs.Players[0] != null && cs.Players[0].Creature != null && cs.Players[0].Creature.IsAlive && !LocalSquadManager5_209.IsAiBot(cs.Players[0]))
                 {
-                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    livingHumans.Add(cs.Players[0]);
+                }
+                if (livingHumans.Count == 0) return false;
+
+                bool isEliteOrBoss = IsCurrentRoomEliteOrBoss();
+                Player endangeredHuman = null;
+                bool endangeredReady = false;
+                int endangeredEnergy = 0;
+                bool endangeredZeroDef = false;
+                bool endangeredIntangible = false;
+                int endangeredBuffer = 0;
+                int endangeredHp = 0;
+                int endangeredMaxHp = 1;
+                int endangeredBlk = 0;
+                int endangeredIncoming = 0;
+                List<Creature> bestLiveEnemies = null;
+                List<EnemyThreatSnapshot> bestEnemySnaps = null;
+                int worstNetLoss = int.MinValue;
+
+                for (int hi = 0; hi < livingHumans.Count; hi++)
+                {
+                    Player h = livingHumans[hi];
+                    if (h == null || h.Creature == null || !h.Creature.IsAlive || h.Creature.CurrentHp <= 0) continue;
+
+                    bool hReady = cm.IsPlayerReadyToEndTurn(h);
+                    int hEnergy = (h.PlayerCombatState != null) ? h.PlayerCombatState.Energy : 0;
+                    bool hZeroCostDef = !hReady && hEnergy <= 0 && HasPlayableZeroCostDefenseCard(h, cs);
+                    if (!CanTriggerRescueTiming(hReady, hEnergy, hZeroCostDef)) continue;
+
+                    List<Creature> liveEnemies = new List<Creature>();
+                    List<EnemyThreatSnapshot> enemySnaps = new List<EnemyThreatSnapshot>();
+                    int totalIncomingToH = 0;
+                    if (cs.Enemies != null)
                     {
-                        Creature e = cs.Enemies[ei];
-                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
-                        int dmgToP1 = (int)Math.Round(Math.Max(0.0, LearnedValueStore.GetEnemyIntentIncoming(cs, e, p1)));
-                        totalIncomingToP1 += dmgToP1;
-                        int idx = liveEnemies.Count;
-                        liveEnemies.Add(e);
-                        enemySnaps.Add(new EnemyThreatSnapshot
+                        for (int ei = 0; ei < cs.Enemies.Count; ei++)
                         {
-                            EnemyIndex = idx,
-                            Name = e.Name ?? ("Enemy" + idx),
-                            EffectiveHp = Math.Max(0, e.CurrentHp + Math.Max(0, e.Block)),
-                            IncomingDamageToP1 = dmgToP1,
-                            HasWeak = LearnedValueStore.HasPowerEntry(e, "WEAK"),
-                            HasArtifact = LearnedValueStore.HasPowerExact(e, "ARTIFACT_POWER", "ArtifactPower")
-                        });
+                            Creature e = cs.Enemies[ei];
+                            if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                            int dmgToH = (int)Math.Round(Math.Max(0.0, LearnedValueStore.GetEnemyIntentIncoming(cs, e, h)));
+                            totalIncomingToH += dmgToH;
+                            int idx = liveEnemies.Count;
+                            liveEnemies.Add(e);
+                            enemySnaps.Add(new EnemyThreatSnapshot
+                            {
+                                EnemyIndex = idx,
+                                Name = e.Name ?? ("Enemy" + idx),
+                                EffectiveHp = Math.Max(0, e.CurrentHp + Math.Max(0, e.Block)),
+                                IncomingDamageToP1 = dmgToH,
+                                HasWeak = LearnedValueStore.HasPowerEntry(e, "WEAK"),
+                                HasArtifact = LearnedValueStore.HasPowerExact(e, "ARTIFACT_POWER", "ArtifactPower")
+                            });
+                        }
+                    }
+
+                    int hHp = h.Creature.CurrentHp;
+                    int hMaxHp = Math.Max(1, h.Creature.MaxHp);
+                    int hBlk = Math.Max(0, h.Creature.Block);
+                    if (!IsP1InEmergencyCrisis(hHp, hMaxHp, hBlk, totalIncomingToH, isEliteOrBoss)) continue;
+
+                    int unblocked = Math.Max(0, totalIncomingToH - hBlk);
+                    int severity = (unblocked >= hHp ? 10000 : 0) + unblocked - hHp;
+                    if (endangeredHuman == null || severity > worstNetLoss)
+                    {
+                        worstNetLoss = severity;
+                        endangeredHuman = h;
+                        endangeredReady = hReady;
+                        endangeredEnergy = hEnergy;
+                        endangeredZeroDef = hZeroCostDef;
+                        endangeredIntangible = LearnedValueStore.HasPowerExact(h.Creature, "INTANGIBLE_POWER", "IntangiblePower");
+                        endangeredBuffer = LearnedValueStore.GetPowerAmountExact(h.Creature, "BUFFER_POWER", "BufferPower");
+                        endangeredHp = hHp;
+                        endangeredMaxHp = hMaxHp;
+                        endangeredBlk = hBlk;
+                        endangeredIncoming = totalIncomingToH;
+                        bestLiveEnemies = liveEnemies;
+                        bestEnemySnaps = enemySnaps;
                     }
                 }
 
-                bool isEliteOrBoss = IsCurrentRoomEliteOrBoss();
-                int p1Hp = p1.Creature.CurrentHp;
-                int p1MaxHp = Math.Max(1, p1.Creature.MaxHp);
-                int p1Blk = Math.Max(0, p1.Creature.Block);
-                if (!IsP1InEmergencyCrisis(p1Hp, p1MaxHp, p1Blk, totalIncomingToP1, isEliteOrBoss))
+                if (endangeredHuman == null)
                 {
                     return false;
                 }
@@ -495,10 +538,10 @@ namespace AiTeammate
                 int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
                 long nowMs = NowMs();
 
-                for (int pi = 1; pi < cs.Players.Count; pi++)
+                for (int pi = 0; pi < cs.Players.Count; pi++)
                 {
                     Player bot = cs.Players[pi];
-                    if (bot == null || bot.NetId < 2UL || bot.Creature == null || !bot.Creature.IsAlive) continue;
+                    if (bot == null || !LocalSquadManager5_209.IsAiBot(bot) || bot.Creature == null || !bot.Creature.IsAlive) continue;
                     if (bot.PotionSlots == null || bot.PotionSlots.Count == 0) continue;
 
                     bool botReady = cm.IsPlayerReadyToEndTurn(bot);
@@ -528,7 +571,7 @@ namespace AiTeammate
 
                         if (allyCapable)
                         {
-                            try { if (!pot.IsValidTarget(p1.Creature)) allyCapable = false; } catch { allyCapable = false; }
+                            try { if (!pot.IsValidTarget(endangeredHuman.Creature)) allyCapable = false; } catch { allyCapable = false; }
                         }
 
                         slotModels.Add(pot);
@@ -547,18 +590,18 @@ namespace AiTeammate
                     RescueDecision dec = EvaluateRescueFromSnapshot(
                         true,
                         true,
-                        p1Ready,
-                        p1Energy,
-                        p1ZeroCostDef,
-                        p1Hp,
-                        p1MaxHp,
-                        p1Blk,
-                        p1Intangible,
-                        p1Buffer,
-                        totalIncomingToP1,
+                        endangeredReady,
+                        endangeredEnergy,
+                        endangeredZeroDef,
+                        endangeredHp,
+                        endangeredMaxHp,
+                        endangeredBlk,
+                        endangeredIntangible,
+                        endangeredBuffer,
+                        endangeredIncoming,
                         isEliteOrBoss,
                         potSnaps,
-                        enemySnaps);
+                        bestEnemySnaps);
 
                     if (!dec.ShouldAct || dec.SlotIndex < 0 || dec.SlotIndex >= bot.PotionSlots.Count) continue;
 
@@ -566,16 +609,16 @@ namespace AiTeammate
                     if (chosenPot == null) continue;
 
                     Creature targetCreature = null;
-                    string targetLabel = "P1";
+                    string targetLabel = "P" + endangeredHuman.NetId;
                     if (dec.TargetIsP1)
                     {
-                        targetCreature = (chosenPot.TargetType == TargetType.AllAllies) ? null : p1.Creature;
-                        targetLabel = "P1";
+                        targetCreature = (chosenPot.TargetType == TargetType.AllAllies) ? null : endangeredHuman.Creature;
+                        targetLabel = (endangeredHuman.NetId == 1UL || endangeredHuman == cs.Players[0]) ? "P1" : ("Human_P" + endangeredHuman.NetId);
                     }
                     else
                     {
-                        if (dec.TargetEnemyIndex < 0 || dec.TargetEnemyIndex >= liveEnemies.Count) continue;
-                        Creature threat = liveEnemies[dec.TargetEnemyIndex];
+                        if (dec.TargetEnemyIndex < 0 || dec.TargetEnemyIndex >= bestLiveEnemies.Count) continue;
+                        Creature threat = bestLiveEnemies[dec.TargetEnemyIndex];
                         if (threat == null || !threat.IsAlive) continue;
                         try
                         {
@@ -595,10 +638,10 @@ namespace AiTeammate
                         TargetCreature = targetCreature,
                         TargetLabel = targetLabel,
                         Reason = dec.Reason,
-                        P1Hp = p1Hp,
-                        P1MaxHp = p1MaxHp,
-                        P1Block = p1Blk,
-                        P1Incoming = totalIncomingToP1
+                        P1Hp = endangeredHp,
+                        P1MaxHp = endangeredMaxHp,
+                        P1Block = endangeredBlk,
+                        P1Incoming = endangeredIncoming
                     };
                     return true;
                 }

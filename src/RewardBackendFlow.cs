@@ -2166,6 +2166,10 @@ namespace AiTeammate
         public static bool MapMoveProducerPrefix(object __instance)
         {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 
+            if (FlowCoordinator.ShouldBypassLocalRewardGateInSyncAction(HybridRoomRoster.HasHybridRealMultiplayerBots()))
+            {
+                return true;
+            }
             if (FlowCoordinator.IsRewardGateActive())
             {
                 FlowCoordinator.DeferMapMoveProducer(__instance);
@@ -2198,6 +2202,10 @@ namespace AiTeammate
             ResetMoveGeneration(generation);
             string key = generation + "|" + FlowCoordinator.DestinationKey(__args[0]);
             if (MoveEnqueues.Contains(key)) { GD.Print("[AiTeammate][Flow] route-follow-deduped source=RequestEnqueue key=" + key); return false; }
+            if (FlowCoordinator.ShouldBypassLocalRewardGateInSyncAction(HybridRoomRoster.HasHybridRealMultiplayerBots()))
+            {
+                return true;
+            }
             if (FlowCoordinator.IsRewardGateActive())
             {
                 if (PendingMoveEnqueues.Add(key)) ReplayEnqueue(__instance, (object[])__args.Clone(), __originalMethod, key, generation);

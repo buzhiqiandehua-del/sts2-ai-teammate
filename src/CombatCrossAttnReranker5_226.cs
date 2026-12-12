@@ -134,19 +134,26 @@ namespace AiTeammate
             return 0;
         }
 
-        static int ResolveCharacterIndex(Player p)
+        internal static int ResolveCharacterIndex(Player p)
         {
             if (p == null) return 0;
             try
             {
                 if (p.Character != null)
                 {
+                    if (ModTextSemanticScorer.IsThirdPartyModEntity(p.Character)) return 0;
                     if (p.Character.Id != null) return ResolveCharacterIndexFromString(p.Character.Id.Entry ?? p.Character.Id.ToString());
                     return ResolveCharacterIndexFromString(p.Character.GetType().Name);
                 }
             }
             catch { }
             return 0;
+        }
+
+        internal static bool IsUnknownCharacterActor(Player p)
+        {
+            if (p == null || p.Character == null) return false;
+            return ResolveCharacterIndex(p) == 0;
         }
 
         public static int ResolveMonsterIndexFromString(string monsterId)
@@ -278,11 +285,23 @@ namespace AiTeammate
             }
         }
 
+        private static int _diskReloadCount = 0;
+        public static int DiskReloadCountForTests { get { return _diskReloadCount; } }
+
         public static bool Reload(string path = null)
         {
             lock (_loadLock)
             {
                 string p = string.IsNullOrEmpty(path) ? DefaultPath() : path;
+                if (!string.IsNullOrEmpty(p) && File.Exists(p))
+                {
+                    long writeUtc = 0;
+                    try { writeUtc = File.GetLastWriteTimeUtc(p).Ticks; } catch { }
+                    if (_loaded && writeUtc == _lastWriteUtc && string.Equals(p, _loadedPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
                 _loaded = false;
                 _loadedPath = "";
                 _lastWriteUtc = 0;
@@ -292,7 +311,7 @@ namespace AiTeammate
                     return false;
                 }
                 string json;
-                try { json = File.ReadAllText(p); }
+                try { _diskReloadCount++; json = File.ReadAllText(p); }
                 catch { WarnOnce("read-failed"); return false; }
 
                 bool ok = ParseWeightsJson(json, p);
@@ -674,6 +693,7 @@ namespace AiTeammate
             out double rawDelta)
         {
             rawDelta = 0.0;
+            if (IsUnknownCharacterActor(actor)) return 0.0;
             MaybeReload();
             if (!_loaded || cs == null || actor == null || node == null) return 0.0;
             EnsureBuffers();
@@ -1004,6 +1024,19 @@ namespace AiTeammate
         {
             trace = null;
             if (candidates == null || candidates.Count == 0) return null;
+            if (IsUnknownCharacterActor(actor))
+            {
+                if (captureTrace)
+                {
+                    trace = new RerankTraceSummary
+                    {
+                        Alpha = GetEffectiveAlpha(),
+                        WinnerBeforeRank = 0,
+                        FlipReason = "skippedUnknownChar"
+                    };
+                }
+                return candidates[0];
+            }
             MaybeReload();
             if (!_loaded || !FlowCoordinator.IsHighPerformanceCombatAiEffective()) return candidates[0];
 

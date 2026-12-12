@@ -1,4 +1,4 @@
-using Godot;
+﻿using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Combat;
@@ -13,6 +13,7 @@ using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Combat;
@@ -28,6 +29,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using AiTeammate.AlphaDefect;
 using AiTeammate.AlphaDefect;
 using System;
 using System.Collections;
@@ -143,6 +145,25 @@ namespace AiTeammate
 		public static Player CurrentAutoRemovalPlayer = null;
 
 		public static volatile bool IsExecutingP2AutoShop = false;
+
+		/// <summary>
+		/// M2.12: true for the WHOLE ExecuteAllBotsShopVisitAsync multi-bot loop (P2 -> P3 -> P4),
+		/// so the shop-exit / map-vote gate has no hand-over vacuum window between bots.
+		/// </summary>
+		public static volatile bool IsExecutingShopBatch = false;
+
+		/// <summary>M2.12: hard cap for deferring a map vote / bot follow while the shop gate is active.</summary>
+		private const double ShopVisitGateHardCapSeconds = 8.0;
+
+		private static readonly object ShopExitBarrierSync = new object();
+
+		private static readonly HashSet<string> ShopExitMarkedKeys = new HashSet<string>();
+
+		private static string ShopExitBarrierRunGen = null;
+
+		private static MethodInfo _merchantMarkPlayerLeavingMethod = null;
+
+		private static bool _merchantMarkPlayerLeavingResolved = false;
 
 		public static string LastShopRemovalTargetCardId = null;
 		public static readonly HashSet<string> RecordedRemovalFingerprints = new HashSet<string>();
@@ -726,6 +747,7 @@ namespace AiTeammate
 				if (!HandledShopVisits.Contains(item))
 				{
 					HandledShopVisits.Add(item);
+					ResetShopExitBarrier("merchant-room-enter");
 					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
 					ulong num = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
 					string arg = ((player1NetId != 0 && num == player1NetId) ? "P1" : ((num == TurnCoordinator.GetPlayer2NetId()) ? "P2" : num.ToString()));
@@ -745,6 +767,9 @@ namespace AiTeammate
 
 		private static async void ExecuteAllBotsShopVisitAsync(List<Player> bots, MerchantRoom room, string roomId)
 		{
+			// M2.12: the batch gate covers the WHOLE P2 -> P3 -> P4 serial loop, so the shop-exit
+			// gate never opens in the hand-over window between two bots.
+			IsExecutingShopBatch = true;
 			try
 			{
 				if (bots == null || bots.Count == 0 || room == null)
@@ -763,8 +788,7 @@ namespace AiTeammate
 				{
 					await Task.Yield();
 				}
-				if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
-					|| !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+				if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "batch-delay"))
 				{
 					return;
 				}
@@ -774,8 +798,7 @@ namespace AiTeammate
 				}
 				for (int bi = 0; bi < bots.Count; bi++)
 				{
-					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
-						|| !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+					if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "batch-loop"))
 					{
 						return;
 					}
@@ -798,7 +821,11 @@ namespace AiTeammate
 							continue;
 						}
 						GD.Print(string.Format("[AiTeammate][Shop] shop-entry owner=P{0} trigger=merchant-room-enter room={1}", bot.NetId, roomId));
-						await ExecuteP2ShopVisitAsync(bot, botInv, roomId);
+						await ExecuteP2ShopVisitAsync(bot, botInv, roomId, capturedRunGen, capturedRoomGen);
+						if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "batch-after-visit"))
+						{
+							return;
+						}
 					}
 				}
 			}
@@ -806,9 +833,45 @@ namespace AiTeammate
 			{
 				GD.PrintErr("[AiTeammate][Shop] ExecuteAllBotsShopVisitAsync exception: " + exAllShop);
 			}
+			finally
+			{
+				IsExecutingShopBatch = false;
+			}
 		}
 
-		private static async Task ExecuteP2ShopVisitAsync(Player p2, MerchantInventory p2Inventory, string roomId)
+		/// <summary>
+		/// M2.12: a player may click the map while an AI shop coroutine is still running. Once the room
+		/// generation advanced (or the room is no longer a MerchantRoom) the coroutine MUST stop: never
+		/// touch a destroyed shop node / inventory.
+		/// </summary>
+		private static bool ShouldAbortShopVisit(int capturedRunGen, int capturedRoomGen, string phase)
+		{
+			try
+			{
+				if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen))
+				{
+					GD.Print("[AiTeammate][Shop] shop-visit-abort phase=" + (phase ?? "unknown") + " reason=run-gen-changed");
+					return true;
+				}
+				if (!ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+				{
+					GD.Print("[AiTeammate][Shop] shop-visit-abort phase=" + (phase ?? "unknown") + " reason=room-gen-changed");
+					return true;
+				}
+				if (!IsCurrentRoomMerchant())
+				{
+					GD.Print("[AiTeammate][Shop] shop-visit-abort phase=" + (phase ?? "unknown") + " reason=room-left");
+					return true;
+				}
+			}
+			catch
+			{
+				return true;
+			}
+			return false;
+		}
+
+		private static async Task ExecuteP2ShopVisitAsync(Player p2, MerchantInventory p2Inventory, string roomId, int capturedRunGen, int capturedRoomGen)
 		{
 			if (p2 == null || p2Inventory == null)
 			{
@@ -823,6 +886,10 @@ namespace AiTeammate
 			List<string> rejectedCandidates = new List<string>();
 			try
 			{
+				if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "visit-start"))
+				{
+					return;
+				}
 				initialGold = p2.Gold;
 				List<MerchantCardEntry> availableCards = new List<MerchantCardEntry>();
 				if (p2Inventory.CardEntries != null)
@@ -918,8 +985,16 @@ namespace AiTeammate
 				{
 					return;
 				}
+				if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "after-autoshop"))
+				{
+					return;
+				}
 				for (int potPass = 0; potPass < 2; potPass++)
 				{
+					if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "potion-pass"))
+					{
+						return;
+					}
 					if (!HasOpenPotionSlot(p2))
 					{
 						if (potPass != 0)
@@ -1013,6 +1088,10 @@ namespace AiTeammate
 					{
 						GD.PrintErr("[AiTeammate][Shop] potion purchase exception: " + ex2);
 					}
+					if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "after-potion-purchase"))
+					{
+						return;
+					}
 					if (ok)
 					{
 						potionsBought++;
@@ -1049,6 +1128,12 @@ namespace AiTeammate
 			}
 			finally
 			{
+				// M2.12: the dirty-flag reset is the FIRST statement of finally and is unconditional:
+				// an exception in any later cleanup step must never leave IsExecutingP2AutoShop /
+				// IsExecutingP2AutoRemoval permanently true (that would gate every later room forever).
+				IsExecutingP2AutoRemoval = false;
+				IsExecutingP2AutoShop = false;
+				CurrentAutoRemovalPlayer = null;
 				try
 				{
 					DeduplicatePlayerRelicReferences(GetRunState(), "ExecuteP2ShopVisitAsync");
@@ -1056,15 +1141,20 @@ namespace AiTeammate
 				catch
 				{
 				}
-				IsExecutingP2AutoRemoval = false;
-				IsExecutingP2AutoShop = false;
-				ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
-				ulong num2 = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
-				string arg3 = ((player1NetId != 0 && num2 == player1NetId) ? "P1" : ((num2 == TurnCoordinator.GetPlayer2NetId()) ? "P2" : num2.ToString()));
-				GD.Print(string.Format("[AiTeammate][Shop] shop-foreground-assert expected=P1 actual={0}", arg3));
-				if (player1NetId != 0 && num2 != player1NetId)
+				try
 				{
-					TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:shop-room-exit", false);
+					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
+					ulong num2 = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
+					string arg3 = ((player1NetId != 0 && num2 == player1NetId) ? "P1" : ((num2 == TurnCoordinator.GetPlayer2NetId()) ? "P2" : num2.ToString()));
+					GD.Print(string.Format("[AiTeammate][Shop] shop-foreground-assert expected=P1 actual={0}", arg3));
+					if (player1NetId != 0 && num2 != player1NetId)
+					{
+						TurnFlowPatches.SwitchControlToPlayer(player1NetId, "wakuu-p1-restore:shop-room-exit", false);
+					}
+				}
+				catch (Exception exFg)
+				{
+					GD.PrintErr("[AiTeammate][Shop] shop-foreground-restore exception: " + exFg.Message);
 				}
 				if (removedCount == 0 && relicsBought == 0 && cardsBought == 0 && potionsBought == 0)
 				{
@@ -1075,8 +1165,67 @@ namespace AiTeammate
 					}
 					GD.Print(string.Format("[AiTeammate][Shop] shop-visit-no-qualified-offer owner=P2 rejected_count={0} reasons={1}", rejectedCandidates.Count, text2));
 				}
-				GD.Print(string.Format("[AiTeammate][Shop] shop-visit-summary owner=P2 room={0} gold_before={1} gold_after={2} removed={3} relics={4} cards={5} potions={6}", roomId, initialGold, p2.Gold, removedCount, relicsBought, cardsBought, potionsBought));
+				GD.Print(string.Format("[AiTeammate][Shop] shop-visit-summary owner=P2 room={0} gold_before={1} gold_after={2} removed={3} relics={4} cards={5} potions={6}", roomId, initialGold, p2 != null ? p2.Gold : 0, removedCount, relicsBought, cardsBought, potionsBought));
 			}
+		}
+
+		/// <summary>
+		/// M2.14 (Directive M2.12 T4.3): every relic whose &lt;AfterObtained&gt; state machine in the
+		/// v0.115.0 sts2.dll awaits a player-facing command (CardSelectCmd / RelicSelectCmd /
+		/// RewardsSet / BlockingPlayerChoiceContext) MUST NOT be bought "in the background" for a
+		/// managed AI bot: nobody can confirm the modal, so the awaiter would hang the shop and the
+		/// room exit. Enumerated by IL scan of all 76 &lt;AfterObtained&gt; state machines.
+		/// </summary>
+		private static readonly string[] UnsafeBackgroundShopRelicIds = new string[31]
+		{
+			"ORRERY",
+			"CAULDRON",
+			"DOLLYS_MIRROR",
+			"BOTTLED_",
+			"CALLING_BELL",
+			"CURSED_PEARL",
+			"MASSIVE_SCROLL",
+			"PANDORAS_BOX",
+			"ASTROLABE",
+			"EMPTY_CAGE",
+			"BIIIG_HUG",
+			"CLAWS",
+			"ELECTRIC_SHRYMP",
+			"GNARLED_HAMMER",
+			"HEFTY_TABLET",
+			"KIFUDA",
+			"LEAD_PAPERWEIGHT",
+			"NEOWS_BONES",
+			"NEW_LEAF",
+			"PAELS_GROWTH",
+			"PAELS_TOOTH",
+			"POMANDER",
+			"PRECARIOUS_SHEARS",
+			"PRECISE_SCISSORS",
+			"PRESERVED_FOG",
+			"PUNCH_DAGGER",
+			"ROYAL_STAMP",
+			"SCROLL_BOXES",
+			"SEA_GLASS",
+			"TRI_BOOMERANG",
+			"YUMMY_COOKIE"
+		};
+
+		public static bool IsShopRelicIdUnsafeForBackgroundPurchase(string relicId)
+		{
+			if (string.IsNullOrEmpty(relicId))
+			{
+				return true;
+			}
+			string text = relicId.ToUpperInvariant();
+			for (int i = 0; i < UnsafeBackgroundShopRelicIds.Length; i++)
+			{
+				if (text.Contains(UnsafeBackgroundShopRelicIds[i]))
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		public static bool IsShopRelicSafeForBackgroundPurchase(RelicModel relic)
@@ -1085,16 +1234,7 @@ namespace AiTeammate
 			{
 				return false;
 			}
-			string text = relic.Id.ToString().ToUpperInvariant();
-			string[] array = new string[10] { "ORRERY", "CAULDRON", "DOLLYS_MIRROR", "BOTTLED_", "CALLING_BELL", "CURSED_PEARL", "MASSIVE_SCROLL", "PANDORAS_BOX", "ASTROLABE", "EMPTY_CAGE" };
-			for (int i = 0; i < array.Length; i++)
-			{
-				if (text.Contains(array[i]))
-				{
-					return false;
-				}
-			}
-			return true;
+			return !IsShopRelicIdUnsafeForBackgroundPurchase(relic.Id.ToString());
 		}
 
 		public static double EvaluateShopRelicScore(Player p2, RelicModel relic)
@@ -1575,7 +1715,26 @@ namespace AiTeammate
 				{
 					string oldPotId = ((worstPotion.Id != null) ? worstPotion.Id.ToString() : "unknown");
 					GD.Print(string.Format("[AiTeammate][Flow] potion-replacement-eval owner=P2 newPotion={0}(score={1:F1}) replacing={2}(score={3:F1}) slot={4}", newPotId, newScore, oldPotId, worstScore, worstSlot));
-					await PotionCmd.Discard(worstPotion);
+					if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
+					{
+						int hybridSlot = -1;
+						try { hybridSlot = p2.GetPotionSlotIndex(worstPotion); } catch { }
+						if (hybridSlot >= 0)
+						{
+							var discardAct = new MegaCrit.Sts2.Core.GameActions.DiscardPotionGameAction(p2, (uint)hybridSlot, TurnCoordinator.IsInCombat());
+							HybridVirtualPeerPump.EnqueueBotActionToHost(p2.NetId, discardAct, "HybridDiscardPotion");
+							BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] hybrid-discard-potion queued bot=P{0} slot={1} potion={2}", p2.NetId, hybridSlot, oldPotId));
+						}
+						else
+						{
+							BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] hybrid-discard-potion skipped (invalid slot) bot=P{0} potion={1}", p2.NetId, oldPotId));
+							return false;
+						}
+					}
+					else
+					{
+						await PotionCmd.Discard(worstPotion);
+					}
 					bool slotFreed = false;
 					for (int w = 0; w < 10; w++)
 					{
@@ -3831,6 +3990,27 @@ namespace AiTeammate
 				TryReserveMove(text2, text, num);
 				return true;
 			}
+			if (ShouldBypassLocalRewardGateInSyncAction(HybridRoomRoster.HasHybridRealMultiplayerBots()))
+			{
+				return true;
+			}
+			// M2.12 T3.3: NEVER swallow the map move here. If a residual shop coroutine / pending bot
+			// choice is still alive in a local loopback room, converge it in place, mark the bots as
+			// having left the merchant, and let the vanilla room transition run.
+			if (LocalDuoHost.IsLocalDuoHostActive && IsCurrentRoomMerchant() && IsShopVisitGateActive())
+			{
+				GD.Print("[AiTeammate][Flow] shop-gate-move-forced-release destination=" + text);
+				try
+				{
+					ResolveAllPendingManagedBotChoices("loopback-shop-move-release");
+					MarkAllManagedBotsLeaving("BeforeMoveToMapCoord");
+				}
+				catch (Exception exShopRelease)
+				{
+					GD.PrintErr("[AiTeammate][Flow] shop-gate-move-release exception: " + exShopRelease.Message);
+				}
+				return true;
+			}
 			if (IsRewardGateActive())
 			{
 				GD.Print(string.Format("[AiTeammate][Flow] route-follow-rejected action=MoveToMapCoordAction reason=reward-set-incomplete owner={0} batch={1} gate={2} backendDone={3} destination={4}", num, RewardBatchActive, RewardGateActive, RewardGateBackendCompleted, text));
@@ -3852,9 +4032,39 @@ namespace AiTeammate
 			return true;
 		}
 
+		public static bool ShouldBypassLocalRewardGateInSyncAction(bool isHybridRoom)
+		{
+			return isHybridRoom;
+		}
+
 		public static bool BeforeMapVote(object synchronizer, Player player, MapLocation source, object destination)
 		{
+			// M2.3 red line: in a hybrid room the already-broadcast vote must NEVER be swallowed
+			// unilaterally. Everything below this line is local-loopback only.
+			if (ShouldBypassLocalRewardGateInSyncAction(HybridRoomRoster.HasHybridRealMultiplayerBots()))
+			{
+				return true;
+			}
 			TryCompleteEventRewardGate("before-map-vote");
+			// M2.12 T3.3: local loopback + shop still running -> defer the HUMAN vote (never swallow it)
+			// through the existing DeferredMapVotes replay machinery, with an 8s hard cap.
+			if (LocalDuoHost.IsLocalDuoHostActive && IsCurrentRoomMerchant() && IsShopVisitGateActive())
+			{
+				string shopDestination = DestinationKey(destination) ?? "unknown";
+				string shopKey = CurrentRunGeneration() + "|" + ((player != null) ? player.NetId.ToString() : "unknown") + "|shop-pending-vote";
+				lock (RewardGateSync)
+				{
+					if (DeferredMapVotes.ContainsKey(shopKey))
+					{
+						GD.Print("[AiTeammate][Flow] shop-vote-deduped action=PlayerVotedForMapCoord key=" + shopKey);
+						return false;
+					}
+					DeferredMapVotes[shopKey] = 0;
+				}
+				GD.Print("[AiTeammate][Flow] shop-vote-deferred reason=shop-gate-active source=" + source + " destination=" + shopDestination);
+				ReplayMapVoteAfterShopGate(synchronizer, player, source, destination, shopKey);
+				return false;
+			}
 			if (!IsRewardGateActive())
 			{
 				return true;
@@ -3873,6 +4083,80 @@ namespace AiTeammate
 			GD.Print(string.Concat("[AiTeammate][Flow] route-follow-request state=pending action=PlayerVotedForMapCoord reason=reward-set-incomplete source=", source, " destination=", text));
 			ReplayMapVoteAfterRewardGate(synchronizer, player, source, destination, text2);
 			return false;
+		}
+
+		/// <summary>
+		/// M2.12 T3.3: replays the deferred loopback map vote once the shop gate closes, or after the
+		/// 8 second hard cap (which force-resolves every managed bot choice first, so nothing can hang).
+		/// </summary>
+		private static async void ReplayMapVoteAfterShopGate(object synchronizer, Player player, MapLocation source, object destination, string key)
+		{
+			string generation = CurrentRunGeneration();
+			DateTime startedUtc = DateTime.UtcNow;
+			bool timedOut = false;
+			try
+			{
+				while (true)
+				{
+					if (!IsCurrentRoomMerchant() || !IsShopVisitGateActive())
+					{
+						break;
+					}
+					if ((DateTime.UtcNow - startedUtc).TotalSeconds >= ShopVisitGateHardCapSeconds)
+					{
+						timedOut = true;
+						break;
+					}
+					await Task.Delay(100);
+				}
+			}
+			catch (Exception exWait)
+			{
+				GD.PrintErr("[AiTeammate][Flow] shop-vote-wait-failed key=" + key + " exception=" + exWait.Message);
+			}
+			if (timedOut)
+			{
+				try
+				{
+					GD.PrintErr("[AiTeammate][Flow] shop-vote-gate-timeout -> forced-resolve then release key=" + key);
+					ResolveAllPendingManagedBotChoices("loopback-shop-vote-timeout");
+					MarkAllManagedBotsLeaving("loopback-shop-vote-timeout");
+				}
+				catch (Exception exForce)
+				{
+					GD.PrintErr("[AiTeammate][Flow] shop-vote-gate-timeout force-resolve exception: " + exForce.Message);
+				}
+			}
+			Callable.From(delegate
+			{
+				try
+				{
+					if (generation != CurrentRunGeneration())
+					{
+						GD.Print("[AiTeammate][Flow] shop-vote-replay-dropped reason=stale-generation key=" + key);
+					}
+					else if (synchronizer != null && player != null)
+					{
+						MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "PlayerVotedForMapCoord");
+						if (methodInfo != null)
+						{
+							GD.Print("[AiTeammate][Flow] shop-vote-replay owner=P" + player.NetId + " destination=" + DestinationKey(destination) + " timeout=" + (timedOut ? "1" : "0") + " key=" + key);
+							methodInfo.Invoke(synchronizer, new object[3] { player, source, destination });
+						}
+					}
+				}
+				catch (Exception ex2)
+				{
+					GD.PrintErr("[AiTeammate][Flow] shop-vote-replay-failed key=" + key + " exception=" + ex2);
+				}
+				finally
+				{
+					lock (RewardGateSync)
+					{
+						DeferredMapVotes.Remove(key);
+					}
+				}
+			}).CallDeferred();
 		}
 
 		private static async void ReplayMapVoteAfterRewardGate(object synchronizer, Player player, MapLocation source, object destination, string key)
@@ -3928,6 +4212,98 @@ namespace AiTeammate
 			}).CallDeferred();
 		}
 
+		/// <summary>
+		/// M2.12 T3.2: hybrid rooms keep BeforeMapVote / BeforeMoveToMapCoord as pure pass-through.
+		/// Only the BOT's own follow vote is delayed (max 8s) while the shop gate is active; on timeout
+		/// every managed bot choice is force-resolved and the follow is released immediately.
+		/// </summary>
+		public static bool BeginHybridBotMapFollowBatch(MapSelectionSynchronizer mapSync, List<Player> bots, MapLocation source, MapVote targetVote, string tag)
+		{
+			if (bots == null || bots.Count == 0)
+			{
+				return false;
+			}
+			if (IsCurrentRoomMerchant() && IsShopVisitGateActive())
+			{
+				GD.Print(string.Format("[AiTeammate][Hybrid] shop-gate bot-map-follow deferred count={0} tag={1}", bots.Count, tag ?? "HybridMapFollow"));
+				DeferHybridBotMapFollowAfterShopGate(mapSync, bots, source, targetVote, tag, CurrentRunGeneration());
+				return true;
+			}
+			EnqueueHybridBotMapFollow(mapSync, bots, source, targetVote, tag);
+			return true;
+		}
+
+		private static void EnqueueHybridBotMapFollow(MapSelectionSynchronizer mapSync, List<Player> bots, MapLocation source, MapVote targetVote, string tag)
+		{
+			for (int i = 0; i < bots.Count; i++)
+			{
+				Player bot = bots[i];
+				if (bot == null)
+				{
+					continue;
+				}
+				MapVote? botVote = (mapSync != null) ? mapSync.GetVote(bot) : null;
+				if (botVote.HasValue && botVote.Value.coord.Equals(targetVote.coord))
+				{
+					continue;
+				}
+				VoteForMapCoordAction voteAct = new VoteForMapCoordAction(bot, source, targetVote);
+				HybridVirtualPeerPump.EnqueueBotActionToHost(bot.NetId, voteAct, tag ?? "HybridMapFollow");
+				GD.Print(string.Format("[AiTeammate][Hybrid] Bot P{0} routed VoteForMapCoordAction coord={1}", bot.NetId, targetVote.coord));
+			}
+		}
+
+		private static async void DeferHybridBotMapFollowAfterShopGate(MapSelectionSynchronizer mapSync, List<Player> bots, MapLocation source, MapVote targetVote, string tag, string generation)
+		{
+			DateTime startedUtc = DateTime.UtcNow;
+			bool timedOut = false;
+			try
+			{
+				while (IsCurrentRoomMerchant() && IsShopVisitGateActive())
+				{
+					if ((DateTime.UtcNow - startedUtc).TotalSeconds >= ShopVisitGateHardCapSeconds)
+					{
+						timedOut = true;
+						break;
+					}
+					await Task.Delay(120);
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Hybrid] shop-gate bot-map-follow wait failed: " + ex.Message);
+			}
+			if (timedOut)
+			{
+				try
+				{
+					GD.PrintErr("[AiTeammate][Flow] hybrid-shop-follow-timeout -> forced-resolve");
+					ResolveAllPendingManagedBotChoices("hybrid-shop-follow-timeout");
+					MarkAllManagedBotsLeaving("hybrid-shop-follow-timeout");
+				}
+				catch (Exception exForce)
+				{
+					GD.PrintErr("[AiTeammate][Flow] hybrid-shop-follow-timeout force-resolve exception: " + exForce.Message);
+				}
+			}
+			Callable.From(delegate
+			{
+				try
+				{
+					if (!string.Equals(generation, CurrentRunGeneration(), StringComparison.Ordinal))
+					{
+						GD.Print("[AiTeammate][Hybrid] shop-gate bot-map-follow dropped reason=stale-generation");
+						return;
+					}
+					EnqueueHybridBotMapFollow(mapSync, bots, source, targetVote, tag);
+				}
+				catch (Exception ex2)
+				{
+					GD.PrintErr("[AiTeammate][Hybrid] shop-gate bot-map-follow replay failed: " + ex2.Message);
+				}
+			}).CallDeferred();
+		}
+
 		public static string DestinationKey(object value)
 		{
 			if (value == null)
@@ -3964,6 +4340,751 @@ namespace AiTeammate
 			lock (RewardGateSync)
 			{
 				return RewardBatchActive || (RewardGateActive && !RewardGateBackendCompleted);
+			}
+		}
+
+		/// <summary>
+		/// M2.12: the shop-visit gate is deliberately SEPARATE from IsRewardGateActive() so reward
+		/// batching semantics stay untouched. True while any managed AI bot is still inside the shop
+		/// coroutine or still owns a pending choice.
+		/// </summary>
+		public static bool IsShopVisitGateActive()
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return false;
+				}
+				return IsShopVisitGateActiveFor(false, false, IsExecutingShopBatch, IsExecutingP2AutoShop, IsExecutingP2AutoRemoval, HasAnyPendingManagedBotChoice());
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// PURE shop-visit gate evaluator (offline-testable, no Godot / RunManager access).
+		/// Deliberately independent of IsRewardGateActive() so reward batching is never polluted.
+		/// </summary>
+		public static bool IsShopVisitGateActiveFor(bool observerActive, bool vanillaSingleplayerSilent, bool shopBatch, bool p2AutoShop, bool p2AutoRemoval, bool pendingManagedBotChoice)
+		{
+			if (observerActive || vanillaSingleplayerSilent)
+			{
+				return false;
+			}
+			return shopBatch || p2AutoShop || p2AutoRemoval || pendingManagedBotChoice;
+		}
+
+		public static bool HasAnyPendingManagedBotChoice()
+		{
+			try
+			{
+				IRunState runState = GetRunState();
+				List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState);
+				if (bots.Count == 0)
+				{
+					return false;
+				}
+				if (TurnCoordinator.P2PendingChoiceCount > 0)
+				{
+					return true;
+				}
+				for (int i = 0; i < bots.Count; i++)
+				{
+					if (bots[i] != null && HasPendingP2Choice(bots[i]))
+					{
+						return true;
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] HasAnyPendingManagedBotChoice exception: " + ex.Message);
+			}
+			return false;
+		}
+
+		public static bool IsCurrentRoomMerchant()
+		{
+			try
+			{
+				IRunState runState = GetRunState();
+				return runState != null && runState.CurrentRoom is MerchantRoom;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// M2.12: stable per-visit id for the shop-exit barrier dedupe key (runGen|roomId|shop-exit).
+		/// </summary>
+		public static string GetShopRoomIdForBarrier(IRunState runState)
+		{
+			try
+			{
+				AbstractRoom room = (runState != null) ? runState.CurrentRoom : null;
+				MerchantRoom merchantRoom = room as MerchantRoom;
+				if (merchantRoom == null)
+				{
+					return "no-shop-room";
+				}
+				if (merchantRoom.Id.HasValue)
+				{
+					return merchantRoom.Id.Value.ToString();
+				}
+				return "hash=" + RuntimeHelpers.GetHashCode(merchantRoom).ToString();
+			}
+			catch
+			{
+				return "unknown-room";
+			}
+		}
+
+		/// <summary>
+		/// M2.12: re-arm the shop-exit barrier when a NEW merchant visit starts (run switch / re-entry).
+		/// </summary>
+		public static void ResetShopExitBarrier(string reason)
+		{
+			try
+			{
+				lock (ShopExitBarrierSync)
+				{
+					ShopExitMarkedKeys.Clear();
+					ShopExitBarrierRunGen = CurrentRunGeneration();
+				}
+				GD.Print("[AiTeammate][Shop] shop-exit-barrier-armed reason=" + (reason ?? "unknown"));
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Shop] ResetShopExitBarrier exception: " + ex.Message);
+			}
+		}
+
+		/// <summary>
+		/// M2.12 core: completes MerchantSynchronizer._playersLeaving for EVERY managed AI bot so that
+		/// MerchantRoom.BeforeExit -> WaitForAllPlayersLeaving() can never hang (black screen).
+		/// Local loopback: direct MarkPlayerLeaving (pure local TCS, zero side effects).
+		/// Hybrid room: ExitingMerchantRoomMessage into the virtual-peer pump (host re-broadcasts it to
+		/// remote real clients because ShouldBroadcast == true), plus a host-side MarkPlayerLeaving
+		/// fallback so the host can never deadlock if the pump rejects the packet.
+		/// Strictly synchronous: no await, no lock held across calls.
+		/// </summary>
+		public static void MarkAllManagedBotsLeaving(string reason)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				RunManager manager = RunManager.Instance;
+				if (manager == null)
+				{
+					return;
+				}
+				MerchantSynchronizer synchronizer = manager.MerchantSynchronizer;
+				if (synchronizer == null)
+				{
+					return;
+				}
+				IRunState runState = GetRunState();
+				if (runState == null)
+				{
+					return;
+				}
+				List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState);
+				if (bots.Count == 0)
+				{
+					return;
+				}
+				bool loopback = LocalDuoHost.IsLocalDuoHostActive;
+				bool hybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+				if (!loopback && !hybrid)
+				{
+					return;
+				}
+				string generation = CurrentRunGeneration();
+				string roomId = GetShopRoomIdForBarrier(runState);
+				string baseKey = generation + "|" + roomId + "|shop-exit";
+				for (int i = 0; i < bots.Count; i++)
+				{
+					Player bot = bots[i];
+					if (bot == null || bot.NetId == 0UL)
+					{
+						continue;
+					}
+					if (loopback)
+					{
+						MarkMerchantPlayerLeaving(synchronizer, bot.NetId);
+						GD.Print(string.Format("[AiTeammate][Shop] shop-exit-marked owner=P{0} channel=loopback reason={1}", bot.NetId, reason ?? "unknown"));
+						continue;
+					}
+					if (!ClaimShopExitBarrierKey(baseKey + "|P" + bot.NetId))
+					{
+						continue;
+					}
+					bool pumped = false;
+					try
+					{
+						MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.ExitingMerchantRoomMessage message = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.ExitingMerchantRoomMessage();
+						message.Location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+						// NEVER EnqueueLocationSettledBotMessage here: during BeforeExit IsChangingRooms is
+						// already true, so a location-settled deferral would never flush before the await.
+						pumped = HybridVirtualPeerPump.EnqueueBotMessageToHost(null, bot.NetId, message, "shop-exit");
+					}
+					catch (Exception exPump)
+					{
+						GD.PrintErr(string.Format("[AiTeammate][Shop] shop-exit-pump-failed owner=P{0}: {1}", bot.NetId, exPump.Message));
+					}
+					// Host-side insurance either way: the remote clients learn via the broadcast above,
+					// and the local host must never be the one that keeps waiting if the pump drops it.
+					MarkMerchantPlayerLeaving(synchronizer, bot.NetId);
+					GD.Print(string.Format("[AiTeammate][Shop] shop-exit-marked owner=P{0} channel={1} reason={2}", bot.NetId, pumped ? "hybrid-pump" : "hybrid-local", reason ?? "unknown"));
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Shop] MarkAllManagedBotsLeaving exception: " + ex);
+			}
+		}
+
+		/// <summary>
+		/// M2.12: per-(run, room, bot) idempotency for the shop-exit barrier. Public so offline
+		/// harnesses can prove that a 4-player squad marks all P2/P3/P4 exactly once per visit.
+		/// </summary>
+		public static bool ClaimShopExitBarrierKey(string key)
+		{
+			lock (ShopExitBarrierSync)
+			{
+				string generation = CurrentRunGeneration();
+				if (!string.Equals(ShopExitBarrierRunGen, generation, StringComparison.Ordinal))
+				{
+					ShopExitBarrierRunGen = generation;
+					ShopExitMarkedKeys.Clear();
+				}
+				if (ShopExitMarkedKeys.Contains(key))
+				{
+					return false;
+				}
+				ShopExitMarkedKeys.Add(key);
+				return true;
+			}
+		}
+
+		// =====================================================================================
+		// M2.13 D1 / D5 - rest-site + event exit barriers (all房型 black-screen收口).
+		//
+		// sts2.dll v0.115.0 IL (verified with scratch/probe_m213_il.cs):
+		//   RestSiteRoom.<Exit>d__8.MoveNext
+		//     RunManager.RestSiteSynchronizer.BeforeLocalRestSiteExited()
+		//     NRestSiteRoom.BeforeExitingRoom()
+		//     await RestSiteSynchronizer.AfterAllRestSitesCompleted()   <-- waits EVERY player TCS
+		//     (PlayerRestSite.completionTaskSource is a System.Threading.Tasks.TaskCompletionSource;
+		//      completeness must be read as completionTaskSource.Task.IsCompleted)
+		//   EventRoom.<Exit>d__19.MoveNext
+		//     await RunManager.EventSynchronizer.AwaitPendingOptionTasks()   <-- FIRST await
+		//     <AwaitPendingOptionTasks>d__46: await Task.WhenAll(_pendingOptionTasks);
+		//                                    _pendingOptionTasks.Clear();   (nothing else)
+		// A single bot whose option task never resolves therefore locks the whole room transition.
+		// =====================================================================================
+
+		private static readonly object RestExitBarrierSync = new object();
+		private static readonly HashSet<string> RestExitMarkedKeys = new HashSet<string>();
+		private static string RestExitBarrierRunGen = null;
+		private static FieldInfo _cachedRestSitesField = null;
+		private static FieldInfo _cachedRestPlayerCollField = null;
+		private static FieldInfo _cachedCompletionSourceField = null;
+		private static FieldInfo _cachedPendingEventTasksField = null;
+
+		/// <summary>M2.13 D5: hard cap before the event-room exit fuse force-clears pending tasks.</summary>
+		public const int EventExitFuseMilliseconds = 8000;
+
+		/// <summary>M2.13 D5: post-force-resolve grace so the just-resolved choices can settle.</summary>
+		public const int EventForceResolveGraceMilliseconds = 250;
+
+		/// <summary>
+		/// M2.13 D1: completes every managed bot's rest-site TCS before RestSiteRoom.Exit runs
+		/// BeforeLocalRestSiteExited / AfterAllRestSitesCompleted. Loopback rooms are released
+		/// through the loopback host (a real RestSiteSkippedMessage, exactly like a human "skip"),
+		/// hybrid rooms keep M2.1's RestSiteBeforeLocalExitedPostfix (already every virtual bot).
+		/// Strictly synchronous; never throws into the room transition.
+		/// </summary>
+		public static void EnsureAllManagedBotsRestSiteCompletedOnExit(string reason)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				bool loopback = LocalDuoHost.IsLocalDuoHostActive;
+				bool hybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+				if (!loopback && !hybrid)
+				{
+					return;
+				}
+				IRunState runState = GetRunState();
+				if (runState == null)
+				{
+					return;
+				}
+				List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState);
+				if (bots.Count == 0)
+				{
+					return;
+				}
+				// Converge any residual player choice FIRST so the protocol finishes normally.
+				ResolveAllPendingManagedBotChoices("RestSiteRoom.Exit");
+				object synchronizer = FindRestSiteSynchronizer();
+				if (synchronizer == null)
+				{
+					return;
+				}
+				string generation = CurrentRunGeneration();
+				string roomId = GetRestRoomIdForBarrier(runState);
+				for (int i = 0; i < bots.Count; i++)
+				{
+					Player bot = bots[i];
+					if (bot == null || bot.NetId == 0UL)
+					{
+						continue;
+					}
+					if (!IsManagedBotRestSiteIncomplete(synchronizer, bot))
+					{
+						continue;
+					}
+					if (!loopback)
+					{
+						// Hybrid: the M2.1 postfix on BeforeLocalRestSiteExited already replies
+						// RestSiteSkippedMessage for EVERY registered virtual bot -> observe only.
+						BattleTraceRecorder.SafePrint(string.Format(
+							"[AiTeammate][Rest] rest-exit-barrier-pending owner=P{0} channel=hybrid reason={1}",
+							bot.NetId, reason ?? "unknown"));
+						continue;
+					}
+					if (!ClaimRestExitBarrierKey(generation + "|" + roomId + "|bot=" + bot.NetId))
+					{
+						continue;
+					}
+					bool enqueued = TrySendLoopbackRestSiteSkipped(bot);
+					BattleTraceRecorder.SafePrint(string.Format(
+						"[AiTeammate][Rest] rest-exit-barrier-skip owner=P{0} channel=loopback enqueued={1} reason={2}",
+						bot.NetId, enqueued, reason ?? "unknown"));
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] rest-exit-barrier-failed exception=" + ex);
+			}
+		}
+
+		/// <summary>M2.13 D5: converge every managed bot event/card choice before EventRoom.Exit.</summary>
+		public static void EnsureAllManagedBotsEventChoicesResolvedOnExit(string reason)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				if (!LocalDuoHost.IsLocalDuoHostActive && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+				{
+					return;
+				}
+				IRunState runState = GetRunState();
+				if (runState == null)
+				{
+					return;
+				}
+				if (LocalSquadManager5_209.GetManagedBotPlayers(runState).Count == 0)
+				{
+					return;
+				}
+				ResolveAllPendingManagedBotChoices("EventRoom.Exit");
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] event-exit-resolve-failed exception=" + ex);
+			}
+		}
+
+		/// <summary>M2.13: stable per-visit id for the rest-exit dedupe key (runGen|roomId|bot).</summary>
+		public static string GetRestRoomIdForBarrier(IRunState runState)
+		{
+			try
+			{
+				AbstractRoom room = (runState != null) ? runState.CurrentRoom : null;
+				RestSiteRoom restRoom = room as RestSiteRoom;
+				if (restRoom == null)
+				{
+					return "no-rest-room";
+				}
+				if (restRoom.Id.HasValue)
+				{
+					return restRoom.Id.Value.ToString();
+				}
+				return "hash=" + RuntimeHelpers.GetHashCode(restRoom).ToString();
+			}
+			catch
+			{
+				return "unknown-room";
+			}
+		}
+
+		/// <summary>
+		/// M2.13: per-(run, room, bot) idempotency for the rest-exit barrier. Public so the offline
+		/// harness can prove a 4-player squad releases P2/P3/P4 exactly once per visit.
+		/// </summary>
+		public static bool ClaimRestExitBarrierKey(string key)
+		{
+			lock (RestExitBarrierSync)
+			{
+				string generation = CurrentRunGeneration();
+				if (!string.Equals(RestExitBarrierRunGen, generation, StringComparison.Ordinal))
+				{
+					RestExitBarrierRunGen = generation;
+					RestExitMarkedKeys.Clear();
+				}
+				if (RestExitMarkedKeys.Contains(key))
+				{
+					return false;
+				}
+				RestExitMarkedKeys.Add(key);
+				return true;
+			}
+		}
+
+		/// <summary>
+		/// M2.13 D1: `completionTaskSource.Task.IsCompleted` for one PlayerRestSite. Accepts the raw
+		/// TaskCompletionSource box so the decision is unit-testable without a live run. Unknown /
+		/// unreadable sources fail CLOSED (treated as incomplete = must be released).
+		/// </summary>
+		public static bool IsRestSiteCompletionSourceIncomplete(object completionTaskSource)
+		{
+			if (completionTaskSource == null)
+			{
+				return true;
+			}
+			try
+			{
+				PropertyInfo taskProp = completionTaskSource.GetType().GetProperty(
+					"Task", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				if (taskProp == null)
+				{
+					return true;
+				}
+				Task task = taskProp.GetValue(completionTaskSource, null) as Task;
+				if (task == null)
+				{
+					return true;
+				}
+				return !task.IsCompleted;
+			}
+			catch
+			{
+				return true;
+			}
+		}
+
+		/// <summary>M2.13 D1: does this managed bot still owe the rest site a completion?</summary>
+		public static bool IsManagedBotRestSiteIncomplete(object synchronizer, Player bot)
+		{
+			try
+			{
+				if (synchronizer == null || bot == null)
+				{
+					return false;
+				}
+				object playerRestSite = FindPlayerRestSiteForBot(synchronizer, bot);
+				if (playerRestSite == null)
+				{
+					return false;
+				}
+				return IsRestSiteCompletionSourceIncomplete(ReadPlayerRestSiteCompletionSource(playerRestSite));
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static object FindPlayerRestSiteForBot(object synchronizer, Player bot)
+		{
+			try
+			{
+				Type synchronizerType = synchronizer.GetType();
+				if (_cachedRestSitesField == null)
+				{
+					_cachedRestSitesField = AccessTools.Field(synchronizerType, "_restSites");
+				}
+				if (_cachedRestPlayerCollField == null)
+				{
+					_cachedRestPlayerCollField = AccessTools.Field(synchronizerType, "_playerCollection");
+				}
+				if (_cachedRestSitesField == null || _cachedRestPlayerCollField == null)
+				{
+					return null;
+				}
+				IList restSites = _cachedRestSitesField.GetValue(synchronizer) as IList;
+				IPlayerCollection coll = _cachedRestPlayerCollField.GetValue(synchronizer) as IPlayerCollection;
+				if (restSites == null || coll == null)
+				{
+					return null;
+				}
+				int slot = coll.GetPlayerSlotIndex(bot);
+				if (slot < 0 || slot >= restSites.Count)
+				{
+					return null;
+				}
+				return restSites[slot];
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		private static object ReadPlayerRestSiteCompletionSource(object playerRestSite)
+		{
+			try
+			{
+				if (playerRestSite == null)
+				{
+					return null;
+				}
+				if (_cachedCompletionSourceField == null)
+				{
+					_cachedCompletionSourceField = AccessTools.Field(playerRestSite.GetType(), "completionTaskSource");
+				}
+				return (_cachedCompletionSourceField != null) ? _cachedCompletionSourceField.GetValue(playerRestSite) : null;
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		/// <summary>M2.13 D1: loopback release through the loopback host (flushed synchronously).</summary>
+		private static bool TrySendLoopbackRestSiteSkipped(Player bot)
+		{
+			try
+			{
+				if (bot == null)
+				{
+					return false;
+				}
+				RunLocation location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+				MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.RestSiteSkippedMessage skip =
+					new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.RestSiteSkippedMessage();
+				skip.Location = location;
+				return LocalDuoHost.EnqueueAndFlushLoopbackBotMessage(bot.NetId, skip);
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] rest-exit-barrier-skip-failed owner=P"
+					+ (bot != null ? bot.NetId : 0UL) + " ex=" + ex);
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// M2.13 D5: the `_pendingOptionTasks` list of the event synchronizer (object-typed so an
+		/// offline harness can drive the fuse with a stand-in that owns the same field name).
+		/// </summary>
+		public static IList ReadPendingEventOptionTasks(object synchronizer)
+		{
+			try
+			{
+				if (synchronizer == null)
+				{
+					return null;
+				}
+				if (_cachedPendingEventTasksField == null || _cachedPendingEventTasksField.DeclaringType != synchronizer.GetType())
+				{
+					_cachedPendingEventTasksField = AccessTools.Field(synchronizer.GetType(), "_pendingOptionTasks");
+				}
+				if (_cachedPendingEventTasksField == null)
+				{
+					return null;
+				}
+				return _cachedPendingEventTasksField.GetValue(synchronizer) as IList;
+			}
+			catch
+			{
+				return null;
+			}
+		}
+
+		/// <summary>M2.13 D5: how many of these tasks are still running?</summary>
+		public static int CountIncompleteTasks(IList tasks)
+		{
+			int count = 0;
+			if (tasks == null)
+			{
+				return 0;
+			}
+			for (int i = 0; i < tasks.Count; i++)
+			{
+				Task task = tasks[i] as Task;
+				if (task != null && !task.IsCompleted)
+				{
+					count++;
+				}
+			}
+			return count;
+		}
+
+		private static void ClearPendingEventOptionTasks(object synchronizer)
+		{
+			try
+			{
+				IList pending = ReadPendingEventOptionTasks(synchronizer);
+				if (pending != null)
+				{
+					pending.Clear();
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] event-pending-clear-failed exception=" + ex);
+			}
+		}
+
+		/// <summary>
+		/// M2.13 D5 fuse. Faithful to &lt;AwaitPendingOptionTasks&gt;d__46: await the snapshot, then
+		/// clear the real list. A hung bot option task can never lock EventRoom.Exit forever:
+		/// after `timeoutMs` every managed bot choice is force-resolved and the list is cleared.
+		/// </summary>
+		public static async Task AwaitPendingEventTasksWithFuseAsync(object synchronizer, IList pendingTasks, int timeoutMs)
+		{
+			List<Task> snapshot = new List<Task>();
+			try
+			{
+				if (pendingTasks != null)
+				{
+					for (int i = 0; i < pendingTasks.Count; i++)
+					{
+						Task task = pendingTasks[i] as Task;
+						if (task != null)
+						{
+							snapshot.Add(task);
+						}
+					}
+				}
+			}
+			catch (Exception exSnapshot)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] event-pending-snapshot-failed exception=" + exSnapshot);
+			}
+
+			try
+			{
+				if (snapshot.Count > 0)
+				{
+					int waitMs = timeoutMs > 0 ? timeoutMs : EventExitFuseMilliseconds;
+					Task all = Task.WhenAll(snapshot);
+					Task delay = Task.Delay(waitMs);
+					Task finished = await Task.WhenAny(all, delay).ConfigureAwait(false);
+					if (!object.ReferenceEquals(finished, all))
+					{
+						int remaining = CountIncompleteTasks(snapshot);
+						ResolveAllPendingManagedBotChoices("event-exit-fuse-timeout");
+						BattleTraceRecorder.SafePrint(string.Format(
+							"[AiTeammate][Event] event-pending-task-force-cleared count={0}", remaining));
+						await Task.WhenAny(all, Task.Delay(EventForceResolveGraceMilliseconds)).ConfigureAwait(false);
+						ObserveEventTaskFaults(all);
+					}
+					else
+					{
+						ObserveEventTaskFaults(all);
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] event-pending-fuse-failed exception=" + ex);
+			}
+			finally
+			{
+				ClearPendingEventOptionTasks(synchronizer);
+			}
+		}
+
+		private static void ObserveEventTaskFaults(Task all)
+		{
+			try
+			{
+				if (all == null)
+				{
+					return;
+				}
+				all.ContinueWith(delegate(Task completed)
+				{
+					try
+					{
+						if (completed == null || completed.Exception == null)
+						{
+							return;
+						}
+						BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] event-pending-task-faulted: "
+							+ completed.Exception.GetBaseException().Message);
+					}
+					catch
+					{
+					}
+				}, TaskContinuationOptions.OnlyOnFaulted);
+			}
+			catch
+			{
+			}
+		}
+
+		private static void MarkMerchantPlayerLeaving(MerchantSynchronizer synchronizer, ulong netId)
+		{
+			if (synchronizer == null || netId == 0UL)
+			{
+				return;
+			}
+			try
+			{
+				if (!_merchantMarkPlayerLeavingResolved)
+				{
+					_merchantMarkPlayerLeavingMethod = AccessTools.Method(typeof(MerchantSynchronizer), "MarkPlayerLeaving", new Type[1] { typeof(ulong) });
+					_merchantMarkPlayerLeavingResolved = true;
+				}
+				if (_merchantMarkPlayerLeavingMethod == null)
+				{
+					return;
+				}
+				_merchantMarkPlayerLeavingMethod.Invoke(synchronizer, new object[1] { netId });
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr(string.Format("[AiTeammate][Shop] merchant-mark-leaving-failed owner=P{0}: {1}", netId, ex.Message));
+			}
+		}
+
+		/// <summary>
+		/// M2.12: converge every residual shop/choice state before the room really exits.
+		/// </summary>
+		public static void ForceStopResidualShopPendingChoices(string reason)
+		{
+			try
+			{
+				if (!IsShopVisitGateActive())
+				{
+					return;
+				}
+				GD.Print("[AiTeammate][Shop] shop-exit-residual-stop begin reason=" + (reason ?? "unknown"));
+				ResolveAllPendingManagedBotChoices("shop-exit-stop:" + (reason ?? "unknown"));
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Shop] ForceStopResidualShopPendingChoices exception: " + ex.Message);
 			}
 		}
 
@@ -4081,6 +5202,15 @@ namespace AiTeammate
 			{
 			}
 			return false;
+		}
+
+		/// <summary>
+		/// M2.12 name: the resolver already iterates EVERY managed bot (P2/P3/P4) via
+		/// LocalSquadManager5_209.GetManagedBotPlayers, it was only ever *named* P2.
+		/// </summary>
+		public static bool ResolveAllPendingManagedBotChoices(string reason)
+		{
+			return ResolveAllPendingP2Choices(reason);
 		}
 
 		public static bool ResolveAllPendingP2Choices(string reason)
@@ -4444,6 +5574,19 @@ namespace AiTeammate
 				IRunState runState = GetRunState();
 				if (runState != null && runState.Players != null && runState.Players.Count > 1)
 				{
+					// M2 Hybrid Room safety: NEVER mistake a remote human in Players[1] for a managed AI bot.
+					if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+					{
+						for (int i = 0; i < runState.Players.Count; i++)
+						{
+							Player cand = runState.Players[i];
+							if (cand != null && HybridRoomRoster.IsHybridRealMultiplayerBot(cand.NetId))
+							{
+								return cand;
+							}
+						}
+						return null;
+					}
 					return runState.Players[1];
 				}
 			}
@@ -4459,9 +5602,9 @@ namespace AiTeammate
 			{
 				return false;
 			}
-			if (LocalDuoHost.IsLocalDuoHostActive)
+			if (HybridRoomRoster.HasAnyManagedAiBot())
 			{
-				return LocalSquadManager5_209.IsManagedBotNetId(netId, LocalSquadManager5_209.ResolveActivePartySize(), true, false);
+				return HybridRoomRoster.IsHostManagedBot(netId);
 			}
 			Player player = GetPlayer2();
 			if (player != null && player.NetId == netId)
@@ -4587,6 +5730,48 @@ namespace AiTeammate
 			}
 			DateTime utcNow = DateTime.UtcNow;
 			RelicModel relicModel = null;
+			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+			{
+				try
+				{
+					RunState adRsRel = GetRunState() as RunState;
+					MacroDecisionResult adRel = AlphaDefectMacroEngine.EvaluateRelicChoice(p2, adRsRel, relics, takenIndices, false);
+					if (adRel.Success && adRel.ChosenIndex >= 0 && adRel.ChosenIndex < relics.Count && relics[adRel.ChosenIndex] != null)
+					{
+						relicModel = relics[adRel.ChosenIndex];
+						chosenIndex = adRel.ChosenIndex;
+						pickId = relicModel.Id != null ? relicModel.Id.ToString() : "unknown";
+						source = "alphadefect_onnx";
+						List<string> scoreParts = new List<string>();
+						List<string> traceCands = new List<string>();
+						for (int ri = 0; ri < relics.Count; ri++)
+						{
+							if (relics[ri] != null && relics[ri].Id != null)
+							{
+								traceCands.Add("relic:" + relics[ri].Id.Entry);
+								double lg = (adRel.AllLogits != null && ri < adRel.AllLogits.Length) ? adRel.AllLogits[ri] : 0.0;
+								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", relics[ri].Id.Entry, lg));
+							}
+						}
+						if (scoreParts.Count > 0) scoresStr = string.Join(",", scoreParts.ToArray());
+						Player p1Check = GetPlayer1();
+						if (p2 != null && (p1Check == null || !object.ReferenceEquals(p2, p1Check)))
+						{
+							string textEntry = relicModel.Id != null ? relicModel.Id.Entry : pickId;
+							string adAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adRel, p2);
+							MacroTraceRecorder.RecordDecision("P" + p2.NetId, "relic_choice", traceCands, "relic:" + textEntry, "alphadefect_onnx", adAttr);
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] relic-choice owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, textEntry, adRel.ChosenLogit, adRel.StateValue, adRel.FrameOovCount));
+						}
+						return relicModel;
+					}
+				}
+				catch (Exception exAdRel)
+				{
+					string msg = "[AiTeammate][AlphaDefect] relic evaluate fallback: " + exAdRel.GetType().Name + ": " + exAdRel.Message;
+					HeadlessClimbRuntime.Log(msg);
+					GD.PrintErr(msg);
+				}
+			}
 			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
 			{
 				try
@@ -5025,6 +6210,52 @@ namespace AiTeammate
 					GD.PrintErr(msg);
 				}
 			}
+			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+			{
+				try
+				{
+					MacroDecisionResult adCard = AlphaDefectMacroEngine.EvaluateCardRewardOptions(p2, runState, options, true);
+					if (adCard.Success)
+					{
+						List<string> scoreParts = new List<string>();
+						for (int i = 0; i < options.Count; i++)
+						{
+							if (options[i].Card != null)
+							{
+								double lg = (adCard.AllLogits != null && i < adCard.AllLogits.Length) ? adCard.AllLogits[i] : 0.0;
+								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", options[i].Card.Id.Entry, lg));
+							}
+						}
+						if (adCard.AllLogits != null && adCard.AllLogits.Length > options.Count)
+						{
+							scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "SKIP:{0:F3}", adCard.AllLogits[options.Count]));
+						}
+						scoresStr = string.Join(",", scoreParts.ToArray());
+						source = "alphadefect_onnx";
+						if (adCard.IsSkip)
+						{
+							chosenCard = null;
+							chosenId = "SKIP";
+							chosenIndex = -1;
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-skip owner=P{0} logit={1:F4} val={2:F4} oov={3}", p2.NetId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
+						}
+						else
+						{
+							chosenIndex = (adCard.ChosenIndex >= 0 && adCard.ChosenIndex < options.Count) ? adCard.ChosenIndex : 0;
+							chosenCard = options[chosenIndex].Card;
+							chosenId = chosenCard != null ? chosenCard.Id.ToString() : ("fallback-" + chosenIndex);
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-pick owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, chosenId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
+						}
+						return;
+					}
+				}
+				catch (Exception exAdCard)
+				{
+					string msg = "[AiTeammate][AlphaDefect] card-reward evaluate fallback: " + exAdCard.GetType().Name + ": " + exAdCard.Message;
+					HeadlessClimbRuntime.Log(msg);
+					GD.PrintErr(msg);
+				}
+			}
 			DateTime utcNow = DateTime.UtcNow;
 			coreError = "strategist-retired";
 			int num3 = ((p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : (-1));
@@ -5157,6 +6388,64 @@ namespace AiTeammate
 				for (int i = 0; i < buttons.Count; i++)
 				{
 					list.Add((buttons[i] != null) ? buttons[i].Option : null);
+				}
+				if (AlphaDefectMacroEngine.IsActiveForPlayer(p2) && (isAncient || AlphaDefectSessionManager.IsEventCanaryEnabled()))
+				{
+					try
+					{
+						EventModel adEvModel = obj as EventModel;
+						List<EventOption> adOpts = new List<EventOption>(buttons.Count);
+						List<int> adValid = new List<int>();
+						for (int bi = 0; bi < buttons.Count; bi++)
+						{
+							EventOption eo = buttons[bi] != null ? buttons[bi].Option : null;
+							adOpts.Add(eo);
+							if (eo != null && !eo.IsLocked) adValid.Add(bi);
+						}
+						MacroDecisionResult adAnc = isAncient
+							? AlphaDefectMacroEngine.EvaluateAncientEventRelic(p2, GetRunState() as RunState, adEvModel, adOpts, adValid)
+							: AlphaDefectMacroEngine.EvaluateEvent(p2, GetRunState() as RunState, adEvModel, adOpts);
+						if (adAnc.Success && adAnc.ChosenIndex >= 0 && adAnc.ChosenIndex < buttons.Count && buttons[adAnc.ChosenIndex] != null
+							&& (adOpts[adAnc.ChosenIndex] == null || adOpts[adAnc.ChosenIndex].WillKillPlayer == null || !adOpts[adAnc.ChosenIndex].WillKillPlayer(p2)))
+						{
+							chosenButton = buttons[adAnc.ChosenIndex];
+							pickId = adAnc.ChosenLabel ?? ("opt-" + adAnc.ChosenIndex);
+							source = "alphadefect_onnx";
+							EventOption chosenEo = adOpts[adAnc.ChosenIndex];
+							if (isAncient && chosenEo != null && chosenEo.Relic != null && chosenEo.Relic.Id != null)
+							{
+								List<string> relCands = new List<string>();
+								for (int ri = 0; ri < adOpts.Count; ri++)
+								{
+									if (adOpts[ri] != null && adOpts[ri].Relic != null && adOpts[ri].Relic.Id != null)
+									{
+										relCands.Add("relic:" + adOpts[ri].Relic.Id.Entry);
+									}
+								}
+								MacroTraceRecorder.RecordDecision("P" + p2.NetId, "relic_choice", relCands, "relic:" + chosenEo.Relic.Id.Entry, "alphadefect_onnx", AlphaDefectMacroEngine.BuildAttributionFieldsJson(adAnc, p2));
+							}
+							else if (!isAncient)
+							{
+								List<string> evCands = new List<string>();
+								for (int ei = 0; ei < adOpts.Count; ei++)
+								{
+									if (adOpts[ei] != null) evCands.Add(adOpts[ei].TextKey ?? ("opt_" + ei));
+								}
+								MacroTraceRecorder.RecordDecision("P" + p2.NetId, "event_choice", evCands, pickId, "alphadefect_onnx", AlphaDefectMacroEngine.BuildAttributionFieldsJson(adAnc, p2));
+							}
+							return;
+						}
+						else if (!adAnc.Success && !string.IsNullOrEmpty(adAnc.FallbackReason))
+						{
+							HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-event fallback reason=" + adAnc.FallbackReason);
+						}
+					}
+					catch (Exception exAdAnc)
+					{
+						string msg = "[AiTeammate][AlphaDefect] event evaluate fallback: " + exAdAnc.GetType().Name + ": " + exAdAnc.Message;
+						HeadlessClimbRuntime.Log(msg);
+						GD.PrintErr(msg);
+					}
 				}
 				if (AlphaDefectMacroEngine.IsActiveForPlayer(p2) && (isAncient || AlphaDefectSessionManager.IsEventCanaryEnabled()))
 				{
@@ -5971,6 +7260,22 @@ namespace AiTeammate
 			}
 			if (room is MerchantRoom)
 			{
+				// In real multiplayer / synced merchant rooms, reuse MerchantSynchronizer's synced inventory
+				// so MerchantEntry.Id matches every remote client before falling back to local generation.
+				try
+				{
+					if (RunManager.Instance != null && RunManager.Instance.MerchantSynchronizer != null)
+					{
+						MerchantInventory syncedInv = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(p2);
+						if (syncedInv != null)
+						{
+							return syncedInv;
+						}
+					}
+				}
+				catch
+				{
+				}
 				string text = CurrentRunGeneration() + "|room=" + (roomId ?? "0") + "|p" + p2.NetId;
 				MerchantInventory value;
 				if (_cachedBotShopInventories.TryGetValue(text, out value) && value != null)
@@ -6018,6 +7323,8 @@ namespace AiTeammate
 				try
 				{
 					bool adCompletedLoop = false;
+					HashSet<object> attemptedEntries = new HashSet<object>();
+					bool removalAttempted = false;
 					for (int adStep = 0; adStep < 8; adStep++)
 					{
 						if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
@@ -6040,7 +7347,23 @@ namespace AiTeammate
 							break;
 						}
 						AlphaDefectMacroObs.ShopOfferItem picked = adOffers[adShop.ChosenIndex];
-						if (picked == null || picked.EntryObject == null || !(await InvokePurchaseAsync(picked.EntryObject, merchantInventory)))
+						if (picked == null || picked.EntryObject == null)
+						{
+							adCompletedLoop = true;
+							break;
+						}
+						if (attemptedEntries.Contains(picked.EntryObject) || (picked.EntryObject is MerchantCardRemovalEntry && removalAttempted))
+						{
+							BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Shop] Skipping duplicate AlphaDefect shop entry={0} removalAttempted={1}", picked.Label, removalAttempted));
+							adCompletedLoop = true;
+							break;
+						}
+						attemptedEntries.Add(picked.EntryObject);
+						if (picked.EntryObject is MerchantCardRemovalEntry)
+						{
+							removalAttempted = true;
+						}
+						if (!(await InvokePurchaseAsync(picked.EntryObject, merchantInventory)))
 						{
 							adCompletedLoop = true;
 							break;
@@ -6162,6 +7485,16 @@ namespace AiTeammate
 				double[] p2CardTotals = DeckSynergyEvaluator.ScoreCardScreenCandidates(
 					p2ShopCardModels, p2, runState, true,
 					out p2CardStatics, out p2CardCentered, out p2CardDs, out p2CardCa);
+				if (ModAdaptiveLedger.Enabled && p2CardTotals != null)
+				{
+					for (int ci = 0; ci < p2ShopCardModels.Count && ci < p2CardTotals.Length; ci++)
+					{
+						if (ModTextSemanticScorer.IsThirdPartyModEntity(p2ShopCardModels[ci]))
+						{
+							p2CardTotals[ci] += ModAdaptiveLedger.ScoreModCard(p2ShopCardModels[ci]);
+						}
+					}
+				}
 				string chosenShopAttrExtra = null;
 				double p2ShopCardMin = DeckSynergyEvaluator.ShopCardMinThreshold();
 				for (int ci = 0; ci < p2ShopCardEntries.Count; ci++)
@@ -6694,8 +8027,8 @@ namespace AiTeammate
 						Task winB = await Task.WhenAny(tb, Task.Delay(5000));
 						if (winB != tb)
 						{
-							BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (TryPurchaseEntryAsync Task<bool>)");
 							ObserveUnawaitedTask(tb);
+							ForceResolveShopPurchaseTimeout(inventory, "TryPurchaseEntryAsync-Task<bool>");
 							return false;
 						}
 						return await tb;
@@ -6707,8 +8040,8 @@ namespace AiTeammate
 						Task winV = await Task.WhenAny(t, Task.Delay(5000));
 						if (winV != t)
 						{
-							BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (TryPurchaseEntryAsync Task)");
 							ObserveUnawaitedTask(t);
+							ForceResolveShopPurchaseTimeout(inventory, "TryPurchaseEntryAsync-Task");
 							return false;
 						}
 						await t;
@@ -6726,8 +8059,8 @@ namespace AiTeammate
 				Task winD = await Task.WhenAny(directTask, Task.Delay(5000));
 				if (winD != directTask)
 				{
-					BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (OnTryPurchaseUnsynchronized)");
 					ObserveUnawaitedTask(directTask);
+					ForceResolveShopPurchaseTimeout(inventory, "OnTryPurchaseUnsynchronized");
 					return false;
 				}
 				return await directTask;
@@ -6780,21 +8113,129 @@ namespace AiTeammate
 				{
 					try
 					{
+						// M2.12: previously a dead assignment -> the abandoned purchase task's exception was
+						// swallowed silently. Print it for real so a stuck CardSelectCmd is diagnosable.
 						if (completed != null && completed.IsFaulted && completed.Exception != null)
 						{
-							Exception ex = completed.Exception;
+							// Runs on the completing thread (ExecuteSynchronously), so never touch Godot
+							// directly here: SafePrintErr falls back to Console when the engine is not ready.
+							BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] abandoned-task-faulted: " + completed.Exception.ToString());
 						}
 					}
 					catch { }
 				}, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
 			}
-			catch { }
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] abandoned-task-observe-failed: " + ex.Message);
+			}
+		}
+
+		/// <summary>
+		/// M2.12 T2.1: a 5s purchase timeout must never "abandon and forget". Converge every managed
+		/// bot's pending choice and, if MerchantInventory._purchaseInFlight is still latched by the
+		/// abandoned task, release it so later purchases in this shop are not dead-locked forever.
+		/// Reached from an await resume point, so it never touches Godot on the calling thread: all
+		/// live-state work is marshalled to the main thread with CallDeferred.
+		/// </summary>
+		private static void ForceResolveShopPurchaseTimeout(object inventory, string source)
+		{
+			try
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout -> forced-resolve source=" + (source ?? "unknown"));
+				if (!LocalDuoHost.IsGodotNativeLoaded())
+				{
+					// Offline harness / probe process: there is no live shop state to converge.
+					return;
+				}
+				object inventoryRef = inventory;
+				Callable.From(delegate
+				{
+					try
+					{
+						ResolveAllPendingManagedBotChoices("shop-purchase-timeout");
+						ReleaseMerchantPurchaseInFlight(inventoryRef);
+					}
+					catch (Exception ex)
+					{
+						BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout forced-resolve exception: " + ex.Message);
+					}
+				}).CallDeferred();
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout schedule failed: " + ex.Message);
+			}
+		}
+
+		public static bool ReleaseMerchantPurchaseInFlight(object inventory)
+		{
+			MerchantInventory merchantInventory = inventory as MerchantInventory;
+			if (merchantInventory == null)
+			{
+				return false;
+			}
+			try
+			{
+				FieldInfo field = AccessTools.Field(typeof(MerchantInventory), "_purchaseInFlight");
+				if (field == null)
+				{
+					return false;
+				}
+				object raw = field.GetValue(merchantInventory);
+				bool inFlight = raw is bool && (bool)raw;
+				if (!inFlight)
+				{
+					return false;
+				}
+				MethodInfo endPurchase = AccessTools.Method(typeof(MerchantInventory), "EndPurchase", new Type[0]);
+				if (endPurchase != null)
+				{
+					endPurchase.Invoke(merchantInventory, null);
+				}
+				else
+				{
+					field.SetValue(merchantInventory, false);
+				}
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-inflight-released (abandoned task left it latched)");
+				return true;
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-inflight-release exception: " + ex.Message);
+				return false;
+			}
 		}
 
 		public static async Task<bool> InvokePurchaseAsync(object e, object inv, bool wrapper = true)
 		{
 			try
 			{
+				// M2 Hybrid Room: route bot shop purchases via MerchantEntryPurchasedMessage -> OnPacketReceived
+				// so remote real clients synchronize stock, gold, and any follow-up card removal choices.
+				MerchantEntry me = e as MerchantEntry;
+				if (me != null && me.Player != null && HybridRoomRoster.IsHybridRealMultiplayerBot(me.Player.NetId) && me.Id.HasValue)
+				{
+					NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
+					if (hostSvc != null && hostSvc.IsConnected)
+					{
+						if (!me.IsStocked || !me.EnoughGold) return false;
+						var msg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.MerchantEntryPurchasedMessage();
+						msg.Location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+						msg.id = me.Id.Value;
+						if (HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, me.Player.NetId, msg, "ShopPurchase"))
+						{
+							for (int w = 0; w < 120; w++)
+							{
+								await Task.Delay(25);
+								MerchantCardRemovalEntry remEntry = me as MerchantCardRemovalEntry;
+								if (!me.IsStocked || (remEntry != null && remEntry.Used)) return true;
+							}
+							MerchantCardRemovalEntry remEntryFinal = me as MerchantCardRemovalEntry;
+							return !me.IsStocked || (remEntryFinal != null && remEntryFinal.Used);
+						}
+					}
+				}
 				bool found;
 				object obj = InvokePurchaseRaw(e, inv, wrapper, out found);
 				if (!found) return false;
@@ -6806,8 +8247,8 @@ namespace AiTeammate
 					Task winner = await Task.WhenAny(taskBool, Task.Delay(5000));
 					if (winner != taskBool)
 					{
-						BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (Task<bool>, 5000ms)");
 						ObserveUnawaitedTask(taskBool);
+						ForceResolveShopPurchaseTimeout(inv, "InvokePurchaseAsync-Task<bool>");
 						return false;
 					}
 					return await taskBool;
@@ -6820,8 +8261,8 @@ namespace AiTeammate
 					Task winnerVoid = await Task.WhenAny(taskVoid, Task.Delay(5000));
 					if (winnerVoid != taskVoid)
 					{
-						BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] shop-purchase-timeout (Task, 5000ms)");
 						ObserveUnawaitedTask(taskVoid);
+						ForceResolveShopPurchaseTimeout(inv, "InvokePurchaseAsync-Task");
 						return false;
 					}
 					await taskVoid;
@@ -6842,6 +8283,12 @@ namespace AiTeammate
 		{
 			try
 			{
+				MerchantEntry hybridMe = e as MerchantEntry;
+				if (hybridMe != null && hybridMe.Player != null && HybridRoomRoster.IsHybridRealMultiplayerBot(hybridMe.Player.NetId))
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] Blocked sync InvokePurchase for hybrid bot (must use InvokePurchaseAsync)");
+					return false;
+				}
 				bool found;
 				object obj = InvokePurchaseRaw(e, inv, wrapper, out found);
 				if (!found) return false;
@@ -7631,6 +9078,284 @@ namespace AiTeammate
 			}
 		}
 
+		/// <summary>
+		/// #5.297 Task 2 (pure, unit-tested): a semantic mismatch is only worth a retry when the
+		/// option we selected is missing/disabled or carries no usable semantic. Otherwise the
+		/// validator adopts the option's own canonical semantic and submits in the same iteration.
+		/// </summary>
+		public static bool ShouldAdoptRestSemanticOnMismatch(bool optionPresent, bool optionEnabled, string actualSemantic)
+		{
+			if (!optionPresent || !optionEnabled)
+			{
+				return false;
+			}
+			if (string.IsNullOrEmpty(actualSemantic))
+			{
+				return false;
+			}
+			return !string.Equals(actualSemantic, "unknown", StringComparison.OrdinalIgnoreCase);
+		}
+
+		/// <summary>
+		/// #5.297 Task 3 (pure, unit-tested): graded last-resort order for a bot campfire pick that
+		/// already exhausted its normal attempts. Smith first (#5.274 anti white-sleep), then Heal,
+		/// then an explicit room skip - a bot must never be parked on "manual selection".
+		/// </summary>
+		public static string SelectRestChoiceEmergencyPlan(bool smithAvailable, bool healAvailable)
+		{
+			if (smithAvailable)
+			{
+				return "smith";
+			}
+			if (healAvailable)
+			{
+				return "heal";
+			}
+			return "skip";
+		}
+
+		/// <summary>#5.297: IsEnabled probe that treats a missing property as "enabled" (vanilla contract).</summary>
+		public static bool RestOptionEnabledCompat(object option)
+		{
+			if (option == null)
+			{
+				return false;
+			}
+			try
+			{
+				PropertyInfo propertyInfo = AccessTools.Property(option.GetType(), "IsEnabled");
+				if (propertyInfo == null)
+				{
+					return true;
+				}
+				object value = propertyInfo.GetValue(option, null);
+				if (value is bool)
+				{
+					return (bool)value;
+				}
+				return true;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		private static int FindEnabledRestOptionIndexByKind(IList options, string kind)
+		{
+			if (options == null || string.IsNullOrEmpty(kind))
+			{
+				return -1;
+			}
+			for (int i = 0; i < options.Count; i++)
+			{
+				object option = options[i];
+				if (option == null || !RestOptionEnabledCompat(option))
+				{
+					continue;
+				}
+				if (string.Equals(GetRestOptionSemantic(option), kind, StringComparison.OrdinalIgnoreCase))
+				{
+					return i;
+				}
+			}
+			return -1;
+		}
+
+		/// <summary>
+		/// #5.297 Task 3: submit a single campfire option for a bot outside the normal retry loop.
+		/// Hybrid real-multiplayer rooms go through HybridVirtualPeerPump; local loopback rooms go
+		/// through the same pump bound to the loopback NetHostGameService.
+		/// </summary>
+		private static bool TryForceSubmitRestOption(object synchronizer, Player p2, IList options, int optionIndex, string semantic, string siteKey, string choiceId)
+		{
+			if (p2 == null || options == null)
+			{
+				return false;
+			}
+			if (optionIndex < 0 || optionIndex >= options.Count)
+			{
+				return false;
+			}
+			object option = options[optionIndex];
+			if (option == null || !RestOptionEnabledCompat(option))
+			{
+				return false;
+			}
+			string optionType = option.GetType().Name;
+			try
+			{
+				if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
+				{
+					NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
+					if (hostSvc != null && hostSvc.IsConnected)
+					{
+						var optMsg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexChosenMessage();
+						optMsg.type = MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexType.RestSite;
+						optMsg.optionIndex = (uint)optionIndex;
+						optMsg.location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+						bool enqueued = HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(hostSvc, p2.NetId, optMsg, delegate(RunLocation settledLoc)
+						{
+							optMsg.location = settledLoc;
+							return optMsg;
+						}, "RestSiteOptionChosenEmergency");
+						if (enqueued)
+						{
+							LastResolvedRestSiteKey = siteKey;
+							ResolvedRestSiteKeys.Add(siteKey);
+							GD.Print(string.Format("[AiTeammate][Flow] rest-bot-emergency-pick player=P{0} semantic={1} idx={2} option_type={3} lane=hybrid choice_id={4}", p2.NetId, semantic, optionIndex, optionType, choiceId));
+							return true;
+						}
+					}
+				}
+				MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "ChooseOption", new Type[2]
+				{
+					typeof(Player),
+					typeof(int)
+				});
+				if (methodInfo == null)
+				{
+					return false;
+				}
+				ulong? netId = LocalContext.NetId;
+				try
+				{
+					if (!ObserverMode.IsObserverOnlyActive())
+					{
+						LocalContext.NetId = p2.NetId;
+					}
+					object result = methodInfo.Invoke(synchronizer, new object[2] { p2, optionIndex });
+					Task task = result as Task;
+					bool aiDriven = !ObserverMode.IsObserverOnlyActive();
+					object restSite = FindRestSiteForOption(synchronizer, option);
+					if (task != null)
+					{
+						TaskHelper.RunSafely(task);
+						TaskHelper.RunSafely(ObserveRestSiteChoiceAsync(task, restSite, siteKey, aiDriven));
+						TaskHelper.RunSafely(RescueRestSiteChoiceAsync(task, restSite, siteKey, aiDriven, 15000));
+					}
+					LastResolvedRestSiteKey = siteKey;
+					ResolvedRestSiteKeys.Add(siteKey);
+					GD.Print(string.Format("[AiTeammate][Flow] rest-bot-emergency-pick player=P{0} semantic={1} idx={2} option_type={3} lane=local choice_id={4}", p2.NetId, semantic, optionIndex, optionType, choiceId));
+					return true;
+				}
+				finally
+				{
+					if (!ObserverMode.IsObserverOnlyActive())
+					{
+						LocalContext.NetId = netId;
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] rest-bot-emergency-pick-failed player=P" + p2.NetId + " ex=" + ex);
+				return false;
+			}
+		}
+
+		/// <summary>#5.297 Task 3 fallback 3: release the bot campfire through RestSiteSkippedMessage.</summary>
+		private static bool TryRestBotEmergencySkip(Player p2)
+		{
+			if (p2 == null)
+			{
+				return false;
+			}
+			try
+			{
+				RunLocation loc = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+				var skipMsg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.RestSiteSkippedMessage();
+				skipMsg.Location = loc;
+				bool enqueued;
+				if (LocalDuoHost.IsLocalDuoHostActive)
+				{
+					// #5.297 lane B: loopback rooms never flush the hybrid virtual-peer pump
+					// (HasHybridRealMultiplayerBots is false while IsLocalDuoHostActive), so the
+					// skip must egress through the loopback host and be drained immediately.
+					enqueued = LocalDuoHost.EnqueueAndFlushLoopbackBotMessage(p2.NetId, skipMsg);
+				}
+				else
+				{
+					enqueued = HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(null, p2.NetId, skipMsg, delegate(RunLocation settledLoc)
+					{
+						var refreshed = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.RestSiteSkippedMessage();
+						refreshed.Location = settledLoc;
+						return refreshed;
+					}, "restsite-skip-emergency");
+					if (!enqueued)
+					{
+						enqueued = HybridVirtualPeerPump.EnqueueBotMessageToHost(null, p2.NetId, skipMsg, "restsite-skip-emergency");
+					}
+				}
+				if (enqueued)
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] rest-bot-emergency-skip player=P{0}", p2.NetId));
+				}
+				return enqueued;
+			}
+			catch (Exception ex)
+			{
+				GD.PrintErr("[AiTeammate][Flow] rest-bot-emergency-skip-failed player=P" + p2.NetId + " ex=" + ex);
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// #5.297 Task 3: returns true when the bot campfire was released by a safe fallback
+		/// (enabled smith -> enabled heal -> RestSiteSkippedMessage). Never leaves the run awaiting
+		/// a manual click that no human can perform.
+		/// When the caller already resolved a policy-filtered candidate pool (smith=num7, heal=num6)
+		/// those indices are authoritative; otherwise the pool is rescanned by semantic + IsEnabled.
+		/// </summary>
+		private static bool TryResolveRestBotEmergency(object synchronizer, Player p2, IList options, string siteKey, string choiceId, int preferredSmith, int preferredHeal, bool poolPolicyFiltered)
+		{
+			if (p2 == null || options == null || !LocalSquadManager5_209.IsAiBot(p2))
+			{
+				return false;
+			}
+			int smithIdx = -1;
+			int healIdx = -1;
+			if (poolPolicyFiltered)
+			{
+				if (preferredSmith >= 0 && preferredSmith < options.Count && RestOptionEnabledCompat(options[preferredSmith]))
+				{
+					smithIdx = preferredSmith;
+				}
+				if (preferredHeal >= 0 && preferredHeal < options.Count && RestOptionEnabledCompat(options[preferredHeal]))
+				{
+					healIdx = preferredHeal;
+				}
+			}
+			else
+			{
+				smithIdx = FindEnabledRestOptionIndexByKind(options, "smith");
+				healIdx = FindEnabledRestOptionIndexByKind(options, "heal");
+			}
+			string plan = SelectRestChoiceEmergencyPlan(smithIdx >= 0, healIdx >= 0);
+			GD.PrintErr(string.Format("[AiTeammate][Flow] rest-bot-failover player=P{0} plan={1} smith_idx={2} heal_idx={3} choice_id={4}", p2.NetId, plan, smithIdx, healIdx, choiceId));
+			if (smithIdx >= 0 && TryForceSubmitRestOption(synchronizer, p2, options, smithIdx, "smith", siteKey, choiceId))
+			{
+				return true;
+			}
+			if (healIdx >= 0 && TryForceSubmitRestOption(synchronizer, p2, options, healIdx, "heal", siteKey, choiceId))
+			{
+				return true;
+			}
+			// #5.297: mark the site resolved BEFORE dispatching the skip. The local-loopback lane
+			// drains synchronously, so RestSiteSynchronizer may re-enter this resolver within the
+			// same frame; marking first makes the re-entry a no-op instead of a duplicate skip.
+			string previousLastKey = LastResolvedRestSiteKey;
+			LastResolvedRestSiteKey = siteKey;
+			ResolvedRestSiteKeys.Add(siteKey);
+			if (!TryRestBotEmergencySkip(p2))
+			{
+				ResolvedRestSiteKeys.Remove(siteKey);
+				LastResolvedRestSiteKey = previousLastKey;
+				return false;
+			}
+			return true;
+		}
+
 		public static bool ResolveP2RestSite(object synchronizer, Player p2)
 		{
 			try
@@ -7726,6 +9451,12 @@ namespace AiTeammate
 				if (!AutopilotFuse.TryBeginOffer("rest", fingerprint))
 				{
 					GD.Print("[AiTeammate][Flow] rest circuit-open: fail-open to manual selection");
+					// #5.297 Task 3: the fuse is session-permanent, so every later campfire for this
+					// bot would otherwise reach the same dead end. Bots get the graded fallback here too.
+					if (TryResolveRestBotEmergency(synchronizer, p2, list2, text2, string.Format("rest-circuit-open:{0}:{1}", num, p2.NetId), -1, -1, false))
+					{
+						return true;
+					}
 					return false;
 				}
 				GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=rest owner=P{0} hp={1}/{2} ratio={3:F2} action={4} options={5}", p2.NetId, num4, num3, num5, text3, list2.Count));
@@ -7858,7 +9589,17 @@ namespace AiTeammate
 						if (adRest.Success && adRest.ChosenIndex >= 0 && adRest.ChosenIndex < list2.Count)
 						{
 							num10 = adRest.ChosenIndex;
-							text4 = adRestKind ?? GetRestOptionSemantic(list2[num10]);
+							// Directive #5.297 Task 1: ONE canonical semantic source for the campfire pick.
+							// AlphaDefect.ClassifyRestOptionKind returns the raw OptionId for third-party
+							// options (e.g. "soulfysh_hatch") while the validation path normalises by type
+							// name ("hatch"); comparing the two dialects produced a deterministic
+							// semantic-mismatch -> TripCircuit -> permanent black screen on the next room.
+							// The submitted semantic is now always derived from the option object itself.
+							text4 = GetRestOptionSemantic(list2[num10]);
+							if (!string.IsNullOrEmpty(adRestKind) && !string.Equals(adRestKind, text4, StringComparison.OrdinalIgnoreCase))
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] rest-ad-semantic-normalized player=P{0} raw={1} canonical={2} idx={3}", p2.NetId, adRestKind, text4, num10));
+							}
 							text5 = "alphadefect_onnx:" + text4;
 							text6 = "alphadefect_onnx";
 						}
@@ -8107,25 +9848,39 @@ namespace AiTeammate
 					if (restOptionSemantic2 != text4)
 					{
 						GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-validation-failed player={0} semantic_choice={1} local_index={2} option_type={3} option_count={4} choice_id={5} reason=semantic-mismatch(actual={6})", p2.NetId, text4, num10, text12, list2.Count, text11, restOptionSemantic2));
-						if (k != 0)
+						// Directive #5.297 Task 2: never burn the (2-attempt) budget by jumping back to a
+						// block that can rewrite text4. If the option we are about to submit is present and
+						// usable and carries a real semantic, adopt that semantic in THIS iteration and
+						// submit; the smith<->heal retry below stays as the invalid/unavailable fallback.
+						bool adoptActualSemantic = ShouldAdoptRestSemanticOnMismatch(obj8 != null, RestOptionEnabledCompat(obj8), restOptionSemantic2);
+						if (adoptActualSemantic)
 						{
+							GD.Print(string.Format("[AiTeammate][Flow] rest-choice-semantic-adopted player={0} declared={1} adopted={2} local_index={3} option_type={4} choice_id={5}", p2.NetId, text4, restOptionSemantic2, num10, text12, text11));
+							text5 = (text5 == null) ? "rest+semantic-adopt" : (text5 + "+semantic-adopt");
+							text4 = restOptionSemantic2;
+						}
+						else
+						{
+							if (k != 0)
+							{
+								break;
+							}
+							if (text4 == "smith" && num6 >= 0)
+							{
+								num10 = num6;
+								text4 = "heal";
+								text5 = "fallback-to-heal";
+								continue;
+							}
+							if (text4 == "heal" && num7 >= 0 && flag2)
+							{
+								num10 = num7;
+								text4 = "smith";
+								text5 = "fallback-to-smith";
+								continue;
+							}
 							break;
 						}
-						if (text4 == "smith" && num6 >= 0)
-						{
-							num10 = num6;
-							text4 = "heal";
-							text5 = "fallback-to-heal";
-							continue;
-						}
-						if (text4 == "heal" && num7 >= 0 && flag2)
-						{
-							num10 = num7;
-							text4 = "smith";
-							text5 = "fallback-to-smith";
-							continue;
-						}
-						break;
 					}
 					if (obj8 == null)
 					{
@@ -8139,6 +9894,28 @@ namespace AiTeammate
 						if (player3 != null && player3.NetId != p2.NetId)
 						{
 							GD.PrintErr(string.Format("[AiTeammate][Flow] p2-rest-choice-validation-failed player={0} semantic_choice={1} local_index={2} option_type={3} option_count={4} choice_id={5} reason=owner-mismatch(optOwner={6})", p2.NetId, text4, num10, text12, list2.Count, text11, player3.NetId));
+							break;
+						}
+					}
+					if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
+					{
+						NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
+						if (hostSvc != null && hostSvc.IsConnected)
+						{
+							var optMsg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexChosenMessage();
+							optMsg.type = MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexType.RestSite;
+							optMsg.optionIndex = (uint)num10;
+							optMsg.location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+							HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(hostSvc, p2.NetId, optMsg, delegate(RunLocation settledLoc)
+							{
+								optMsg.location = settledLoc;
+								return optMsg;
+							}, "RestSiteOptionChosen");
+							flag6 = true;
+							AutopilotFuse.MarkResolved("rest", fingerprint);
+							LastResolvedRestSiteKey = text2;
+							ResolvedRestSiteKeys.Add(text2);
+							GD.Print(string.Format("[AiTeammate][Hybrid] Bot P{0} routed RestSite OptionIndexChosenMessage idx={1} sem={2}", p2.NetId, num10, text4));
 							break;
 						}
 					}
@@ -8219,6 +9996,19 @@ namespace AiTeammate
 						}
 					}
 					break;
+				}
+				if (!flag6)
+				{
+					GD.PrintErr(string.Format("[AiTeammate][Flow] rest-choice-failed player={0} semantic_choice={1} choice_id={2} attempts_budget_exhausted=true", p2.NetId, text4, text11));
+					// Directive #5.297 Task 3: an AI bot has nobody to click "manual selection". Tripping
+					// the fuse here leaves MoveToMapCoordAction awaiting forever (permanent black screen),
+					// so grade the safe fallbacks first and only trip when every graduation failed.
+					if (TryResolveRestBotEmergency(synchronizer, p2, list2, text2, text11, num7, num6, true))
+					{
+						text6 = "bot-emergency-fallback";
+						flag6 = true;
+						AutopilotFuse.MarkResolved("rest", fingerprint);
+					}
 				}
 				if (!flag6)
 				{
@@ -9311,6 +11101,25 @@ namespace AiTeammate
 				{
 				}
 				GD.Print(string.Format("[AiTeammate][Event] event-choice-wait-backend key={0}", text3));
+				if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
+				{
+					NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
+					if (hostSvc != null && hostSvc.IsConnected)
+					{
+						var evMsg = new MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexChosenMessage();
+						evMsg.type = MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexType.Event;
+						evMsg.optionIndex = (uint)num4;
+						evMsg.location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+						HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(hostSvc, p2.NetId, evMsg, delegate(RunLocation settledLoc)
+						{
+							evMsg.location = settledLoc;
+							return evMsg;
+						}, "EventOptionChosen");
+						P2EventSubmitInProgress = false;
+						GD.Print(string.Format("[AiTeammate][Hybrid] Bot P{0} routed Event OptionIndexChosenMessage idx={1}", p2.NetId, num4));
+						return true;
+					}
+				}
 				int p2PendingOptionTaskCount = GetP2PendingOptionTaskCount(synchronizer);
 				try
 				{
@@ -9961,6 +11770,70 @@ namespace AiTeammate
 			}
 		}
 
+		public struct EndTurnNetIdGuardState
+		{
+			public bool Swapped;
+			public ulong? PrevNetId;
+		}
+
+		public static class EndTurnButtonPlayerEventGuardPatch
+		{
+			private static ulong ResolveHostNetId()
+			{
+				try
+				{
+					if (RunManager.Instance != null && RunManager.Instance.NetService != null)
+					{
+						return RunManager.Instance.NetService.NetId;
+					}
+				}
+				catch { }
+				return 0UL;
+			}
+
+			public static bool Prefix(Player player, out EndTurnNetIdGuardState __state)
+			{
+				__state = default(EndTurnNetIdGuardState);
+				if (ObserverMode.IsObserverOnlyActive()) return true;
+				if (player == null || !TurnCoordinator.IsManagedBotNetId(player.NetId)) return true;
+
+				ulong hostNetId = ResolveHostNetId();
+				if (hostNetId == 0UL || TurnCoordinator.IsManagedBotNetId(hostNetId)) return true;
+
+				if (!LocalContext.NetId.HasValue || LocalContext.NetId.Value != hostNetId)
+				{
+					__state.PrevNetId = LocalContext.NetId;
+					__state.Swapped = true;
+					LocalContext.NetId = hostNetId;
+				}
+				return true;
+			}
+
+			public static bool ScopePrefix(out EndTurnNetIdGuardState __state)
+			{
+				__state = default(EndTurnNetIdGuardState);
+				if (ObserverMode.IsObserverOnlyActive()) return true;
+				if (!LocalContext.NetId.HasValue || !TurnCoordinator.IsManagedBotNetId(LocalContext.NetId.Value)) return true;
+
+				ulong hostNetId = ResolveHostNetId();
+				if (hostNetId == 0UL || TurnCoordinator.IsManagedBotNetId(hostNetId)) return true;
+
+				__state.PrevNetId = LocalContext.NetId;
+				__state.Swapped = true;
+				LocalContext.NetId = hostNetId;
+				return true;
+			}
+
+			public static Exception Finalizer(Exception __exception, EndTurnNetIdGuardState __state)
+			{
+				if (__state.Swapped)
+				{
+					LocalContext.NetId = __state.PrevNetId;
+				}
+				return __exception;
+			}
+		}
+
 		public static class EndTurnButtonSetStateGuardPatch
 		{
 			public static bool Prefix(NEndTurnButton __instance, ref object newState)
@@ -10104,7 +11977,7 @@ namespace AiTeammate
 							return false;
 						}
 					}
-					if (FlowCoordinator.IsRewardGateActive())
+					if (!FlowCoordinator.ShouldBypassLocalRewardGateInSyncAction(HybridRoomRoster.HasHybridRealMultiplayerBots()) && FlowCoordinator.IsRewardGateActive())
 					{
 						return FlowCoordinator.BeforeMapVote(__instance, player, source, destination);
 					}
@@ -10113,6 +11986,61 @@ namespace AiTeammate
 				{
 					GD.PrintErr("[AiTeammate][Flow] MapSelectionVotePatch prefix exception: " + ex);
 				}
+				return true;
+			}
+
+			public static bool TryResolveHybridMapFollowTarget(
+				IList<Player> livingHumans,
+				Func<Player, MapVote?> getVote,
+				ulong voterNetId,
+				MapVote? voterVote,
+				ulong hostNetId,
+				out MapVote targetVote,
+				out ulong waitingHumanId)
+			{
+				targetVote = default(MapVote);
+				waitingHumanId = 0UL;
+				if (!voterVote.HasValue)
+				{
+					waitingHumanId = voterNetId;
+					return false;
+				}
+
+				Player hostPlayer = null;
+				if (livingHumans != null)
+				{
+					for (int i = 0; i < livingHumans.Count; i++)
+					{
+						Player h = livingHumans[i];
+						if (h == null) continue;
+						if (h.Creature != null && h.Creature.IsDead) continue;
+						if (hostNetId != 0UL && h.NetId == hostNetId) hostPlayer = h;
+						if (h.NetId == voterNetId) continue;
+						MapVote? hv = (getVote != null) ? getVote(h) : null;
+						if (!hv.HasValue)
+						{
+							waitingHumanId = h.NetId;
+							return false;
+						}
+					}
+				}
+
+				// Defence #2: if voter is Host, use voterVote.Value directly to avoid reading stale GetVote(host).
+				if (hostNetId != 0UL && hostNetId == voterNetId)
+				{
+					targetVote = voterVote.Value;
+					return true;
+				}
+				if (hostPlayer != null && getVote != null)
+				{
+					MapVote? hostVote = getVote(hostPlayer);
+					if (hostVote.HasValue)
+					{
+						targetVote = hostVote.Value;
+						return true;
+					}
+				}
+				targetVote = voterVote.Value;
 				return true;
 			}
 
@@ -10139,8 +12067,70 @@ namespace AiTeammate
 							return;
 						}
 						Player player2 = FlowCoordinator.GetPlayer1();
+						if (player == null || destination == null)
+						{
+							return;
+						}
+						// Multi-human hybrid gate: ignore bot's own echo vote; only trigger when a HUMAN votes,
+						// and wait until ALL living human teammates have cast their map vote before bots follow!
+						if (LocalSquadManager5_209.IsAiBot(player))
+						{
+							return;
+						}
+						IRunState mapRs = FlowCoordinator.GetRunState();
+						bool isHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+						if (isHybrid)
+						{
+							MapSelectionSynchronizer mapSync = __instance as MapSelectionSynchronizer;
+							MapVote? voterVote = null;
+							if (destination is MapVote)
+							{
+								voterVote = (MapVote)destination;
+							}
+							else if (destination is MegaCrit.Sts2.Core.Map.MapCoord)
+							{
+								int genCount = mapSync != null ? mapSync.MapGenerationCount : 0;
+								MapVote mv = new MapVote();
+								mv.mapGenerationCount = genCount;
+								mv.coord = (MegaCrit.Sts2.Core.Map.MapCoord)destination;
+								voterVote = mv;
+							}
+
+							List<Player> livingHumans = LocalSquadManager5_209.GetHumanPlayers(mapRs);
+							ulong hostNetId = player2 != null ? player2.NetId : TurnCoordinator.GetPlayer1NetId();
+							MapVote targetVote;
+							ulong waitingHumanId;
+							if (!TryResolveHybridMapFollowTarget(
+								livingHumans,
+								delegate(Player hp) { return (mapSync != null && hp != null) ? mapSync.GetVote(hp) : null; },
+								player.NetId,
+								voterVote,
+								hostNetId,
+								out targetVote,
+								out waitingHumanId))
+							{
+								if (waitingHumanId != 0UL && waitingHumanId != player.NetId)
+								{
+									GD.Print(string.Format("[AiTeammate][Hybrid] map-vote waiting other human P{0} before bots follow.", waitingHumanId));
+								}
+								return;
+							}
+
+							GD.Print(string.Format("[AiTeammate][Hybrid] map-vote all-humans-voted(count={0}) -> bots following coord={1}",
+								livingHumans.Count, targetVote.coord));
+							var allBots = LocalSquadManager5_209.GetManagedBotPlayers(mapRs);
+							// M2.12 T3.2: only the BOT's own follow vote is deferred while the shop gate is
+							// active. BeforeMapVote / BeforeMoveToMapCoord are already pass-through here.
+							FlowCoordinator.BeginHybridBotMapFollowBatch(mapSync, allBots, source, targetVote, "HybridMapFollow");
+							return;
+						}
+						else if (player2 == null || player.NetId != player2.NetId)
+						{
+							return;
+						}
 						Player player3 = FlowCoordinator.GetPlayer2();
-						if (player2 == null || player3 == null || player == null || player.NetId != player2.NetId || destination == null)
+						List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(mapRs);
+						if (managedBotPlayers.Count == 0 && player3 == null)
 						{
 							return;
 						}
@@ -10219,27 +12209,59 @@ namespace AiTeammate
 							{
 								try
 								{
+									if (isHybrid)
+									{
+										MapVote? voteStruct = null;
+										if (destination is MapVote)
+										{
+											voteStruct = (MapVote)destination;
+										}
+										else if (destination is MegaCrit.Sts2.Core.Map.MapCoord)
+										{
+											int genCount = 0;
+											try
+											{
+												PropertyInfo pGen = AccessTools.Property(__instance.GetType(), "MapGenerationCount");
+												if (pGen != null) genCount = (int)pGen.GetValue(__instance, null);
+											}
+											catch { }
+											var mv = new MapVote();
+											mv.mapGenerationCount = genCount;
+											mv.coord = (MegaCrit.Sts2.Core.Map.MapCoord)destination;
+											voteStruct = mv;
+										}
+										if (voteStruct.HasValue)
+										{
+											var allBots = LocalSquadManager5_209.GetManagedBotPlayers(mapRs);
+											MapSelectionSynchronizer routeSync = __instance as MapSelectionSynchronizer;
+											FlowCoordinator.BeginHybridBotMapFollowBatch(routeSync, allBots, source, voteStruct.Value, "HybridMapFollow");
+											AutopilotFuse.MarkResolved("route-follow", "coord=" + text);
+											return;
+										}
+									}
 									MethodInfo methodInfo2 = AccessTools.Method(__instance.GetType(), "PlayerVotedForMapCoord");
 									if (methodInfo2 != null)
 									{
 										ParameterInfo[] parameters = methodInfo2.GetParameters();
-										if (parameters.Length == 3)
+										if (player3 != null)
 										{
-											methodInfo2.Invoke(__instance, new object[3] { player3, source, destination });
-										}
-										else if (parameters.Length == 2)
-										{
-											methodInfo2.Invoke(__instance, new object[2] { player3, destination });
+											if (parameters.Length == 3)
+											{
+												methodInfo2.Invoke(__instance, new object[3] { player3, source, destination });
+											}
+											else if (parameters.Length == 2)
+											{
+												methodInfo2.Invoke(__instance, new object[2] { player3, destination });
+											}
 										}
 										AutopilotFuse.MarkResolved("route-follow", "coord=" + text);
 										GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=AiTeammateBridge", text));
-										if (LocalDuoHost.IsLocalDuoHostActive && !ObserverMode.IsObserverOnlyActive())
+										if (HybridRoomRoster.HasAnyManagedAiBot() && !ObserverMode.IsObserverOnlyActive())
 										{
-											List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(FlowCoordinator.GetRunState());
 											for (int i = 0; i < managedBotPlayers.Count; i++)
 											{
 												Player player4 = managedBotPlayers[i];
-												if (player4 != null && player4.NetId != player3.NetId)
+												if (player4 != null && (player3 == null || player4.NetId != player3.NetId))
 												{
 													try
 													{
@@ -10562,7 +12584,18 @@ namespace AiTeammate
 				}
 				try
 				{
-					return FlowCoordinator.BeforeExitCurrentRoom(ref __result);
+					bool exitAllowed = FlowCoordinator.BeforeExitCurrentRoom(ref __result);
+					if (exitAllowed)
+					{
+						// M2.12 Task 1.3: idempotent second insurance pillar for the shop exit. Only runs
+						// once the reward gate really lets the exit through, so a blocked exit never
+						// pre-marks the bots as having left a shop the player is still standing in.
+						if (FlowCoordinator.IsCurrentRoomMerchant())
+						{
+							FlowCoordinator.MarkAllManagedBotsLeaving("ExitCurrentRoom");
+						}
+					}
+					return exitAllowed;
 				}
 				catch (Exception ex)
 				{
@@ -10599,6 +12632,10 @@ namespace AiTeammate
 				{
 					return true;
 				}
+				if (player == null || !LocalSquadManager5_209.IsAiBot(player))
+				{
+					return true;
+				}
 				try
 				{
 					ulong num = ((player != null) ? player.NetId : 0);
@@ -10626,17 +12663,17 @@ namespace AiTeammate
 					{
 						flag = true;
 					}
-					if (!flag && player != null && TurnCoordinator.IsManagedBotNetId(player.NetId))
+					if (!flag && player != null && LocalSquadManager5_209.IsAiBot(player))
 					{
 						flag = true;
 					}
-					if (!flag && num != 0 && TurnCoordinator.IsManagedBotNetId(num))
+					if (!flag && num != 0 && LocalSquadManager5_209.IsAiBotNetId(num))
 					{
 						flag = true;
 					}
 					if (flag)
 					{
-						Player player3 = ((player != null && TurnCoordinator.IsManagedBotNetId(player.NetId)) ? player : (player2 ?? player));
+						Player player3 = ((player != null && LocalSquadManager5_209.IsAiBot(player)) ? player : (player2 ?? player));
 						int num2 = ((relics != null) ? relics.Count : 0);
 						List<string> list = new List<string>();
 						if (relics != null)
@@ -10672,6 +12709,15 @@ namespace AiTeammate
 						{
 							string arg = "core-error:" + (coreError ?? "unknown") + " fallback=relic-score-highest";
 							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason={1} scores=none relic={2}", chosenIndex, arg, pickId));
+						}
+						int wireRelicIndex = (result != null && chosenIndex >= 0) ? chosenIndex : -1;
+						if (HybridCardSelectBridge.TryPassThrough(
+							player3,
+							delegate { return PlayerChoiceResult.FromIndex((int?)wireRelicIndex).ToNetData(); },
+							"FromChooseARelicScreen",
+							pickId ?? "none"))
+						{
+							return true;
 						}
 						__result = Task.FromResult(result);
 						return false;
@@ -10859,12 +12905,12 @@ namespace AiTeammate
 						_pickedBotsThisRoom.Clear();
 					}
 					List<Player> managedBotPlayers = LocalSquadManager5_209.GetManagedBotPlayers(runState as RunState);
-					if (runState != null && runState.Players != null)
+					if (runState != null && runState.Players != null && HybridRoomRoster.HasAnyManagedAiBot())
 					{
 						for (int pi = 0; pi < runState.Players.Count; pi++)
 						{
 							Player cand = runState.Players[pi];
-							if (cand == null || cand.NetId < 2UL)
+							if (cand == null || !TurnCoordinator.IsManagedBotNetId(cand.NetId))
 							{
 								continue;
 							}
@@ -10922,6 +12968,32 @@ namespace AiTeammate
 						return;
 					}
 					MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "GetPlayerVote", new Type[1] { typeof(Player) });
+					// Multi-human hybrid Treasure gate: wait for ALL living human players to pick their relic first!
+					if (HybridRoomRoster.HasHybridRealMultiplayerBots() && methodInfo != null && runState != null)
+					{
+						List<Player> humans = LocalSquadManager5_209.GetHumanPlayers(runState);
+						for (int hi = 0; hi < humans.Count; hi++)
+						{
+							Player h = humans[hi];
+							if (h == null || (h.Creature != null && h.Creature.IsDead)) continue;
+							bool hVoted = false;
+							try
+							{
+								object hv = methodInfo.Invoke(__instance, new object[1] { h });
+								if (hv != null)
+								{
+									FieldInfo fRecH = AccessTools.Field(hv.GetType(), "voteReceived");
+									hVoted = fRecH != null && (bool)fRecH.GetValue(hv);
+								}
+							}
+							catch { }
+							if (!hVoted)
+							{
+								LocalDuoHost.RecordTreasureVoteDiag("wait-humans", null);
+								return;
+							}
+						}
+					}
 					HashSet<int> takenIndices = new HashSet<int>();
 					if (methodInfo != null && runState != null && runState.Players != null)
 					{
@@ -11084,12 +13156,12 @@ namespace AiTeammate
 						return false;
 					}
 					List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState as RunState);
-					if (runState != null && runState.Players != null)
+					if (runState != null && runState.Players != null && HybridRoomRoster.HasAnyManagedAiBot())
 					{
 						for (int pi = 0; pi < runState.Players.Count; pi++)
 						{
 							Player cand = runState.Players[pi];
-							if (cand == null || cand.NetId < 2UL) continue;
+							if (cand == null || !TurnCoordinator.IsManagedBotNetId(cand.NetId)) continue;
 							bool seen = false;
 							for (int bi = 0; bi < bots.Count; bi++)
 							{
@@ -11285,6 +13357,15 @@ namespace AiTeammate
 					if ((DateTime.UtcNow - utcNow).TotalSeconds >= 3.0 || cardModel == null)
 					{
 						GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+						int fallbackIdx = (canSkip || cards == null || cards.Count == 0) ? -1 : 0;
+						if (HybridCardSelectBridge.TryPassThrough(
+							player,
+							delegate { return PlayerChoiceResult.FromIndex((int?)fallbackIdx).ToNetData(); },
+							"FromChooseACardScreen",
+							fallbackIdx >= 0 ? "fallback-0" : "skip"))
+						{
+							return true;
+						}
 						if (canSkip)
 						{
 							__result = Task.FromResult<CardModel>(null);
@@ -11296,6 +13377,26 @@ namespace AiTeammate
 						return false;
 					}
 					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=in-combat-card-choice pick={0} reason={1} source={2}", arg2, arg4, arg3));
+					int chosenCardIdx = -1;
+					if (cards != null && cardModel != null)
+					{
+						for (int ci = 0; ci < cards.Count; ci++)
+						{
+							if (object.ReferenceEquals(cards[ci], cardModel))
+							{
+								chosenCardIdx = ci;
+								break;
+							}
+						}
+					}
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromIndex((int?)chosenCardIdx).ToNetData(); },
+						"FromChooseACardScreen",
+						arg2))
+					{
+						return true;
+					}
 					__result = Task.FromResult(cardModel);
 					return false;
 				}
@@ -11303,6 +13404,15 @@ namespace AiTeammate
 				{
 					GD.PrintErr("[AiTeammate][Flow] in-combat-choice-fallback-skip exception: " + ex.Message);
 					GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+					int exIdx = (cards != null && cards.Count > 0) ? 0 : -1;
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromIndex((int?)exIdx).ToNetData(); },
+						"FromChooseACardScreen",
+						"exception-fallback"))
+					{
+						return true;
+					}
 					__result = Task.FromResult((cards != null && cards.Count > 0) ? cards[0] : null);
 					return false;
 				}
@@ -11332,6 +13442,14 @@ namespace AiTeammate
 			private static bool InCombatGridDecide(string kind, IReadOnlyList<CardModel> cardsIn, Player player, object prefs, ref Task<IEnumerable<CardModel>> __result)
 			{
 				List<CardModel> list = new List<CardModel>();
+				List<CardModel> origCards = new List<CardModel>();
+				if (cardsIn != null)
+				{
+					for (int oi = 0; oi < cardsIn.Count; oi++)
+					{
+						origCards.Add(cardsIn[oi]);
+					}
+				}
 				try
 				{
 					if (!LocalSquadManager5_209.IsAiBot(player))
@@ -11423,6 +13541,14 @@ namespace AiTeammate
 						}
 						string pickStr = (pickStrList.Count > 0) ? string.Join(",", pickStrList.ToArray()) : "none";
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick={1} count={2}/{3} reason=core source=core core-decision {4}", kind, pickStr, list.Count, requestedCount, arg));
+						if (HybridCardSelectBridge.TryPassThrough(
+							player,
+							delegate { return PlayerChoiceResult.FromIndexes(HybridCardSelectBridge.ResolveSelectedIndexes(origCards, list)).ToNetData(); },
+							kind,
+							pickStr))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)list);
 						return false;
 					}
@@ -11448,6 +13574,14 @@ namespace AiTeammate
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] in-combat-choice-fallback-skip kind={0} cards={1}", kind, text));
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind={0} pick=skip reason=empty-grid source=fallback", kind));
 					}
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromIndexes(HybridCardSelectBridge.ResolveSelectedIndexes(origCards, list)).ToNetData(); },
+						kind,
+						list.Count > 0 ? "forced-min-select" : "empty-grid"))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
 				}
@@ -11470,6 +13604,14 @@ namespace AiTeammate
 							int fallbackCount = Math.Min(fallbackPool.Count, ResolveRequestedSelectCount(prefs, 1));
 							list = TakeDistinctInstances(fallbackPool, null, fallbackCount, null);
 						}
+					}
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromIndexes(HybridCardSelectBridge.ResolveSelectedIndexes(origCards, list)).ToNetData(); },
+						kind,
+						"exception-fallback"))
+					{
+						return true;
 					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
@@ -11661,8 +13803,7 @@ namespace AiTeammate
 		{
 			public static bool Prefix(ulong targetPlayerId)
 			{
-				Player player = FlowCoordinator.GetPlayer2();
-				if (player != null && targetPlayerId == player.NetId)
+				if (LocalSquadManager5_209.IsAiBotNetId(targetPlayerId))
 				{
 					return false;
 				}
@@ -11688,6 +13829,118 @@ namespace AiTeammate
 				catch
 				{
 				}
+			}
+		}
+
+		public static class CardSelectHybridCleanupPatch
+		{
+			public static void Postfix(object[] __args, Task __result)
+			{
+				HybridCardSelectBridge.CleanupIfSyncCompleted(__args, __result);
+			}
+		}
+
+		internal static class HybridCardSelectBridge
+		{
+			private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, int> _lastTokenByBot =
+				new System.Collections.Concurrent.ConcurrentDictionary<ulong, int>();
+
+			public static bool TryPassThrough(
+				Player player,
+				Func<MegaCrit.Sts2.Core.Entities.Multiplayer.NetPlayerChoiceResult> buildNetResult,
+				string source,
+				string summary)
+			{
+				if (player == null || !HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player)) return false;
+				// Key safety guard: LocalContext.NetId MUST NOT equal bot's NetId, or native CardSelectCmd opens UI on Host!
+				if (LocalContext.NetId.HasValue && LocalContext.NetId.Value == player.NetId)
+				{
+					ulong hostId = TurnCoordinator.GetPlayer1NetId();
+					if (hostId != 0UL && !ObserverMode.IsObserverOnlyActive())
+					{
+						LocalContext.NetId = hostId;
+					}
+				}
+				try
+				{
+					int prevToken;
+					if (_lastTokenByBot.TryGetValue(player.NetId, out prevToken) && prevToken > 0)
+					{
+						LocalDuoHost.DiscardUnconsumedPrecomputedChoice(player.NetId, prevToken);
+					}
+					var netRes = buildNetResult();
+					int token = LocalDuoHost.EnqueueHybridPrecomputedChoice(player.NetId, netRes, source, summary);
+					if (token > 0)
+					{
+						_lastTokenByBot[player.NetId] = token;
+					}
+					else
+					{
+						int removed;
+						_lastTokenByBot.TryRemove(player.NetId, out removed);
+					}
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Hybrid] CardSelectCmd ToNetData failed (" + (source ?? "unknown") + "): " + ex.Message);
+				}
+				return true;
+			}
+
+			public static List<int> ResolveSelectedIndexes(IList<CardModel> pool, IList<CardModel> selected)
+			{
+				var idxs = new List<int>();
+				if (pool == null || selected == null) return idxs;
+				for (int si = 0; si < selected.Count; si++)
+				{
+					CardModel s = selected[si];
+					if (s == null) continue;
+					for (int pi = 0; pi < pool.Count; pi++)
+					{
+						if (object.ReferenceEquals(pool[pi], s))
+						{
+							idxs.Add(pi);
+							break;
+						}
+					}
+				}
+				return idxs;
+			}
+
+			public static void ClearLastTokenIfMatch(ulong botNetId, int token)
+			{
+				if (botNetId == 0UL || token <= 0) return;
+				int cur;
+				if (_lastTokenByBot.TryGetValue(botNetId, out cur) && cur == token)
+				{
+					int removed;
+					_lastTokenByBot.TryRemove(botNetId, out removed);
+				}
+			}
+
+			public static bool TryGetLastTokenForTests(ulong botNetId, out int token)
+			{
+				return _lastTokenByBot.TryGetValue(botNetId, out token);
+			}
+
+			public static void CleanupIfSyncCompleted(object[] args, Task resultTask)
+			{
+				try
+				{
+					if (args == null || resultTask == null || !resultTask.IsCompleted) return;
+					for (int i = 0; i < args.Length; i++)
+					{
+						Player p = args[i] as Player;
+						if (p == null) continue;
+						int token;
+						if (_lastTokenByBot.TryRemove(p.NetId, out token) && token > 0)
+						{
+							LocalDuoHost.DiscardUnconsumedPrecomputedChoice(p.NetId, token);
+						}
+						break;
+					}
+				}
+				catch { }
 			}
 		}
 
@@ -11988,6 +14241,10 @@ namespace AiTeammate
 					{
 						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=card-score-lowest source=card_scores", arg2, list.Count));
 					}
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list).ToNetData(); }, "FromDeckForTransformation", arg2))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
 				}
@@ -12161,6 +14418,10 @@ namespace AiTeammate
 					string arg2 = string.Join(",", list5.ToArray());
 					string arg3 = (flag ? "card-score-highest" : "card-score-lowest");
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=generic pick={0} count={1} reason={2} source=card_scores", arg2, list.Count, arg3));
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list).ToNetData(); }, "FromDeckGeneric", arg2))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list);
 					return false;
 				}
@@ -12243,6 +14504,10 @@ namespace AiTeammate
 					if (list.Count == 0)
 					{
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] rest-upgrade-empty owner={0} reason=no-upgradable-cards -> returning empty selection", arg));
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(new List<CardModel>()).ToNetData(); }, "FromDeckForUpgrade:empty", "empty"))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
 						return false;
 					}
@@ -12253,6 +14518,10 @@ namespace AiTeammate
 					{
 						List<CardModel> fallbackSelected = TakeDistinctInstances(list, null, targetCount, IsUpgradablePredicate);
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] upgrade circuit-open owner={0}: deterministic fallback count={1}/{2}", arg, fallbackSelected.Count, requestedCount));
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(fallbackSelected).ToNetData(); }, "FromDeckForUpgrade:fuse", "fuse"))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)fallbackSelected);
 						return false;
 					}
@@ -12375,6 +14644,10 @@ namespace AiTeammate
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					IsExecutingRestUpgrade = true;
 					LastUpgradeTargetCard = cardModel;
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(selected).ToNetData(); }, "FromDeckForUpgrade", arg3))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
 				}
@@ -12385,11 +14658,19 @@ namespace AiTeammate
 					{
 						int errTargetCount = Math.Min(list.Count, Math.Max(1, requestedCount));
 						List<CardModel> errSelected = TakeDistinctInstances(list, null, errTargetCount, IsUpgradablePredicate);
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(errSelected).ToNetData(); }, "FromDeckForUpgrade:err", "err"))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)errSelected);
 						return false;
 					}
 					if (flag || flag2)
 					{
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(new List<CardModel>()).ToNetData(); }, "FromDeckForUpgrade:errEmpty", "errEmpty"))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
 						return false;
 					}
@@ -12424,25 +14705,45 @@ namespace AiTeammate
 
 		public static class RestSiteSynchronizerPatches
 		{
+			/// <summary>
+			/// M2.13 D2: a throw inside a Harmony POSTFIX escapes into RestSiteRoom.EnterInternal,
+			/// which skips FadeIn() and leaves the room unrendered (black screen). Everything is
+			/// swallowed and reported through SafePrintErr (a unit-test reachable path; GD.PrintErr
+			/// there has produced 0xC0000005 in the offline harness).
+			/// </summary>
 			public static void BeginRestSitePostfix()
 			{
-				if (!ObserverMode.IsObserverOnlyActive())
+				try
 				{
-					Callable.From(delegate
+					if (!ObserverMode.IsObserverOnlyActive())
 					{
-						FlowCoordinator.ResolvePendingP2RestSiteOnSettle("BeginRestSite");
-					}).CallDeferred();
+						Callable.From(delegate
+						{
+							FlowCoordinator.ResolvePendingP2RestSiteOnSettle("BeginRestSite");
+						}).CallDeferred();
+					}
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] begin-rest-site-postfix-failed exception=" + ex);
 				}
 			}
 
 			public static void RoomReadyPostfix()
 			{
-				if (!ObserverMode.IsObserverOnlyActive())
+				try
 				{
-					Callable.From(delegate
+					if (!ObserverMode.IsObserverOnlyActive())
 					{
-						FlowCoordinator.ResolvePendingP2RestSiteOnSettle("NRestSiteRoom._Ready");
-					}).CallDeferred();
+						Callable.From(delegate
+						{
+							FlowCoordinator.ResolvePendingP2RestSiteOnSettle("NRestSiteRoom._Ready");
+						}).CallDeferred();
+					}
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] room-ready-postfix-failed exception=" + ex);
 				}
 			}
 		}
@@ -12694,6 +14995,35 @@ namespace AiTeammate
 				}
 			}
 
+			/// <summary>
+			/// M2.12 Task 1: MerchantRoom.BeforeExit does:
+			///   if (TestMode.IsOn) return;
+			///   var sync = RunManager.Instance.MerchantSynchronizer;
+			///   sync.BeforeLocalMerchantExited();
+			///   await sync.WaitForAllPlayersLeaving();   // waits for EVERY lobby PlayerId
+			/// AI bots never send ExitingMerchantRoomMessage, so their TaskCompletionSource never
+			/// completes and ExitCurrentRoom hangs forever (black screen, no EnterRoom / FadeIn).
+			/// This prefix converges residual shop choices and then completes the bots' TCS entries.
+			/// It ALWAYS returns true: the vanilla await (and the pure-human wait) is never altered.
+			/// </summary>
+			public static bool MerchantRoomBeforeExitPrefix()
+			{
+				try
+				{
+					if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+					{
+						return true;
+					}
+					FlowCoordinator.ForceStopResidualShopPendingChoices("MerchantRoom.BeforeExit");
+					FlowCoordinator.MarkAllManagedBotsLeaving("MerchantRoom.BeforeExit");
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr("[AiTeammate][Shop] MerchantRoomBeforeExitPrefix exception: " + ex.Message);
+				}
+				return true;
+			}
+
 			public static void RefreshShopRoomForPlayerPostfix(ulong playerId)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
@@ -12762,6 +15092,86 @@ namespace AiTeammate
 					GD.PrintErr("[AiTeammate][Shop] OnCardRemovalUsedPrefix exception: " + ex);
 				}
 				return true;
+			}
+		}
+
+		/// <summary>
+		/// M2.13 D1/D2/D5: Harmony prefixes for the rest-site / event room exits.
+		/// Every entry point returns `true` unconditionally: the vanilla awaits, the vanilla
+		/// completion order and `__result` are never altered - only the bot TCS entries and the
+		/// pending event tasks are converged beforehand.
+		/// </summary>
+		public static class RoomExitBarrierPatches
+		{
+			public static bool RestSiteRoomExitPrefix(IRunState runState)
+			{
+				try
+				{
+					FlowCoordinator.EnsureAllManagedBotsRestSiteCompletedOnExit("RestSiteRoom.Exit");
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] RestSiteRoomExitPrefix exception=" + ex);
+				}
+				return true;
+			}
+
+			public static bool EventRoomExitPrefix(IRunState runState)
+			{
+				try
+				{
+					FlowCoordinator.EnsureAllManagedBotsEventChoicesResolvedOnExit("EventRoom.Exit");
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] EventRoomExitPrefix exception=" + ex);
+				}
+				return true;
+			}
+
+			/// <summary>
+			/// M2.13 D5. Loopback-only: a hybrid room must NEVER skip the vanilla wait unilaterally
+			/// (that would desync against a client without this mod). Singleplayer / observer /
+			/// non-loopback and every "nothing pending" path return true with zero intrusion.
+			/// </summary>
+			public static bool AwaitPendingOptionTasksPrefix(EventSynchronizer __instance, ref Task __result)
+			{
+				try
+				{
+					if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+					{
+						return true;
+					}
+					if (!LocalDuoHost.IsLocalDuoHostActive)
+					{
+						return true;
+					}
+					if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+					{
+						return true;
+					}
+					if (__instance == null)
+					{
+						return true;
+					}
+					IList pending = FlowCoordinator.ReadPendingEventOptionTasks(__instance);
+					if (pending == null || pending.Count == 0)
+					{
+						return true;
+					}
+					if (FlowCoordinator.CountIncompleteTasks(pending) == 0)
+					{
+						return true;
+					}
+					__result = FlowCoordinator.AwaitPendingEventTasksWithFuseAsync(
+						__instance, pending, FlowCoordinator.EventExitFuseMilliseconds);
+					return false;
+				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Event] AwaitPendingOptionTasksPrefix exception=" + ex);
+					return true;
+				}
 			}
 		}
 
@@ -13015,12 +15425,37 @@ namespace AiTeammate
 					double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
 					if (totalSeconds > 3.0 || cardModel == null)
 					{
-						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal sub-choice timed out or unresolvable ({0:F2}s), tripping to manual", totalSeconds));
-						if (!FlowCoordinator.IsExecutingP2AutoRemoval)
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal sub-choice timed out or unresolvable ({0:F2}s), resolving without manual handover", totalSeconds));
+						// M2.12 T2.2: this prefix only ever runs for a managed AI bot. Handing the
+						// selection back to the manual UI means NOBODY can click it (local loopback rooms
+						// have no human at the bot's keyboard), so the shop coroutine and the room exit
+						// both hang. Force-submit a safe pick (or an explicit cancel) instead.
+						CardModel forcedCard = cardModel;
+						if (forcedCard == null && list3.Count > 0)
 						{
-							FlowCoordinator.TripSubPageAndHandover(player, "removal", fingerprint, "removal-timeout");
+							forcedCard = list3[0];
 						}
-						return true;
+						if (forcedCard == null && list2.Count > 0)
+						{
+							forcedCard = list2[0];
+						}
+						List<CardModel> forcedList = new List<CardModel>();
+						if (forcedCard != null)
+						{
+							forcedList.Add(forcedCard);
+						}
+						FlowCoordinator.LastChildCardChoiceCompleted = forcedList.Count > 0;
+						AutopilotFuse.MarkResolved("removal", fingerprint);
+						string forcedSummary = (forcedCard != null && forcedCard.Id != null) ? forcedCard.Id.ToString() : "cancel";
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal-bot-forced-submit owner=P{0} pick={1} count={2} timeout={3:F2}s reason=no-manual-handover",
+							(player != null) ? player.NetId : 0UL, forcedSummary, forcedList.Count, totalSeconds));
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(forcedList).ToNetData(); }, "FromDeckForRemoval", forcedSummary))
+						{
+							return true;
+						}
+						IEnumerable<CardModel> forcedResult = forcedList;
+						__result = Task.FromResult(forcedResult);
+						return false;
 					}
 					List<CardModel> ranked = new List<CardModel>((list2.Count > 0) ? list2 : list3);
 					SortRemovalCandidatesAscending(ranked);
@@ -13146,6 +15581,10 @@ namespace AiTeammate
 					string arg2 = ((list.Count > 0 && list[0] != null && list[0].Id != null) ? list[0].Id.Entry : "none");
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] removal picked card={0} candidates(top3)={1}", arg2, string.Join(" | ", list7.ToArray())));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list).ToNetData(); }, "FromDeckForRemoval", text4))
+					{
+						return true;
+					}
 					IEnumerable<CardModel> result = list;
 					__result = Task.FromResult(result);
 					return false;
@@ -13206,6 +15645,10 @@ namespace AiTeammate
 					}
 					if (list.Count == 0)
 					{
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableCombatCards(new List<CardModel>()).ToNetData(); }, "FromHand:empty", "empty"))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)Array.Empty<CardModel>());
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card=empty candidates=0", player.NetId));
 						return false;
@@ -13236,8 +15679,13 @@ namespace AiTeammate
 					}
 					List<CardModel> list2 = new List<CardModel>();
 					list2.Add(list[index]);
+					string pickedHandCard = (list[index].Id != null) ? list[index].Id.Entry : "unknown";
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableCombatCards(list2).ToNetData(); }, "FromHand", pickedHandCard))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list2);
-					GD.Print(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card={1} candidates={2}", player.NetId, (list[index].Id != null) ? list[index].Id.Entry : "unknown", list.Count));
+					GD.Print(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card={1} candidates={2}", player.NetId, pickedHandCard, list.Count));
 					return false;
 				}
 				catch (Exception ex)
@@ -13506,6 +15954,10 @@ namespace AiTeammate
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, arg));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} count={1}/{2}..{3} reason=card-score-highest source=card_scores", text, selected.Count, minSelect, maxSelect));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndexes(HybridCardSelectBridge.ResolveSelectedIndexes(list, selected)).ToNetData(); }, "FromSimpleGrid", text))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
 				}
@@ -13687,6 +16139,10 @@ namespace AiTeammate
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, text));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid-rewards pick={0} count={1}/{2}..{3} reason={4} source={5}", text2, selected.Count, minSelect, maxSelect, decisionReason, decisionSource));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndexes(HybridCardSelectBridge.ResolveSelectedIndexes(list, selected)).ToNetData(); }, "FromSimpleGridForRewards", text2))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)selected);
 					return false;
 				}
@@ -13764,6 +16220,10 @@ namespace AiTeammate
 					if (HandledScrollboxKeys.Contains(text))
 					{
 						GD.Print("[AiTeammate][Neow] neow-scrollbox-duplicate-suppressed key=" + text);
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndex(num).ToNetData(); }, "FromChooseABundleScreen:dup", "bundle:" + num))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)(bundles[num] ?? new List<CardModel>()));
 						return false;
 					}
@@ -13782,6 +16242,10 @@ namespace AiTeammate
 					string text3 = string.Join(",", list6.ToArray());
 					GD.Print(string.Format("[AiTeammate][Neow] neow-scrollbox-offer owner=P{0} pack-count={1} sizes={2} scores={3}", player.NetId, count, text2, text3));
 					GD.Print(string.Format("[AiTeammate][Neow] neow-scrollbox-submit owner=P{0} pick={1}", player.NetId, num));
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndex(num).ToNetData(); }, "FromChooseABundleScreen", "bundle:" + num))
+					{
+						return true;
+					}
 					PlayerChoiceSynchronizer playerChoiceSynchronizer = null;
 					if (RunManager.Instance != null)
 					{
@@ -13910,6 +16374,10 @@ namespace AiTeammate
 						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", arg3));
 						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason=card-score-highest source=card_scores", text));
 						FlowCoordinator.LastChildCardChoiceCompleted = true;
+						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen:event", text))
+						{
+							return true;
+						}
 						__result = Task.FromResult(cardModel);
 						return false;
 					}
@@ -13924,6 +16392,10 @@ namespace AiTeammate
 								cardModel2.Owner = player;
 							}
 							GD.Print("[AiTeammate][Flow] choose-card circuit-open in combat: auto-resolving fallback card=" + ((cardModel2 != null) ? cardModel2.Id.ToString() : "null"));
+							if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndex(0).ToNetData(); }, "FromChooseACardScreen:fuse", "0"))
+							{
+								return true;
+							}
 							__result = Task.FromResult(cardModel2);
 							return false;
 						}
@@ -13943,6 +16415,10 @@ namespace AiTeammate
 							}
 							GD.Print(string.Format("[AiTeammate][Flow] choose-card sub-choice timed out ({0:F2}s) in combat: auto-resolving fallback card={1}", totalSeconds, (cardModel2 != null) ? cardModel2.Id.ToString() : "null"));
 							AutopilotFuse.MarkResolved("choose-card", fingerprint);
+							if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel2); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen:timeout", "timeout"))
+							{
+								return true;
+							}
 							__result = Task.FromResult(cardModel2);
 							return false;
 						}
@@ -13954,6 +16430,10 @@ namespace AiTeammate
 					TurnCoordinator.ActivePotionResolvedCard = text;
 					GD.Print(string.Format("[AiTeammate][Coord] p2-potion-choice-resolved owner=P2 card={0}", text));
 					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=choose-card pick={0} reason=card-score-highest source=card_scores", text));
+					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen", text))
+					{
+						return true;
+					}
 					__result = Task.FromResult(cardModel);
 					return false;
 				}
@@ -13969,6 +16449,10 @@ namespace AiTeammate
 								if (card.Owner == null)
 								{
 									card.Owner = player;
+								}
+								if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndex(0).ToNetData(); }, "FromChooseACardScreen:ex", "0"))
+								{
+									return true;
 								}
 								__result = Task.FromResult(card);
 								return false;
@@ -14489,6 +16973,10 @@ namespace AiTeammate
 						AutopilotFuse.MarkResolved("enchant", text2);
 						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant target={0} pick={0} reason=card-score-highest source=card_scores", arg2));
 						FlowCoordinator.LastChildCardChoiceCompleted = true;
+						if (HybridCardSelectBridge.TryPassThrough(player2, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list4).ToNetData(); }, "FromDeckForEnchantment:fallback", arg2))
+						{
+							return true;
+						}
 						__result = Task.FromResult((IEnumerable<CardModel>)list4);
 						return false;
 					}
@@ -14497,6 +16985,10 @@ namespace AiTeammate
 					AutopilotFuse.MarkResolved("enchant", text2);
 					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant pick={0} reason=core-enchant-benefit source=spire-strategist scores={1}", arg3, arg4));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
+					if (HybridCardSelectBridge.TryPassThrough(player2, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list4).ToNetData(); }, "FromDeckForEnchantment", arg3))
+					{
+						return true;
+					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list4);
 					return false;
 				}
@@ -15167,9 +17659,21 @@ namespace AiTeammate
 				{
 					return true;
 				}
+				if (player == null || (!LocalSquadManager5_209.IsAiBot(player) && (!LocalDuoHost.IsAutoClimbP1Active || HybridRoomRoster.HasHybridRealMultiplayerBots())))
+				{
+					return true;
+				}
 				List<CardModel> list = InCombatHandDecide(context, player, prefs, filter, source, null, "FromHand");
 				if (list != null)
 				{
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromMutableCombatCards(list).ToNetData(); },
+						"FromHand",
+						"count=" + list.Count))
+					{
+						return true;
+					}
 					IEnumerable<CardModel> result = list;
 					__result = Task.FromResult(result);
 					return false;
@@ -15183,9 +17687,21 @@ namespace AiTeammate
 				{
 					return true;
 				}
+				if (player == null || (!LocalSquadManager5_209.IsAiBot(player) && (!LocalDuoHost.IsAutoClimbP1Active || HybridRoomRoster.HasHybridRealMultiplayerBots())))
+				{
+					return true;
+				}
 				List<CardModel> list = InCombatHandDecide(context, player, prefs, filter, source, null, "FromHandForDiscard");
 				if (list != null)
 				{
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromMutableCombatCards(list).ToNetData(); },
+						"FromHandForDiscard",
+						"count=" + list.Count))
+					{
+						return true;
+					}
 					IEnumerable<CardModel> result = list;
 					__result = Task.FromResult(result);
 					return false;
@@ -15250,12 +17766,36 @@ namespace AiTeammate
 							{
 								GD.PrintErr(string.Format("[AiTeammate][Coord] p2-upgrade-owner-mismatch-blocked actionOwner={0} choicePlayer={1} selectedOwner={2} inHand={3} reason=owner-inconsistent fail-closed", num2, num3, num4, flag2));
 								ActionQueueOwnerPatch.TryCancelAction(currentExecutingActionInstance);
+								if (HybridCardSelectBridge.TryPassThrough(
+									player,
+									delegate { return PlayerChoiceResult.FromMutableCombatCard((CardModel)null).ToNetData(); },
+									"FromHandForUpgrade",
+									"mismatch-null"))
+								{
+									return true;
+								}
 								__result = Task.FromResult<CardModel>(null);
 								return false;
 							}
 						}
+						if (HybridCardSelectBridge.TryPassThrough(
+							player,
+							delegate { return PlayerChoiceResult.FromMutableCombatCard(cardModel2).ToNetData(); },
+							"FromHandForUpgrade",
+							cardModel2 != null ? cardModel2.Id.ToString() : "none"))
+						{
+							return true;
+						}
 						__result = Task.FromResult(cardModel2);
 						return false;
+					}
+					if (player == null || !LocalSquadManager5_209.IsAiBot(player))
+					{
+						if (!LocalDuoHost.IsAutoClimbP1Active || HybridRoomRoster.HasHybridRealMultiplayerBots())
+						{
+							ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
+							return true;
+						}
 					}
 					CardPile cardPile = ((player != null) ? PileType.Hand.GetPile(player) : ((player2 != null) ? PileType.Hand.GetPile(player2) : null));
 					int num5 = 0;
@@ -15302,16 +17842,37 @@ namespace AiTeammate
 				{
 					return true;
 				}
+				if (player == null || (!LocalSquadManager5_209.IsAiBot(player) && (!LocalDuoHost.IsAutoClimbP1Active || HybridRoomRoster.HasHybridRealMultiplayerBots())))
+				{
+					return true;
+				}
 				List<CardModel> list = InCombatHandDecide(context, player, prefs, null, null, pile, "FromCombatPile");
 				if (list != null)
 				{
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromMutableCombatCards(list).ToNetData(); },
+						"FromCombatPile",
+						"count=" + list.Count))
+					{
+						return true;
+					}
 					IEnumerable<CardModel> result = list;
 					__result = Task.FromResult(result);
 					return false;
 				}
 				if (player != null && TurnCoordinator.IsManagedBotNetId(player.NetId))
 				{
-					__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+					List<CardModel> emptyList = new List<CardModel>();
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromMutableCombatCards(emptyList).ToNetData(); },
+						"FromCombatPile",
+						"empty"))
+					{
+						return true;
+					}
+					__result = Task.FromResult((IEnumerable<CardModel>)emptyList);
 					return false;
 				}
 				return true;
@@ -15323,16 +17884,37 @@ namespace AiTeammate
 				{
 					return true;
 				}
+				if (player == null || (!LocalSquadManager5_209.IsAiBot(player) && (!LocalDuoHost.IsAutoClimbP1Active || HybridRoomRoster.HasHybridRealMultiplayerBots())))
+				{
+					return true;
+				}
 				List<CardModel> list = InCombatHandDecide(context, player, prefs, filter, null, pile, "FromCombatPile");
 				if (list != null)
 				{
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromMutableCombatCards(list).ToNetData(); },
+						"FromCombatPile",
+						"count=" + list.Count))
+					{
+						return true;
+					}
 					IEnumerable<CardModel> result = list;
 					__result = Task.FromResult(result);
 					return false;
 				}
 				if (player != null && TurnCoordinator.IsManagedBotNetId(player.NetId))
 				{
-					__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+					List<CardModel> emptyList = new List<CardModel>();
+					if (HybridCardSelectBridge.TryPassThrough(
+						player,
+						delegate { return PlayerChoiceResult.FromMutableCombatCards(emptyList).ToNetData(); },
+						"FromCombatPile",
+						"empty"))
+					{
+						return true;
+					}
+					__result = Task.FromResult((IEnumerable<CardModel>)emptyList);
 					return false;
 				}
 				return true;
@@ -15351,8 +17933,7 @@ namespace AiTeammate
 				{
 					if (player != null)
 					{
-						ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
-						if (player.NetId == player2NetId || TurnCoordinator.IsPlayer2(player))
+						if (LocalSquadManager5_209.IsAiBot(player))
 						{
 							TurnCoordinator.P2PendingChoiceCount++;
 						}
@@ -15428,8 +18009,7 @@ namespace AiTeammate
 								}
 							}
 						}
-						ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
-						if (player.NetId == player2NetId || TurnCoordinator.IsPlayer2(player))
+						if (LocalSquadManager5_209.IsAiBot(player))
 						{
 							if (TurnCoordinator.P2PendingChoiceCount > 0)
 							{
@@ -15652,6 +18232,42 @@ namespace AiTeammate
 			}
 		}
 
+		/// <summary>
+		/// M2.13 D6 (read-only observation). `isRestoringRoomStackBase` is NOT a RunManager member -
+		/// v0.115.0 keeps it as a captured local of RunManager+&lt;EnterRoomInternal&gt;d__229 and passes
+		/// it straight into AbstractRoom.Enter(IRunState, bool) -> EnterInternal(bool), which throws
+		/// "&lt;Room&gt; does not support room stack reconstruction." for Combat/RestSite/Merchant rooms.
+		/// Logging here is the earliest point that still sees the flag; control flow is untouched.
+		/// </summary>
+		public static bool IsRoomStackRestoreUnsupportedRoom(AbstractRoom room)
+		{
+			if (room == null)
+			{
+				return false;
+			}
+			return (room is CombatRoom) || (room is RestSiteRoom) || (room is MerchantRoom);
+		}
+
+		public static void LogRoomStackRestoreUnsupported(AbstractRoom room)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				if (!IsRoomStackRestoreUnsupportedRoom(room))
+				{
+					return;
+				}
+				BattleTraceRecorder.SafePrint(string.Format(
+					"[AiTeammate][Flow] room-stack-restore-unsupported room={0}", room.GetType().Name));
+			}
+			catch
+			{
+			}
+		}
+
 		public static class RoomEnterLifecyclePatches
 		{
 			public static void RunManagerEnterRoomPrefix(AbstractRoom room)
@@ -15697,10 +18313,15 @@ namespace AiTeammate
 				}
 			}
 
-			public static void AbstractRoomEnterPrefix(AbstractRoom __instance)
+			public static void AbstractRoomEnterPrefix(AbstractRoom __instance, bool isRestoringRoomStackBase)
 			{
 				try
 				{
+					// M2.13 D6: observation only (never mutates the restore path).
+					if (isRestoringRoomStackBase)
+					{
+						LogRoomStackRestoreUnsupported(__instance);
+					}
 					if (ObserverMode.IsObserverOnlyActive())
 					{
 						TurnCoordinator.TraceEndBattleOnRoomExit();

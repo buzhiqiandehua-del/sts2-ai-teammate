@@ -140,11 +140,23 @@ namespace AiTeammate
             }
         }
 
+        private static int _diskReloadCount = 0;
+        public static int DiskReloadCountForTests { get { return _diskReloadCount; } }
+
         public static bool Reload(string path = null)
         {
             lock (_loadLock)
             {
                 string p = string.IsNullOrEmpty(path) ? DefaultPath() : path;
+                if (!string.IsNullOrEmpty(p) && File.Exists(p))
+                {
+                    long writeUtc = 0;
+                    try { writeUtc = File.GetLastWriteTimeUtc(p).Ticks; } catch { }
+                    if (_loaded && writeUtc == _lastWriteUtc && string.Equals(p, _loadedPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
                 _loaded = false;
                 _loadedPath = "";
                 _lastWriteUtc = 0;
@@ -154,7 +166,7 @@ namespace AiTeammate
                     return false;
                 }
                 string json;
-                try { json = File.ReadAllText(p); }
+                try { _diskReloadCount++; json = File.ReadAllText(p); }
                 catch { WarnOnce("read-failed"); return false; }
 
                 return ParseWeightsJson(json, p);
@@ -529,6 +541,11 @@ namespace AiTeammate
 
         public static double ScoreCardMarginalResidual(CardModel candidate, Player actor, RunState runState)
         {
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor))
+            {
+                LastCaDelta = 0.0;
+                return 0.0;
+            }
             MaybeReload();
             if (!_loaded || candidate == null || actor == null) return 0.0;
             try
@@ -553,6 +570,11 @@ namespace AiTeammate
 
         public static double ScoreUpgradeMarginalResidual(CardModel candidate, Player actor, RunState runState)
         {
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor))
+            {
+                LastCaUpgradeDelta = 0.0;
+                return 0.0;
+            }
             MaybeReload();
             if (!_loaded || candidate == null || actor == null) return 0.0;
             try
@@ -581,6 +603,11 @@ namespace AiTeammate
 
         public static double ScoreRemovalMarginalResidual(CardModel candidate, Player actor, RunState runState)
         {
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor))
+            {
+                LastCaRemovalDelta = 0.0;
+                return 0.0;
+            }
             MaybeReload();
             if (!_loaded || candidate == null || actor == null) return 0.0;
             try
@@ -608,6 +635,11 @@ namespace AiTeammate
 
         public static double ScoreRelicIdMarginalResidual(string relicId, Player actor, RunState runState)
         {
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor))
+            {
+                LastCaRelicDelta = 0.0;
+                return 0.0;
+            }
             MaybeReload();
             if (!_loaded || string.IsNullOrEmpty(relicId) || actor == null) return 0.0;
             try

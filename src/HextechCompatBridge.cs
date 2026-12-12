@@ -146,28 +146,47 @@ namespace AiTeammate
         /// True only for LocalDuoHost bots (NetId &gt;= 2) outside observer/vanilla-SP/headless modes.
         /// </summary>
         public static bool CanAutoRespondByState(
-            bool isLocalDuoHostActive,
+            bool hasManagedAiHost,
             bool isObserverOnly,
             bool isVanillaSingleplayerSilent,
             bool isHeadlessActive,
             ulong playerNetId)
         {
-            return isLocalDuoHostActive
+            return CanAutoRespondForManagedBotByState(
+                hasManagedAiHost,
+                isObserverOnly,
+                isVanillaSingleplayerSilent,
+                isHeadlessActive,
+                playerNetId,
+                playerNetId >= 2UL);
+        }
+
+        public static bool CanAutoRespondForManagedBotByState(
+            bool hasManagedAiHost,
+            bool isObserverOnly,
+            bool isVanillaSingleplayerSilent,
+            bool isHeadlessActive,
+            ulong playerNetId,
+            bool isManagedBotId)
+        {
+            return hasManagedAiHost
                 && !isObserverOnly
                 && !isVanillaSingleplayerSilent
                 && !isHeadlessActive
-                && playerNetId >= 2UL;
+                && isManagedBotId
+                && playerNetId != 0UL;
         }
 
         public static bool CanAutoRespondForBot(StsPlayer player)
         {
             if (player == null) return false;
-            return CanAutoRespondByState(
-                LocalDuoHost.IsLocalDuoHostActive,
+            return CanAutoRespondForManagedBotByState(
+                HybridRoomRoster.HasAnyManagedAiBot(),
                 ObserverMode.IsObserverOnlyActive(),
                 ObserverMode.IsVanillaSingleplayerSilent(),
                 HeadlessClimbRuntime.IsHeadlessActive,
-                player.NetId);
+                player.NetId,
+                LocalSquadManager5_209.IsAiBotNetId(player.NetId));
         }
 
         /// <summary>

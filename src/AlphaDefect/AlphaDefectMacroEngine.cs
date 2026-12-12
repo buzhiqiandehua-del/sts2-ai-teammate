@@ -608,6 +608,27 @@ namespace AiTeammate.AlphaDefect
                 if (bestOptIdx < 0) return Fail("all-rest-options-blacklisted");
 
                 RestSiteOption chosenOpt = options[bestOptIdx];
+                // Directive #5.297 Task 3.3: when the anti-white-sleep guard blocked Heal and the ONNX
+                // still landed on a third-party campfire option (none of the 11 vanilla kinds), prefer a
+                // safe Smith instead. Vanilla OnSelect paths are UI-free for AI bots; unadapted mod
+                // options may open a selection screen nobody can click.
+                if (blockHealForSmith && canSmith && IsUnadaptedRestOption(chosenOpt))
+                {
+                    int smithSafeIdx = -1;
+                    for (int i = 0; i < options.Count; i++)
+                    {
+                        if (options[i] is SmithRestSiteOption && options[i].IsEnabled) { smithSafeIdx = i; break; }
+                    }
+                    if (smithSafeIdx >= 0 && smithSafeIdx != bestOptIdx)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][AlphaDefect] rest-unknown-mod-option-avoided chosen={0} forced=smith idx={1} selfRatio={2:F2}",
+                            ClassifyRestOptionKind(chosenOpt), smithSafeIdx, selfHpRatio));
+                        bestOptIdx = smithSafeIdx;
+                        chosenOpt = options[bestOptIdx];
+                        bestLogit = 0.0;
+                    }
+                }
                 chosenKind = ClassifyRestOptionKind(chosenOpt);
                 if (blockedRestoreInLoop && !IsRestoreRestOption(chosenOpt))
                 {
@@ -1354,6 +1375,18 @@ namespace AiTeammate.AlphaDefect
             return string.IsNullOrEmpty(id) ? ro.GetType().Name.ToLowerInvariant() : id;
         }
 
+        /// <summary>
+        /// Directive #5.297 Task 3.3: true when the option is a third-party campfire option that is
+        /// outside the 11 vanilla kinds the mod already drives UI-free for AI bots.
+        /// </summary>
+        public static bool IsUnadaptedRestOption(RestSiteOption ro)
+        {
+            if (ro == null) return true;
+            if (ro is HealRestSiteOption) return false;
+            if (ro is SmithRestSiteOption) return false;
+            return !RestSiteDecisionEvaluator.IsKnownKind(ClassifyRestOptionKind(ro));
+        }
+
         // ================================================================ Raw ONNX Execution
 
         public static MacroDecisionResult EvaluateFrame(AlphaDefectSessionManager.LoadedSession loaded, MacroEncodedFrame frame)
@@ -1365,7 +1398,9 @@ namespace AiTeammate.AlphaDefect
                 if (frame == null || frame.NumCands <= 0 || frame.NumTokens <= 0) return Fail("empty-frame");
                 float[] logits;
                 float[] stateValArr;
+                long onnxPerfStart = PerfDiagTracker.BeginTimestamp();
                 OrtEvalBridge.RunNoInline(loaded, frame, out logits, out stateValArr);
+                PerfDiagTracker.RecordOnnxEval(onnxPerfStart);
 
                 if (logits == null || logits.Length < frame.NumCands || stateValArr == null || stateValArr.Length < 1)
                 {

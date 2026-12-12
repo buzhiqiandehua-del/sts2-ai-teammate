@@ -1237,7 +1237,7 @@ namespace AiTeammate
                 ps.ActorIndex = i;
                 ps.ActorName = "P" + (i + 1);
                 ps.NetId = p != null ? p.NetId : 0;
-                ps.CharacterId = (p != null && p.Character != null) ? p.Character.Id.ToString() : "unknown";
+                ps.CharacterId = (p != null && p.Character != null && p.Character.Id != null) ? (p.Character.Id.Entry ?? p.Character.Id.ToString()) : "unknown";
                 ps.Hp = simC != null ? ReadIntProp(simC, "CurrentHp", 0) : 0;
                 ps.MaxHp = simC != null ? ReadIntProp(simC, "MaxHp", 0) : 0;
                 ps.Block = simC != null ? ReadIntProp(simC, "Block", 0) : 0;

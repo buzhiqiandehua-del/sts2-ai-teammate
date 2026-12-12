@@ -3,7 +3,7 @@
   "name": "智能人机队友",
   "author": "Antigravity",
   "description": "为多角色冒险的 2P 注入高智能后台自主打牌、斩杀、保命叠甲与智能选牌决策大脑。",
-  "version": "1.1.6",
+  "version": "1.2.0",
   "has_pck": false,
   "has_dll": true,
   "affects_gameplay": false,

@@ -21,6 +21,7 @@ $SrcEnv = Join-Path $RepoRoot "src\DualCombatEnv.cs"
 $SrcValidator = Join-Path $RepoRoot "src\TraceReplayValidator.cs"
 $SrcWorker = Join-Path $RepoRoot "src\SimWorkerServer.cs"
 $SrcLocalDuo = Join-Path $RepoRoot "src\LocalDuoHost.cs"
+$SrcHybridHost = Join-Path $RepoRoot "src\HybridMultiplayerHostBridge.cs"
 $SrcAdapter = Join-Path $RepoRoot "src\CombatSolver2PAdapter.cs"
 $SrcRelicSem = Join-Path $RepoRoot "src\RelicSemantics.cs"
 $SrcRelicData = Join-Path $RepoRoot "src\RelicSemanticsData.cs"
@@ -90,6 +91,7 @@ $SrcAdSession = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectSessionManager.c
 $SrcAdContentExtractor = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectContentExtractor.cs"
 $SrcAdObs = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectMacroObs.cs"
 $SrcAdEngine = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectMacroEngine.cs"
+$SrcPerfDiag = Join-Path $RepoRoot "src\PerfDiagTracker.cs"
 $OrtLibDir = Join-Path $RepoRoot "lib\onnxruntime"
 $OrtManagedDll = Join-Path $OrtLibDir "Microsoft.ML.OnnxRuntime.dll"
 $OutDll = Join-Path $RepoRoot "mod\AiTeammate.dll"
@@ -174,6 +176,7 @@ $ArgsList += $SrcEnv
 $ArgsList += $SrcValidator
 $ArgsList += $SrcWorker
 $ArgsList += $SrcLocalDuo
+$ArgsList += $SrcHybridHost
 $ArgsList += $SrcAdapter
 $ArgsList += $SrcRelicSem
 $ArgsList += $SrcRelicData
@@ -243,6 +246,7 @@ $ArgsList += $SrcAdSession
 $ArgsList += $SrcAdContentExtractor
 $ArgsList += $SrcAdObs
 $ArgsList += $SrcAdEngine
+$ArgsList += $SrcPerfDiag
 
 if (Test-Path $OrtManagedDll) {
     $ArgsList += "/r:$OrtManagedDll"
@@ -292,7 +296,13 @@ if ($LASTEXITCODE -eq 0) {
         }
         $AdDir = Join-Path $RepoRoot "ml\alphadefect"
         # Clean up legacy FP32 baked ONNX copies if present in ModInstallDir
-        Get-ChildItem -Path $ModInstallDir -Filter "macro_*_fp32.onnx" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        # Never call Remove-Item with an empty pipeline: on PowerShell 5.1 an empty
+        # Get-ChildItem result raises "Remove-Item: missing path operand" and aborts the
+        # rest of the sync (scratch\bin would silently keep a stale AiTeammate.dll).
+        $staleFp32 = Get-ChildItem -Path $ModInstallDir -Filter "macro_*_fp32.onnx" -ErrorAction SilentlyContinue
+        if ($staleFp32) {
+            $staleFp32 | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
         $AdAssets = @(
             "macro_defect_v19_fp16.onnx", "vocab_defect_v19.json", "macro_defect_v19_meta.json",
             "macro_regent_v20_fp16.onnx", "vocab_regent_v20.json", "macro_regent_v20_meta.json",

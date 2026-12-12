@@ -41,6 +41,11 @@ namespace AiTeammate
         /// </summary>
         public bool IsLocalDuoHostActive;
         /// <summary>
+        /// Directive v1.2.0-M2: TRUE when this Host runs a real Steam/ENet multiplayer lobby/run
+        /// that includes at least one locally simulated virtual AI bot in HybridRoomRoster.
+        /// </summary>
+        public bool HasHybridManagedBots;
+        /// <summary>
         /// Directive #5.264 Task 4: TRUE when RunManager currently has an active RunState.
         /// Distinguishes an active vanilla singleplayer run from main-menu/lobby idle screens.
         /// </summary>
@@ -82,27 +87,40 @@ namespace AiTeammate
             return false;
         }
 
-        /// <summary>PURE: true only for a genuine remote Host/Client room (never local/fake/replay).</summary>
+        /// <summary>PURE: true only for a genuine remote Host/Client room without host-managed AI bots.</summary>
         public static bool IsRealRemoteMultiplayer(ObserverRuntimeInfo info)
         {
             if (info == null) return false;
-            // Directive #5.177 Task 1: our own loopback duo host is NEVER a remote room, no matter
-            // what NetGameType reports (it reports Host). Without this the AI/AutoClimb paths were
-            // switched off mid-Neow and the run deadlocked on the relic pick.
-            // Directive #5.183 P0: during RunStart / InitializeNewRun / SetUpNewMultiplayer the
-            // RunState.Players roster may still be empty and IsSingleplayerOrFakeMultiplayer can
-            // still report its default. The net service type is available much earlier, so trust
-            // the transport signal directly: Client(3) always, Host(2) unless it is our own
-            // LocalDuoHost loopback room. Waiting for the roster let RunStartIdentityToP1
-            // impersonate the host and got the client kicked (1202 AppInternalError).
             if (info.IsLocalDuoHostActive) return false;
             if (!info.HasNetService) return false;
             if (info.NetGameType == 3) return true;
-            if (info.NetGameType == 2) return true;
+            // M2 hybrid room: Host(2) with >=1 registered virtual AI bot exits full observer mode so
+            // Type-A bot control runs for AI slots, while remote humans remain strictly un-hijacked.
+            if (info.NetGameType == 2) return !info.HasHybridManagedBots;
             if (info.IsSingleplayerOrFakeMultiplayer) return false;
             // 3+ players in a net service without an explicit multi-AI host => remote humans.
-            if (info.PlayerCount >= 3) return true;
+            if (info.PlayerCount >= 3 && !info.HasHybridManagedBots) return true;
             return false;
+        }
+
+        /// <summary>Safe helper for HybridRoomRoster / guards that checks only Client vs non-Client without recursion.</summary>
+        internal static MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType GetCurrentNetGameTypeSafe()
+        {
+            try
+            {
+                var rm = MegaCrit.Sts2.Core.Runs.RunManager.Instance;
+                if (rm != null && rm.NetService != null && rm.NetService.IsConnected)
+                {
+                    return rm.NetService.Type;
+                }
+                var hostSvc = HybridRoomRoster.GetActiveHostService();
+                if (hostSvc != null && hostSvc.IsConnected)
+                {
+                    return hostSvc.Type;
+                }
+            }
+            catch { }
+            return MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.None;
         }
 
         /// <summary>PURE: P1..P4 label from a zero-based roster index, clamped to 1..4.</summary>
@@ -158,14 +176,23 @@ namespace AiTeammate
         /// <summary>Live wrapper: reads current game state reflectively (never throws) and delegates to the pure decision.</summary>
         public static bool IsObserverOnlyActive()
         {
+            long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_hasCachedActive && (nowTicks - _lastCacheTicks) < CacheTtlTicks)
+            {
+                return _cachedActive;
+            }
+
             ObserverRuntimeInfo rt = DetectRuntime();
             LastDetectedRealRemote = IsRealRemoteMultiplayer(rt);
             LastDetectedPartySize = rt.PlayerCount;
-            ObserverModeConfig cfg = new ObserverModeConfig();
-            cfg.ObserverOnlyMode = ObserverOnlyModeRaw;
-            cfg.AutoObserverInRemoteMultiplayer = AutoObserverInRemoteMultiplayer;
-            bool active = IsObserverOnlyActive(cfg, rt);
+            _cachedConfig.ObserverOnlyMode = ObserverOnlyModeRaw;
+            _cachedConfig.AutoObserverInRemoteMultiplayer = AutoObserverInRemoteMultiplayer;
+            bool active = IsObserverOnlyActive(_cachedConfig, rt);
             LogDiagnostics(active, rt);
+
+            _cachedActive = active;
+            _lastCacheTicks = nowTicks;
+            _hasCachedActive = true;
             return active;
         }
 
@@ -183,12 +210,19 @@ namespace AiTeammate
         /// PURE AI-control decision for offline tests. Never true in observer mode, even when a
         /// caller reports a local-duo room or a P2 net id.
         /// </summary>
-        public static bool IsAiControlledNetId(ulong netId, bool observerActive, bool localDuoActive, ulong botNetId)
+        public static bool IsAiControlledNetId(ulong netId, bool observerActive, bool localDuoActive, ulong botNetId, bool hasHybridBots = false)
         {
             if (observerActive) return false;             // unconditional remote-human protection
             if (netId == 0) return false;
-            if (!localDuoActive) return false;
-            return botNetId != 0 && netId == botNetId;
+            if (localDuoActive)
+            {
+                return botNetId != 0 && netId == botNetId;
+            }
+            if (hasHybridBots)
+            {
+                return HybridRoomRoster.IsVirtualBotReservedRange(netId);
+            }
+            return false;
         }
 
         /// <summary>
@@ -198,12 +232,12 @@ namespace AiTeammate
         {
             if (info == null) return false;
             return IsAiControlledNetId(netId, IsObserverOnlyActive(new ObserverModeConfig(), info),
-                info.IsLocalDuoHostActive, 2UL);
+                info.IsLocalDuoHostActive, 2UL, info.HasHybridManagedBots);
         }
 
         /// <summary>
         /// Live net-id reader. Returns false in observer mode without exception, before touching
-        /// any game state. The only AI-controlled net id in this mod is the LocalDuoHost bot.
+        /// any game state. Recognizes both LocalDuoHost bots and HybridRoomRoster bots on Host.
         /// </summary>
         public static bool IsAiControlledNetId(ulong netId)
         {
@@ -211,8 +245,11 @@ namespace AiTeammate
             if (netId == 0) return false;
             try
             {
-                if (!LocalDuoHost.IsLocalDuoHostActive) return false;
-                return netId == LocalDuoHost.BotNetId;
+                if (LocalDuoHost.IsLocalDuoHostActive)
+                {
+                    return LocalSquadManager5_209.IsLoopbackManagedBotNetId(netId, LocalSquadManager5_209.ResolveActivePartySize());
+                }
+                return HybridRoomRoster.IsHybridRealMultiplayerBot(netId);
             }
             catch { return false; }
         }
@@ -238,8 +275,7 @@ namespace AiTeammate
             if (IsObserverOnlyActive()) return false;
             try
             {
-                PropertyInfo p = player.GetType().GetProperty("NetId",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                PropertyInfo p = GetCachedInstanceProp(_playerNetIdProps, player.GetType(), "NetId");
                 if (p == null) return false;
                 object v = p.GetValue(player, null);
                 if (v == null) return false;
@@ -248,7 +284,67 @@ namespace AiTeammate
             catch { return false; }
         }
 
-        private static string _lastDiagSignature;
+        private static bool _hasLastDiag = false;
+        private static bool _lastDiagActive = false;
+        private static string _lastLoggedReason = null;
+        private static bool _lastDiagLocalDuo = false;
+        private static int _lastDiagNetType = 0;
+        private static int _lastDiagParty = 0;
+
+        // Directive v1.2.1-Perf-1 (Task 1): Static reflection & 16ms TTL caches
+        private static readonly object _cacheLock = new object();
+        private static bool _rmReflectionInit = false;
+        private static PropertyInfo _rmInstProp;
+        private static PropertyInfo _rmNetProp;
+        private static PropertyInfo _rmSpProp;
+        private static PropertyInfo _rmStateProp;
+        private static MethodInfo _rmDebugStateMethod;
+        private static readonly Dictionary<Type, PropertyInfo> _netTypeProps = new Dictionary<Type, PropertyInfo>();
+        private static readonly Dictionary<Type, PropertyInfo> _netConnectedProps = new Dictionary<Type, PropertyInfo>();
+        private static readonly Dictionary<Type, PropertyInfo> _statePlayersProps = new Dictionary<Type, PropertyInfo>();
+        private static readonly Dictionary<Type, PropertyInfo> _playerNetIdProps = new Dictionary<Type, PropertyInfo>();
+
+        private static readonly ObserverModeConfig _cachedConfig = new ObserverModeConfig();
+        private static volatile bool _hasCachedActive = false;
+        private static volatile bool _cachedActive = false;
+        private static long _lastCacheTicks = 0L;
+        private static readonly long CacheTtlTicks = Math.Max(1L, (long)(System.Diagnostics.Stopwatch.Frequency * 0.016));
+
+        public static void InvalidateCache()
+        {
+            _hasCachedActive = false;
+            _lastCacheTicks = 0L;
+        }
+
+        private static void EnsureRunManagerReflection()
+        {
+            if (_rmReflectionInit) return;
+            lock (_cacheLock)
+            {
+                if (_rmReflectionInit) return;
+                Type rmType = typeof(MegaCrit.Sts2.Core.Runs.RunManager);
+                BindingFlags instFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                _rmInstProp = rmType.GetProperty("Instance", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                _rmNetProp = rmType.GetProperty("NetService", instFlags);
+                _rmSpProp = rmType.GetProperty("IsSingleplayerOrFakeMultiplayer", instFlags);
+                _rmStateProp = rmType.GetProperty("State", instFlags);
+                _rmDebugStateMethod = rmType.GetMethod("DebugOnlyGetState", instFlags, null, Type.EmptyTypes, null);
+                _rmReflectionInit = true;
+            }
+        }
+
+        private static PropertyInfo GetCachedInstanceProp(Dictionary<Type, PropertyInfo> map, Type t, string propName)
+        {
+            if (t == null) return null;
+            lock (_cacheLock)
+            {
+                PropertyInfo p;
+                if (map.TryGetValue(t, out p)) return p;
+                p = t.GetProperty(propName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                map[t] = p;
+                return p;
+            }
+        }
 
         /// <summary>
         /// #5.177 Task 1.4: one clear line per mode change (startup, first room entry, duo host up).
@@ -262,17 +358,45 @@ namespace AiTeammate
                 if (rt == null) return;
                 string reason = _lastReason;
                 if (string.IsNullOrEmpty(reason)) reason = active ? "manual-or-auto" : "local-ai-control";
-                string sig = (active ? "1" : "0") + "|" + reason + "|" + (rt.IsLocalDuoHostActive ? "1" : "0")
-                    + "|" + rt.NetGameType + "|" + rt.PlayerCount;
-                if (sig == _lastDiagSignature) return;
-                _lastDiagSignature = sig;
+                int party = Math.Max(1, rt.PlayerCount);
+                if (_hasLastDiag
+                    && active == _lastDiagActive
+                    && rt.IsLocalDuoHostActive == _lastDiagLocalDuo
+                    && rt.NetGameType == _lastDiagNetType
+                    && party == _lastDiagParty
+                    && string.Equals(reason, _lastLoggedReason, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                _hasLastDiag = true;
+                _lastDiagActive = active;
+                _lastLoggedReason = reason;
+                _lastDiagLocalDuo = rt.IsLocalDuoHostActive;
+                _lastDiagNetType = rt.NetGameType;
+                _lastDiagParty = party;
                 string line = string.Format(
                     "[AiTeammate][Observer] active={0} reason={1} localDuo={2} netType={3} party={4}",
-                    active, reason, rt.IsLocalDuoHostActive, rt.NetGameType, Math.Max(1, rt.PlayerCount));
+                    active, reason, rt.IsLocalDuoHostActive, rt.NetGameType, party);
                 try { BattleTraceRecorder.SafePrint(line); }
                 catch { Console.WriteLine(line); }
             }
             catch { }
+        }
+
+        public static bool IsNetObjectConnected(object net)
+        {
+            if (net == null) return false;
+            try
+            {
+                PropertyInfo connProp = GetCachedInstanceProp(_netConnectedProps, net.GetType(), "IsConnected");
+                if (connProp != null)
+                {
+                    object cv = connProp.GetValue(net, null);
+                    if (cv is bool) return (bool)cv;
+                }
+            }
+            catch { }
+            return true;
         }
 
         /// <summary>Reflective, fail-safe runtime detection. No hard type dependency on RunManager in tests.</summary>
@@ -281,20 +405,38 @@ namespace AiTeammate
             ObserverRuntimeInfo info = new ObserverRuntimeInfo();
             try
             {
-                var rmType = typeof(MegaCrit.Sts2.Core.Runs.RunManager);
-                var instProp = rmType.GetProperty("Instance",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                object rm = instProp != null ? instProp.GetValue(null, null) : null;
-                if (rm == null) return info;
+                EnsureRunManagerReflection();
+                object rm = _rmInstProp != null ? _rmInstProp.GetValue(null, null) : null;
+                if (rm == null)
+                {
+                    var activeHostSvc = HybridRoomRoster.GetActiveHostService();
+                    if (activeHostSvc != null && activeHostSvc.IsConnected && HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        info.HasNetService = true;
+                        info.NetGameType = (int)activeHostSvc.Type;
+                        info.IsLocalDuoHostActive = DetectLocalDuoHost(activeHostSvc);
+                        info.HasHybridManagedBots = !info.IsLocalDuoHostActive && info.NetGameType == 2;
+                    }
+                    return info;
+                }
 
-                var netProp = rmType.GetProperty("NetService",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                object net = netProp != null ? netProp.GetValue(rm, null) : null;
+                object net = _rmNetProp != null ? _rmNetProp.GetValue(rm, null) : null;
+                if (net != null && !IsNetObjectConnected(net))
+                {
+                    net = null;
+                }
+                if (net == null)
+                {
+                    var activeHostSvc = HybridRoomRoster.GetActiveHostService();
+                    if (activeHostSvc != null && activeHostSvc.IsConnected)
+                    {
+                        net = activeHostSvc;
+                    }
+                }
                 info.HasNetService = net != null;
                 if (net != null)
                 {
-                    var typeProp = net.GetType().GetProperty("Type",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    PropertyInfo typeProp = GetCachedInstanceProp(_netTypeProps, net.GetType(), "Type");
                     object tv = typeProp != null ? typeProp.GetValue(net, null) : null;
                     if (tv != null)
                     {
@@ -302,31 +444,24 @@ namespace AiTeammate
                         catch { info.NetGameType = 0; }
                     }
                 }
-                var spProp = rmType.GetProperty("IsSingleplayerOrFakeMultiplayer",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (spProp != null)
+                if (_rmSpProp != null)
                 {
-                    object sp = spProp.GetValue(rm, null);
+                    object sp = _rmSpProp.GetValue(rm, null);
                     if (sp is bool) info.IsSingleplayerOrFakeMultiplayer = (bool)sp;
                 }
                 // #5.177 Task 1.2: consult LocalDuoHost's own state (Godot-free static, never throws)
                 // so our loopback human+AI duo is not mistaken for a remote room.
                 info.IsLocalDuoHostActive = DetectLocalDuoHost(net);
-                var stProp = rmType.GetProperty("State",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                object state = stProp != null ? stProp.GetValue(rm, null) : null;
-                if (state == null)
+                info.HasHybridManagedBots = !info.IsLocalDuoHostActive && info.NetGameType == 2 && HybridRoomRoster.HasHybridRealMultiplayerBots();
+                object state = _rmStateProp != null ? _rmStateProp.GetValue(rm, null) : null;
+                if (state == null && _rmDebugStateMethod != null)
                 {
-                    var stMethod = rmType.GetMethod("DebugOnlyGetState",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
-                        null, Type.EmptyTypes, null);
-                    if (stMethod != null) state = stMethod.Invoke(rm, null);
+                    state = _rmDebugStateMethod.Invoke(rm, null);
                 }
                 info.HasRunState = state != null;
                 if (state != null)
                 {
-                    var plProp = state.GetType().GetProperty("Players",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    PropertyInfo plProp = GetCachedInstanceProp(_statePlayersProps, state.GetType(), "Players");
                     var players = plProp != null ? plProp.GetValue(state, null) as System.Collections.IEnumerable : null;
                     if (players != null)
                     {

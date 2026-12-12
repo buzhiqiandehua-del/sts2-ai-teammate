@@ -3,6 +3,7 @@ using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Net.Http;
@@ -5688,6 +5689,198 @@ namespace AiTeammate
             return sb.ToString();
         }
 
+        private static readonly ConcurrentDictionary<string, string> _upperEntryCache =
+            new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+
+        public static string GetCachedUpperEntry(CardModel c)
+        {
+            if (c == null || c.Id == null || string.IsNullOrEmpty(c.Id.Entry)) return "";
+            string entry = c.Id.Entry;
+            string upper;
+            if (_upperEntryCache.TryGetValue(entry, out upper)) return upper;
+            upper = entry.ToUpperInvariant();
+            _upperEntryCache[entry] = upper;
+            return upper;
+        }
+
+        private static ulong Fnv1aMix64(ulong h, ulong val)
+        {
+            unchecked
+            {
+                h ^= val & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 8) & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 16) & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 24) & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 32) & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 40) & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 48) & 0xFFUL; h *= 1099511628211UL;
+                h ^= (val >> 56) & 0xFFUL; h *= 1099511628211UL;
+                return h;
+            }
+        }
+
+        private static ulong Fnv1aMixInt(ulong h, int val)
+        {
+            return Fnv1aMix64(h, unchecked((ulong)(uint)val));
+        }
+
+        private static ulong Fnv1aMixString(ulong h, string s)
+        {
+            if (string.IsNullOrEmpty(s)) return Fnv1aMixInt(h, 0);
+            unchecked
+            {
+                for (int i = 0; i < s.Length; i++)
+                {
+                    h ^= (ulong)s[i];
+                    h *= 1099511628211UL;
+                }
+                return h;
+            }
+        }
+
+        private static ulong SplitMix64(ulong z)
+        {
+            unchecked
+            {
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
+                return z ^ (z >> 31);
+            }
+        }
+
+        private static ulong BuildSingleCardHash(CardModel c, Player p2)
+        {
+            if (c == null) return 0UL;
+            ulong h = 14695981039346656037UL;
+            string entry = (c.Id != null) ? (c.Id.Entry ?? "") : c.GetType().Name;
+            h = Fnv1aMixString(h, entry);
+            h = Fnv1aMixInt(h, c.IsUpgraded ? 1 : 0);
+            int effCost = 0;
+            try
+            {
+                if (c.EnergyCost != null)
+                {
+                    effCost = c.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All);
+                }
+            }
+            catch { effCost = -1; }
+            h = Fnv1aMixInt(h, effCost);
+            return h;
+        }
+
+        /// <summary>
+        /// Directive v1.2.1-Perf-1 (Task 3.1): Zero-allocation 64-bit FNV-1a state hash
+        /// covering every dimension of BuildBeamStateKey plus actor/enemy HP/block/pile counts.
+        /// </summary>
+        public static long BuildBeamStateHash(CombatState cs, Player p2, BeamNode node)
+        {
+            unchecked
+            {
+                ulong h = 14695981039346656037UL;
+                var sim = node != null ? node.Sim : null;
+                if (sim != null)
+                {
+                    h = Fnv1aMixInt(h, sim.SimEnergy);
+                    h = Fnv1aMixInt(h, sim.SimStars);
+                    h = Fnv1aMixInt(h, sim.SimActorBlock);
+                    h = Fnv1aMixInt(h, sim.SimCardsPlayedThisTurn);
+                    h = Fnv1aMixInt(h, sim.SimSkillsPlayedThisTurn);
+                    h = Fnv1aMixInt(h, sim.SimFreeCard ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimBulletTimeFreeHand ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimFreeAttack ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimFreeSkill ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimFreePower ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimFreePowerCount);
+                    h = Fnv1aMixInt(h, sim.SimEnergySpentThisTurn);
+                    h = Fnv1aMixInt(h, sim.SimFocusDelta);
+                    h = Fnv1aMixInt(h, sim.SimOrbCapacity);
+                    if (sim.SimOrbs != null)
+                    {
+                        h = Fnv1aMixInt(h, sim.SimOrbs.Count);
+                        for (int oi = 0; oi < sim.SimOrbs.Count; oi++)
+                        {
+                            var o = sim.SimOrbs[oi];
+                            h = Fnv1aMixInt(h, (int)o.Kind);
+                            h = Fnv1aMixInt(h, o.BasePassive);
+                            h = Fnv1aMixInt(h, o.EvokeAccum);
+                        }
+                    }
+                    h = Fnv1aMixInt(h, sim.SimBurstRemaining);
+                    h = Fnv1aMixInt(h, sim.SimPoisonExtraTicks);
+                    h = Fnv1aMixInt(h, sim.SimEnvenomAmount);
+                    h = Fnv1aMixInt(h, sim.SimAccuracyAmount);
+                    h = Fnv1aMixInt(h, sim.SimAfterimageAmount);
+                    h = Fnv1aMixInt(h, sim.SimPhantomBladesAmount);
+                    h = Fnv1aMixInt(h, sim.SimSlyFreeCardsThisTurn);
+                    h = Fnv1aMixInt(h, sim.SimOstyAlive ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimOstyHp);
+                    h = Fnv1aMixInt(h, sim.SimForgeBonus);
+                    h = Fnv1aMixInt(h, sim.SimFoolActive ? sim.SimArrowsReady : 0);
+                }
+
+                // Order-independent commutative hash of remaining hand cards (sum + xor)
+                if (p2 != null && p2.PlayerCombatState != null)
+                {
+                    if (p2.Creature != null)
+                    {
+                        h = Fnv1aMixInt(h, p2.Creature.CurrentHp);
+                        h = Fnv1aMixInt(h, p2.Creature.Block);
+                    }
+                    if (p2.PlayerCombatState.DrawPile != null && p2.PlayerCombatState.DrawPile.Cards != null)
+                    {
+                        h = Fnv1aMixInt(h, p2.PlayerCombatState.DrawPile.Cards.Count);
+                    }
+                    if (p2.PlayerCombatState.DiscardPile != null && p2.PlayerCombatState.DiscardPile.Cards != null)
+                    {
+                        h = Fnv1aMixInt(h, p2.PlayerCombatState.DiscardPile.Cards.Count);
+                    }
+                    if (p2.PlayerCombatState.Hand != null && p2.PlayerCombatState.Hand.Cards != null)
+                    {
+                        var cards = p2.PlayerCombatState.Hand.Cards;
+                        ulong handSum = 0UL;
+                        ulong handXor = 0UL;
+                        int handCount = 0;
+                        for (int i = 0; i < cards.Count; i++)
+                        {
+                            var c = cards[i];
+                            if (c == null || (node != null && node.Used != null && node.Used.Contains(c))) continue;
+                            if (sim != null && sim.SimDiscardedCards.Contains(c)) continue;
+                            ulong ch = SplitMix64(BuildSingleCardHash(c, p2));
+                            handSum += ch;
+                            handXor ^= ch;
+                            handCount++;
+                        }
+                        h = Fnv1aMixInt(h, handCount);
+                        h = Fnv1aMix64(h, handSum);
+                        h = Fnv1aMix64(h, handXor);
+                    }
+                }
+
+                if (cs != null && cs.Enemies != null && sim != null)
+                {
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        var e = cs.Enemies[i];
+                        if (e == null || !e.IsAlive) continue;
+                        int ed = sim.SimExtraDamage.ContainsKey(e) ? sim.SimExtraDamage[e] : 0;
+                        int dm = sim.SimDoomAdded.ContainsKey(e) ? sim.SimDoomAdded[e] : 0;
+                        int ps = sim.SimPoisonAdded.ContainsKey(e) ? sim.SimPoisonAdded[e] : 0;
+                        int vl = sim.SimAddedVulnerable.Contains(e) ? 1 : 0;
+                        int wk = sim.SimAddedWeak.Contains(e) ? 1 : 0;
+                        h = Fnv1aMixInt(h, i);
+                        h = Fnv1aMixInt(h, e.CurrentHp);
+                        h = Fnv1aMixInt(h, e.Block);
+                        h = Fnv1aMixInt(h, ed);
+                        h = Fnv1aMixInt(h, dm);
+                        h = Fnv1aMixInt(h, ps);
+                        h = Fnv1aMixInt(h, vl);
+                        h = Fnv1aMixInt(h, wk);
+                    }
+                }
+                return (long)h;
+            }
+        }
+
         private static string BuildBeamStateKey(CombatState cs, Player p2, BeamNode node)
         {
             var sb = new System.Text.StringBuilder(128);
@@ -5793,29 +5986,41 @@ namespace AiTeammate
         /// </summary>
         public static void GetEffectiveBeamBudget(CombatState cs, out int maxNodes, out int maxBeamWidth)
         {
-            maxNodes = 4000;
-            maxBeamWidth = 28;
-            if (!FlowCoordinator.IsHighPerformanceCombatAiEffective()
-                && !HeadlessClimbRuntime.IsHeadlessActive)
+            if (HeadlessClimbRuntime.IsHeadlessActive || LocalDuoHost.IsDualAiTestEnv())
             {
-                maxNodes = 600;
-                maxBeamWidth = 10;
+                maxNodes = 4000;
+                maxBeamWidth = 28;
+                return;
             }
+            if (FlowCoordinator.IsHighPerformanceCombatAiEffective())
+            {
+                maxNodes = 1800;
+                maxBeamWidth = 20;
+                return;
+            }
+            maxNodes = 600;
+            maxBeamWidth = 10;
         }
 
         /// <summary>
-        /// #5.262b: Wall-clock cap (ms) for Beam expansion in rendered Smooth Mode.
-        /// Returns 25.0 ms when rendered Smooth Mode is active across 2P/3P/4P;
-        /// returns 0.0 (uncapped by Smooth-Mode budget) in High Performance or Headless mode.
+        /// #5.262b / v1.2.1-Perf-1 / v1.2.0-M2.6: Wall-clock cap (ms) for Beam expansion.
+        /// Headless/AutoTest: 0.0 (uncapped); Hybrid MP: 60.0ms; Rendered HighPerf: 90.0ms; Rendered Smooth: 35.0ms.
         /// </summary>
         public static double GetEffectiveBeamTimeBudgetMs()
         {
-            if (!FlowCoordinator.IsHighPerformanceCombatAiEffective()
-                && !HeadlessClimbRuntime.IsHeadlessActive)
+            if (HeadlessClimbRuntime.IsHeadlessActive || LocalDuoHost.IsDualAiTestEnv())
             {
-                return 25.0;
+                return 0.0;
             }
-            return 0.0;
+            if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+            {
+                return 60.0;
+            }
+            if (FlowCoordinator.IsHighPerformanceCombatAiEffective())
+            {
+                return 90.0;
+            }
+            return 35.0;
         }
 
         /// <summary>
@@ -6883,8 +7088,8 @@ namespace AiTeammate
                 BeamNode rootNode = beam[0];
                 double bestCompleteTerminal = EvaluateTerminalBeamScore(cs, p2, startEnergy, bestComplete);
                 var allCandidateNodes = new List<BeamNode>();
-                var visitedStates = new Dictionary<string, double>(StringComparer.Ordinal);
-                visitedStates[BuildBeamStateKey(cs, p2, beam[0])] = bestCompleteTerminal;
+                var visitedStates = new Dictionary<long, double>();
+                visitedStates[BuildBeamStateHash(cs, p2, beam[0])] = bestCompleteTerminal;
                 int nodesEvaluated = 1;
                 int maxBeamNodes, maxBeamWidth;
                 GetEffectiveBeamBudget(cs, out maxBeamNodes, out maxBeamWidth);
@@ -6893,14 +7098,14 @@ namespace AiTeammate
                 int maxDepth = Math.Min(10, p2.PlayerCombatState.Hand.Cards.Count + (p2.PotionSlots != null ? p2.PotionSlots.Count : 0));
                 for (int depth = 0; depth < maxDepth; depth++)
                 {
-                    if (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit) break;
-                    if (smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs) break;
+                    if (depth > 0 && (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
+                    if (depth > 0 && smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs) break;
                     var nextBeam = new List<BeamNode>();
                     for (int bi = 0; bi < beam.Count; bi++)
                     {
                         BeamNode node = beam[bi];
-                        if (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit) break;
-                        if (smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                        if (depth > 0 && (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
+                        if (depth > 0 && smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
                         {
                             beamTimeBudgetHit = true;
                             break;
@@ -6997,7 +7202,7 @@ namespace AiTeammate
                             // Directive #5.160 Defect sequencing rules: HelixDrill, FTL, Compact, Synchronize, SignalBoost, Barrage/Dualcast
                             if (cand.CardModel != null && cand.CardModel.Id != null)
                             {
-                                string cIdUpper = cand.CardModel.Id.Entry.ToUpperInvariant();
+                                string cIdUpper = GetCachedUpperEntry(cand.CardModel);
                                 if (cIdUpper.Contains("HELIX_DRILL"))
                                 {
                                     if (node.Sim != null && node.Sim.SimEnergySpentThisTurn == 0) orderBonus -= 500.0;
@@ -7024,7 +7229,7 @@ namespace AiTeammate
                                     for (int oi = 0; oi < cands.Count; oi++)
                                     {
                                         if (oi == ci) continue;
-                                        if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && cands[oi].CardModel.Id.Entry.ToUpperInvariant().Contains("SYNCHRONIZE"))
+                                        if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && GetCachedUpperEntry(cands[oi].CardModel).Contains("SYNCHRONIZE"))
                                         {
                                             hasUnusedSync = true;
                                             break;
@@ -7042,7 +7247,7 @@ namespace AiTeammate
                                     for (int oi = 0; oi < cands.Count; oi++)
                                     {
                                         if (oi == ci) continue;
-                                        if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && cands[oi].CardModel.Id.Entry.ToUpperInvariant().Contains("SIGNAL_BOOST"))
+                                        if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && GetCachedUpperEntry(cands[oi].CardModel).Contains("SIGNAL_BOOST"))
                                         {
                                             hasUnusedSig = true;
                                             break;
@@ -7059,7 +7264,13 @@ namespace AiTeammate
                                 }
                             }
                             scored.Add(new KeyValuePair<double, NativePlannedAction>(s + orderBonus, cand));
+                            if (depth > 0 && smoothTimeBudgetMs > 0.0 && ((ci + 1) & 15) == 0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                            {
+                                beamTimeBudgetHit = true;
+                                break;
+                            }
                         }
+                        if (beamTimeBudgetHit) break;
                         scored.Sort(delegate(KeyValuePair<double, NativePlannedAction> a, KeyValuePair<double, NativePlannedAction> b)
                         {
                             return b.Key.CompareTo(a.Key);
@@ -7090,7 +7301,7 @@ namespace AiTeammate
                             };
                             nodesEvaluated++;
                             double termChild = EvaluateTerminalBeamScore(cs, p2, startEnergy, child);
-                            string stateKey = BuildBeamStateKey(cs, p2, child);
+                            long stateKey = BuildBeamStateHash(cs, p2, child);
                             double prevBest;
                             // #5.169: a potion's payoff is DEFERRED — its own step terminal is negative
                             // (it carries the conservation cost), so the greedy dominance check would
@@ -7110,7 +7321,7 @@ namespace AiTeammate
                                 bestCompleteTerminal = termChild;
                                 bestComplete = child;
                             }
-                            if (smoothTimeBudgetMs > 0.0 && (nodesEvaluated & 31) == 0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                            if (depth > 0 && smoothTimeBudgetMs > 0.0 && (nodesEvaluated & 15) == 0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
                             {
                                 beamTimeBudgetHit = true;
                                 break;
@@ -7292,6 +7503,7 @@ namespace AiTeammate
                     result.Add(bestComplete.Steps[i]);
                 }
 
+                PerfDiagTracker.RecordBeamSearch(sw.Elapsed.TotalMilliseconds, nodesEvaluated);
                 // #5.152 Capture SearchTreeDebugSnapshot for live Godot inspector UI
                 SearchTreeDebugSnapshot capturedSnap = null;
                 try

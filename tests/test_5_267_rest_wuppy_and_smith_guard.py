@@ -26,7 +26,7 @@ from pathlib import Path
 
 REPO = Path(r"F:\dev\AiTeammate")
 STS2_DIR = Path(r"F:\SteamLibrary\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64")
-MOD_DIR = Path(r"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate")
+MOD_DIR = Path(r"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate-v1.1.1-core")
 CSC = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 DOTNET = r"C:\Program Files\dotnet\dotnet.exe"
 
@@ -65,7 +65,7 @@ public static class Test5267Runner
     public static int Main(string[] args)
     {
         string stsDir = @"F:\SteamLibrary\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64";
-        string modDir = @"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate";
+        string modDir = @"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate-v1.1.1-core";
         string scratchBin = @"F:\dev\AiTeammate\scratch\bin";
         AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, System.ResolveEventArgs e)
         {
@@ -124,7 +124,7 @@ public static class Test5267Runner
         Check(sRestoreNone < -500.0, "QuestSemantics rejects restore when !WuppyNeedsRestore");
 
         // 3. AlphaDefectVocab.ContainsKey on real deployed vocab files
-        string modDir = @"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate";
+        string modDir = @"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate-v1.1.1-core";
         string defectVocabPath = Path.Combine(modDir, "vocab_defect_v19.json");
         string ironcladVocabPath = Path.Combine(modDir, "vocab_ironclad_v28.json");
         var defectVocab = AlphaDefectVocab.LoadFromFile(defectVocabPath);

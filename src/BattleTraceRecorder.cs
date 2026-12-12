@@ -18181,21 +18181,32 @@ namespace AiTeammate
                 var ch = actor.Character;
                 if (ch != null && ch.Id != null && !string.IsNullOrEmpty(ch.Id.Entry))
                 {
-                    string e = ch.Id.Entry.ToUpperInvariant();
+                    string e = ch.Id.Entry.Trim().ToUpperInvariant();
+                    if (ModTextSemanticScorer.IsThirdPartyModEntity(ch))
+                    {
+                        return e;
+                    }
                     if (e.Contains("NECRO")) return "NECROBINDER";
                     if (e.Contains("REGENT")) return "REGENT";
                     if (e.Contains("DEFECT")) return "DEFECT";
                     if (e.Contains("IRONCLAD")) return "IRONCLAD";
                     if (e.Contains("SILENT")) return "SILENT";
                     if (e.Contains("FOOL")) return "FOOL";
-                    return "";
+                    return e;
+                }
+                if (ch != null && ModTextSemanticScorer.IsThirdPartyModEntity(ch))
+                {
+                    return ch.GetType().Name.Trim().ToUpperInvariant();
                 }
             }
             catch { }
             try
             {
-                if (actor.Character != null && actor.Character.CardPool != null)
+                if (actor.Character != null && !ModTextSemanticScorer.IsThirdPartyModEntity(actor.Character)
+                    && actor.Character.CardPool != null)
+                {
                     return NormalizePoolClassName(actor.Character.CardPool.GetType().Name);
+                }
             }
             catch { }
             return "";
@@ -18658,11 +18669,7 @@ namespace AiTeammate
             int silentAfterimageCount = 0, silentFanOfKnivesCount = 0, silentEnvenomCount = 0;
             int silentDefensiveCount = 0;
             int silentEarlyTempoCount = 0;
-            bool isSilentActorCand = false;
-            if (actor != null && actor.Character != null && actor.Character.Id != null && actor.Character.Id.Entry != null)
-            {
-                isSilentActorCand = actor.Character.Id.Entry.ToUpperInvariant().Contains("SILENT");
-            }
+            bool isSilentActorCand = (ResolveActorCharacterClass(actor) == "SILENT");
             string normTargetCard = LearnedValueStore.NormalizeCardKey(cardId);
 
             if (actor != null && actor.Deck != null && actor.Deck.Cards != null)

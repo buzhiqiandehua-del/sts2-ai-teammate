@@ -934,6 +934,7 @@ namespace AiTeammate
         public static double ScoreCardDeepSetsResidual(CardModel candidate, Player actor, RunState runState)
         {
             LastDsDelta = 0.0;
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor)) return 0.0;
             MaybeReload();
             if (!_loaded || candidate == null) return 0.0;
             EnsureBuffers();
@@ -988,6 +989,7 @@ namespace AiTeammate
         public static double ScoreRelicIdMarginalResidual(string relicId, Player actor, RunState runState)
         {
             LastRelicDelta = 0.0;
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor)) return 0.0;
             MaybeReload();
             if (!_loaded || string.IsNullOrEmpty(relicId)) return 0.0;
             EnsureBuffers();

@@ -782,7 +782,7 @@ namespace AiTeammate
                 Player p = cs.Players[i];
                 if (p == null) continue;
                 ActorPhaseSnapshot snap = BuildPlayerSnapshot(cs, cm, p);
-                if (p.NetId >= 2UL)
+                if (LocalSquadManager5_209.IsAiBot(p))
                 {
                     botSnaps.Add(snap);
                     teamSnaps.Add(snap);

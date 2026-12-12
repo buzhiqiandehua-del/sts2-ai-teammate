@@ -113,7 +113,12 @@ namespace AiTeammate
 
 		public override void _Process(double delta)
 		{
-			bool flag = FlowCoordinator.FloatingEndTurnEnabled && EndTurnHandlerFallbackPatch.IsP1TurnActive() && EndTurnHandlerFallbackPatch.IsCombatUiPresent();
+			if (!FlowCoordinator.FloatingEndTurnEnabled)
+			{
+				if (base.Visible) base.Visible = false;
+				return;
+			}
+			bool flag = EndTurnHandlerFallbackPatch.IsP1TurnActive() && EndTurnHandlerFallbackPatch.IsCombatUiPresent();
 			if (!TurnCoordinator.IsInCombat())
 			{
 				_hintShown = false;

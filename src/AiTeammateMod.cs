@@ -699,6 +699,15 @@ namespace AiTeammate
                     GD.Print("[AiTeammate] Hooked NMerchantRoom._Ready (P2 Shop Room Enter Hook).");
                 }
 
+                // M2.12 Task 1: MerchantRoom.BeforeExit -> MerchantSynchronizer.WaitForAllPlayersLeaving()
+                // would await every lobby PlayerId forever unless the managed AI bots are marked as leaving.
+                var mMerchantBeforeExit = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Rooms.MerchantRoom), "BeforeExit");
+                if (mMerchantBeforeExit != null)
+                {
+                    harmony.Patch(mMerchantBeforeExit, new HarmonyMethod(typeof(FlowPatches.ShopFlowPatches), "MerchantRoomBeforeExitPrefix"), null);
+                    GD.Print("[AiTeammate] Patched MerchantRoom.BeforeExit (shop-exit sync barrier).");
+                }
+
                 var mDoLocal = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Multiplayer.Game.OneOffSynchronizer), "DoLocalMerchantCardRemoval");
                 if (mDoLocal != null)
                 {
@@ -1072,7 +1081,9 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
                     {
 
-                        harmony.Patch(relicScreenMethod, new HarmonyMethod(typeof(FlowPatches.RelicSelectFromScreenPatch), "Prefix"), null);
+                        harmony.Patch(relicScreenMethod,
+                            new HarmonyMethod(typeof(FlowPatches.RelicSelectFromScreenPatch), "Prefix"),
+                            new HarmonyMethod(typeof(FlowPatches.CardSelectHybridCleanupPatch), "Postfix"));
 
                         GD.Print("[AiTeammate] Patched RelicSelectCmd.FromChooseARelicScreen (Relic Autopilot Path A).");
 
@@ -1177,7 +1188,9 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         if (m.Name == "Reset" || m.Name == "ShouldSelectLocalCard" || m.Name == "ReportSoftlock" || m.Name.StartsWith("get_") || m.Name == ".cctor") continue;
                         try
                         {
-                            harmony.Patch(m, new HarmonyMethod(typeof(FlowPatches.CardSelectCmdProbePatch), "Prefix"), null);
+                            harmony.Patch(m,
+                                new HarmonyMethod(typeof(FlowPatches.CardSelectCmdProbePatch), "Prefix"),
+                                new HarmonyMethod(typeof(FlowPatches.CardSelectHybridCleanupPatch), "Postfix"));
                             GD.Print("[AiTeammate] Attached probe to CardSelectCmd." + m.Name);
                             // #5.213: local bots answer FromHand card grids without a remote choice.
                             if (m.Name == "FromHand")
@@ -1427,6 +1440,46 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
                 }
 
+                // --- Directive v1.2.0-M2.13: rest-site / event room exit barriers ---
+                try
+                {
+                    MethodInfo mRestExit = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Rooms.RestSiteRoom), "Exit", new Type[] { typeof(MegaCrit.Sts2.Core.Runs.IRunState) });
+                    if (mRestExit != null)
+                    {
+                        harmony.Patch(mRestExit, new HarmonyMethod(typeof(FlowPatches.RoomExitBarrierPatches), "RestSiteRoomExitPrefix"), null);
+                        GD.Print("[AiTeammate] Patched RestSiteRoom.Exit (rest-exit barrier, loopback skip release).");
+                    }
+                    else { GD.PrintErr("[AiTeammate] INIT-FAIL: RestSiteRoom.Exit not found"); }
+                }
+                catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: RestSiteRoom.Exit: " + ex.Message); }
+
+                try
+                {
+                    MethodInfo mEventExit = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Rooms.EventRoom), "Exit", new Type[] { typeof(MegaCrit.Sts2.Core.Runs.IRunState) });
+                    if (mEventExit != null)
+                    {
+                        harmony.Patch(mEventExit, new HarmonyMethod(typeof(FlowPatches.RoomExitBarrierPatches), "EventRoomExitPrefix"), null);
+                        GD.Print("[AiTeammate] Patched EventRoom.Exit (event-exit choice convergence).");
+                    }
+                    else { GD.PrintErr("[AiTeammate] INIT-FAIL: EventRoom.Exit not found"); }
+                }
+                catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: EventRoom.Exit: " + ex.Message); }
+
+                try
+                {
+                    if (eventSyncType != null)
+                    {
+                        MethodInfo mAwaitPending = AccessTools.Method(eventSyncType, "AwaitPendingOptionTasks", Type.EmptyTypes);
+                        if (mAwaitPending != null)
+                        {
+                            harmony.Patch(mAwaitPending, new HarmonyMethod(typeof(FlowPatches.RoomExitBarrierPatches), "AwaitPendingOptionTasksPrefix"), null);
+                            GD.Print("[AiTeammate] Patched EventSynchronizer.AwaitPendingOptionTasks (loopback 8s fuse).");
+                        }
+                        else { GD.PrintErr("[AiTeammate] INIT-FAIL: EventSynchronizer.AwaitPendingOptionTasks not found"); }
+                    }
+                }
+                catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: EventSynchronizer.AwaitPendingOptionTasks: " + ex.Message); }
+
 
 
             try
@@ -1443,6 +1496,44 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 {
                     harmony.Patch(refreshEnabledMethod, null, new HarmonyMethod(typeof(FlowPatches.EndTurnButtonRefreshEnabledPostfixPatch), "Postfix"));
                     GD.Print("[AiTeammate] Patched NEndTurnButton.RefreshEnabled (Play-phase visibility self-healing).");
+                }
+                var afterEndedMethod = AccessTools.Method(endTurnBtnType, "AfterPlayerEndedTurn");
+                if (afterEndedMethod != null)
+                {
+                    harmony.Patch(afterEndedMethod,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "Prefix"),
+                        null,
+                        null,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "Finalizer"));
+                    GD.Print("[AiTeammate] Patched NEndTurnButton.AfterPlayerEndedTurn (Prefix+Finalizer host NetId guard).");
+                }
+                var afterUnendedMethod = AccessTools.Method(endTurnBtnType, "AfterPlayerUnendedTurn");
+                if (afterUnendedMethod != null)
+                {
+                    harmony.Patch(afterUnendedMethod,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "Prefix"),
+                        null,
+                        null,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "Finalizer"));
+                    GD.Print("[AiTeammate] Patched NEndTurnButton.AfterPlayerUnendedTurn (Prefix+Finalizer host NetId guard).");
+                }
+                var pulseVfxMethod = AccessTools.Method(endTurnBtnType, "StartOrStopPulseVfx");
+                if (pulseVfxMethod != null)
+                {
+                    harmony.Patch(pulseVfxMethod,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "ScopePrefix"),
+                        null,
+                        null,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "Finalizer"));
+                }
+                var onTurnStartedMethod = AccessTools.Method(endTurnBtnType, "OnTurnStarted");
+                if (onTurnStartedMethod != null)
+                {
+                    harmony.Patch(onTurnStartedMethod,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "ScopePrefix"),
+                        null,
+                        null,
+                        new HarmonyMethod(typeof(FlowPatches.EndTurnButtonPlayerEventGuardPatch), "Finalizer"));
                 }
             }
             catch (Exception ex)
@@ -1688,7 +1779,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: Directive #5.169 — 2026-11-19 Teammate-Aware Ally Buffs, Full 67-Potion Semantics & Potion-in-Beam-Search");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.2.0 — 2026-12-12 Hybrid Online Multiplayer + STS2 v0.115.0 Adaptation + All-Room Black-Screen Closure");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -2561,13 +2652,31 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 {
                     harmony.Patch(upaExec,
                         new HarmonyMethod(typeof(CoordinatorPatches), "UsePotionActionPrefix"),
-                        new HarmonyMethod(typeof(CoordinatorPatches), "UsePotionActionPostfix"));
-                    GD.Print("[AiTeammate][Coord] Hooked UsePotionAction.ExecuteAction (potion transition guard #5.34).");
+                        null,
+                        null,
+                        new HarmonyMethod(typeof(CoordinatorPatches), "UsePotionActionFinalizer"));
+                    GD.Print("[AiTeammate][Coord] Hooked UsePotionAction.ExecuteAction (Prefix+Finalizer async Task guard #5.34/M2.8).");
                 }
             }
             catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: Potion hooks: " + ex.Message); }
 
             try { var rq=AccessTools.Method(typeof(MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSynchronizer),"RequestEnqueue",new Type[]{typeof(MegaCrit.Sts2.Core.GameActions.GameAction)}); if(rq!=null){ harmony.Patch(rq,new HarmonyMethod(typeof(ActionQueueOwnerPatch),"Prefix")); GD.Print("[AiTeammate][Coord] Hooked ActionQueueSynchronizer.RequestEnqueue (owner hard gate #5.18)."); } } catch(Exception ex){ GD.PrintErr("[AiTeammate] INIT-FAIL: ActionQueueSynchronizer.RequestEnqueue: "+ex.Message); }
+            try
+            {
+                MethodInfo mWaitResume = AccessTools.Method(typeof(GameAction), "WaitForActionToResumeExecutingAfterPlayerChoice");
+                if (mWaitResume != null)
+                {
+                    harmony.Patch(mWaitResume, new HarmonyMethod(typeof(HybridActionResumeAfterChoicePatch), "WaitForResumePrefix"), null);
+                    GD.Print("[AiTeammate][Hybrid] Hooked GameAction.WaitForActionToResumeExecutingAfterPlayerChoice.");
+                }
+                MethodInfo mResumeAfter = AccessTools.Method(typeof(MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSynchronizer), "ResumeActionAfterPlayerChoice", new Type[] { typeof(uint) });
+                if (mResumeAfter != null)
+                {
+                    harmony.Patch(mResumeAfter, null, new HarmonyMethod(typeof(HybridActionResumeAfterChoicePatch), "ResumeAfterChoicePostfix"));
+                    GD.Print("[AiTeammate][Hybrid] Hooked ActionQueueSynchronizer.ResumeActionAfterPlayerChoice.");
+                }
+            }
+            catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: HybridActionResumeAfterChoicePatch: " + ex.Message); }
 
             var setupCombatMethod = AccessTools.Method(typeof(CombatManager), "SetUpCombat");
 
@@ -4086,61 +4195,61 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             try
             {
-                if (__instance != null && TurnCoordinator.IsP2Target(__instance.OwnerId))
+                if (__instance != null && (TurnCoordinator.IsTrackedPotionOp(__instance) || TurnCoordinator.IsP2Target(__instance.OwnerId) || LocalSquadManager5_209.IsAiBotNetId(__instance.OwnerId)))
                 {
-                    TurnCoordinator.P2PotionOpInFlightCount++;
+                    TurnCoordinator.TryBeginTrackedPotionOp(__instance);
                     string potId = TurnCoordinator.ExtractPotionIdFromAction(__instance);
                     TurnCoordinator.ActivePotionId = potId;
                     TurnCoordinator.ActivePotionResolvedCard = null;
-                    GD.Print(string.Format("[AiTeammate][Coord] p2-potion-effect-start owner=P2 potion={0}", potId));
-                    if (TurnCoordinator.VerboseHotPathLogs) GD.Print("[AiTeammate][Coord] p2-hand-change-ui-suppressed owner=P2 reason=use-potion");
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-potion-effect-start owner=P{0} potion={1}", __instance.OwnerId, potId));
+                    if (TurnCoordinator.VerboseHotPathLogs) BattleTraceRecorder.SafePrint("[AiTeammate][Coord] p2-hand-change-ui-suppressed owner=P2 reason=use-potion");
                 }
             }
             catch { }
         }
 
-        // Directive #5.48 Priority 4: Observe actual Task terminal state for UsePotionAction
-        public static void UsePotionActionPostfix(MegaCrit.Sts2.Core.GameActions.UsePotionAction __instance, Task __result)
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
-
+        public static Exception UsePotionActionFinalizer(MegaCrit.Sts2.Core.GameActions.UsePotionAction __instance, Task __result, Exception __exception)
+        {
+            if (ObserverMode.IsObserverOnlyActive()) return __exception;
             try
             {
-                if (__instance != null && TurnCoordinator.IsP2Target(__instance.OwnerId))
+                if (__instance != null && (TurnCoordinator.IsTrackedPotionOp(__instance) || TurnCoordinator.IsP2Target(__instance.OwnerId) || LocalSquadManager5_209.IsAiBotNetId(__instance.OwnerId)))
                 {
                     TurnCoordinator.PendingDeferredHandCheckAfterP2 = true;
-                    if (__result != null)
+                    if (__exception != null || __result == null)
+                    {
+                        TurnCoordinator.TryEndTrackedPotionOp(__instance);
+                    }
+                    else if (__result.IsCompleted)
+                    {
+                        string status = __result.IsCanceled ? "canceled" : (__result.IsFaulted ? "faulted" : "completed");
+                        TurnCoordinator.HandlePotionActionCompleted(__instance, status, __result.Exception);
+                    }
+                    else
                     {
                         var captured = __instance;
                         __result.ContinueWith(delegate(Task t)
                         {
                             string status = t.IsCanceled ? "canceled" : (t.IsFaulted ? "faulted" : "completed");
-                            Callable.From(delegate {
+                            if (LocalDuoHost.IsGodotNativeLoaded())
+                            {
+                                Callable.From(delegate {
+                                    TurnCoordinator.HandlePotionActionCompleted(captured, status, t.Exception);
+                                }).CallDeferred();
+                            }
+                            else
+                            {
                                 TurnCoordinator.HandlePotionActionCompleted(captured, status, t.Exception);
-                            }).CallDeferred();
+                            }
                         });
-                    }
-                    else
-                    {
-                        TurnCoordinator.HandlePotionActionCompleted(__instance, "completed", null);
                     }
                 }
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Coord] UsePotionActionPostfix error: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] UsePotionActionFinalizer error: " + ex);
             }
-        }
-
-        public static void UsePotionActionFinalizer(MegaCrit.Sts2.Core.GameActions.UsePotionAction __instance)
-        {
-            try
-            {
-                if (__instance != null && TurnCoordinator.IsP2Target(__instance.OwnerId))
-                {
-                    TurnCoordinator.PendingDeferredHandCheckAfterP2 = true;
-                }
-            }
-            catch { }
+            return __exception;
         }
 
         public static void GetTweenForCardsChangingPilesPrefix(object results, out ulong? __state)
@@ -5095,6 +5204,19 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
             catch { }
         }
 
+        public static ulong ResolveManagedBotActionOwner(ulong actionOwner, ulong cardOwnerId, Func<ulong, bool> isManagedBot)
+        {
+            if (isManagedBot == null) return 0UL;
+            if (actionOwner != 0UL && isManagedBot(actionOwner)) return actionOwner;
+            if (cardOwnerId != 0UL && isManagedBot(cardOwnerId)) return cardOwnerId;
+            return 0UL;
+        }
+
+        public static bool ShouldInterceptNonCoveredHybridBotAction(bool isObserver, bool hasHybridBots, bool isBotOwner, bool isCovered)
+        {
+            return !isObserver && hasHybridBots && isBotOwner && !isCovered;
+        }
+
         public static bool Prefix(object __instance, MegaCrit.Sts2.Core.GameActions.GameAction action)
         {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 
@@ -5107,13 +5229,12 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                 // Force Host-initiated ReadyToBeginEnemyTurnAction back to P1 so LocalLoopbackTestNetHost replies for P2 cleanly.
                 if (action is MegaCrit.Sts2.Core.GameActions.ReadyToBeginEnemyTurnAction)
                 {
-                    if (TurnCoordinator.FixedP1CombatControl || LocalDuoHost.IsActive)
+                    if (TurnCoordinator.FixedP1CombatControl || HybridRoomRoster.HasAnyManagedAiBot())
                     {
                         ulong p1Id = TurnCoordinator.GetPlayer1NetId();
-                        ulong p2Id = TurnCoordinator.GetPlayer2NetId();
                         Player p1 = FlowCoordinator.GetPlayer1();
                         ulong curOwner = action.OwnerId;
-                        if (p1 != null && p1Id != 0 && (curOwner == p2Id || curOwner != p1Id))
+                        if (p1 != null && p1Id != 0 && (TurnCoordinator.IsManagedBotNetId(curOwner) || curOwner != p1Id))
                         {
                             try
                             {
@@ -5129,6 +5250,52 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                         }
                     }
                     return true;
+                }
+
+                // Directive v1.2.0-M2.1 (B1): MoveToMapCoordAction must NEVER execute under a Bot's LocalContext.NetId.
+                if (action.GetType().Name == "MoveToMapCoordAction")
+                {
+                    if ((TurnCoordinator.FixedP1CombatControl || HybridRoomRoster.HasAnyManagedAiBot())
+                        && !ObserverMode.IsObserverOnlyActive()
+                        && LocalContext.NetId.HasValue
+                        && TurnCoordinator.IsManagedBotNetId(LocalContext.NetId.Value))
+                    {
+                        ulong hostIdFix = TurnCoordinator.GetPlayer1NetId();
+                        if (hostIdFix != 0UL)
+                        {
+                            LocalContext.NetId = hostIdFix;
+                            BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] Restored polluted LocalContext before MoveToMapCoordAction -> host={0}", hostIdFix));
+                        }
+                    }
+                }
+
+                if (ShouldInterceptNonCoveredHybridBotAction(
+                    ObserverMode.IsObserverOnlyActive(),
+                    HybridRoomRoster.HasHybridRealMultiplayerBots(),
+                    HybridRoomRoster.IsHybridRealMultiplayerBot(action.OwnerId),
+                    Covered(action)))
+                {
+                    try
+                    {
+                        MegaCrit.Sts2.Core.GameActions.Multiplayer.INetAction netAct = action.ToNetAction();
+                        if (netAct != null)
+                        {
+                            HybridVirtualPeerPump.EnqueueBotActionToHost(
+                                action.OwnerId,
+                                action,
+                                "ActionQueueOwnerPatch:" + action.GetType().Name);
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                "[AiTeammate][Hybrid] Routed non-covered bot GameAction type={0} bot=P{1} via HybridVirtualPeerPump",
+                                action.GetType().Name, action.OwnerId));
+                            return false;
+                        }
+                    }
+                    catch (Exception exNet)
+                    {
+                        BattleTraceRecorder.SafePrintErr(string.Format(
+                            "[AiTeammate][Hybrid] ToNetAction check failed for {0}: {1}",
+                            action.GetType().Name, exNet.Message));
+                    }
                 }
 
                 if (!Covered(action)) return true;
@@ -5197,27 +5364,28 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                 if (card != null && card.Owner != null)
                 {
                     ulong cardOwnerId = card.Owner.NetId;
-                    if (TurnCoordinator.IsP2Target(cardOwnerId) || TurnCoordinator.IsPlayer2(card.Owner))
+                    if (TurnCoordinator.IsManagedBotNetId(cardOwnerId) || TurnCoordinator.IsPlayer2(card.Owner))
                     {
                         MegaCrit.Sts2.Core.GameActions.PlayCardAction pca = action as MegaCrit.Sts2.Core.GameActions.PlayCardAction;
-                        if (actionOwner != p2NetId && pca != null)
+                        if (pca != null && !TurnCoordinator.IsManagedBotNetId(actionOwner))
                         {
+                            ulong targetBotIdFix = TurnCoordinator.IsManagedBotNetId(cardOwnerId) ? cardOwnerId : p2NetId;
                             try
                             {
                                 var pField = typeof(MegaCrit.Sts2.Core.GameActions.PlayCardAction).GetField("<Player>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
                                 if (pField != null)
                                 {
-                                    pField.SetValue(pca, FlowCoordinator.GetPlayer2() ?? card.Owner);
+                                    pField.SetValue(pca, card.Owner);
                                 }
                             }
                             catch { }
-                            actionOwner = p2NetId;
+                            actionOwner = targetBotIdFix;
                         }
                     }
                 }
                 string cardStr = card != null ? card.Id.ToString() : action.GetType().Name;
 
-                if (TurnCoordinator.IsP2Target(actionOwner) && action is MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction)
+                if (TurnCoordinator.IsManagedBotNetId(actionOwner) && action is MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction)
                 {
                     Player botTarget = null;
                     var csReq = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
@@ -5237,37 +5405,52 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                 }
 
                 ulong local = LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0;
-                bool isP2Action = TurnCoordinator.IsP2Target(actionOwner) || (card != null && card.Owner != null && (TurnCoordinator.IsP2Target(card.Owner.NetId) || TurnCoordinator.IsPlayer2(card.Owner)));
+                ulong resolvedCardOwnerId = (card != null && card.Owner != null) ? card.Owner.NetId : 0UL;
+                ulong resolvedBotId = ResolveManagedBotActionOwner(actionOwner, resolvedCardOwnerId, TurnCoordinator.IsManagedBotNetId);
+                bool isP2Action = resolvedBotId != 0UL;
 
                 if (isP2Action)
                 {
-                    // Directive #5.56 Task 1: P2 action MUST enter P2 queue!
-                    // P1 foreground only affects UI, never changes action owner or queue owner!
-                    if (p2NetId != 0 && local != p2NetId)
+                    // Directive #5.56 Task 1: Bot action MUST target Bot's NetId, never Host/Human!
+                    bool switchedLocalNetId = false;
+                    if (resolvedBotId != 0 && local != resolvedBotId)
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2NetId; }
-                        local = p2NetId;
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = resolvedBotId; switchedLocalNetId = true; }
+                        local = resolvedBotId;
                     }
 
                     // Directive #5.56 Task 3: Mandatory diagnostic check
                     GD.Print(string.Format("[AiTeammate][Coord] p2-action-owner-check actionOwner={0} queueOwner={1} card={2}", actionOwner, local, cardStr));
 
                     // Directive #5.56 Task 3: Fail-closed validation
-                    if (actionOwner != local || !TurnCoordinator.IsP2Target(local))
+                    if (actionOwner != local || !TurnCoordinator.IsManagedBotNetId(local))
                     {
                         GD.PrintErr(string.Format("[AiTeammate][Coord] p2-action-owner-mismatch-blocked actionOwner={0} queueOwner={1} card={2} reason=p2-queue-mismatch fail-closed", actionOwner, local, cardStr));
                         TryCancelAction(action);
+                        if (switchedLocalNetId && p1NetId != 0UL && !ObserverMode.IsObserverOnlyActive())
+                        {
+                            LocalContext.NetId = p1NetId;
+                        }
+                        return false;
+                    }
+
+                    // Directive v1.2.0-M2: Route hybrid online bots via serialized INetMessage -> OnPacketReceived (deferred).
+                    if (HybridRoomRoster.HasHybridRealMultiplayerBots() && HybridRoomRoster.IsHybridRealMultiplayerBot(resolvedBotId))
+                    {
+                        bool queued = HybridVirtualPeerPump.EnqueueBotActionToHost(resolvedBotId, action, "ActionQueueOwnerPatch");
+                        if (p1NetId != 0 && !ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1NetId; }
+                        if (!queued) TryCancelAction(action);
                         return false;
                     }
 
                     // Directive #5.106 Clean-Room: native ActionQueueSynchronizer.RequestEnqueue passes _netService.NetId (HostNetId)
-                    // into EnqueueAction(action, actionOwnerId). Under LocalDuoHost, route P2 actions directly to EnqueueAction(action, p2NetId).
+                    // into EnqueueAction(action, actionOwnerId). Under LocalDuoHost, route Bot actions directly to EnqueueAction(action, botNetId).
                     if (LocalDuoHost.IsActive)
                     {
                         var aqSync = __instance as MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSynchronizer;
                         if (aqSync != null)
                         {
-                            LocalDuoHost.EnqueueBotActionDirectly(aqSync, action, p2NetId);
+                            LocalDuoHost.EnqueueBotActionDirectly(aqSync, action, resolvedBotId);
                             if (p1NetId != 0) if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1NetId; }
                             return false;
                         }
@@ -5433,6 +5616,22 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
 
         public static class ActionExecutionWindowPatch
         {
+            public static bool IsGlobalTransitionOrSyncBarrierActionName(string actionTypeName)
+            {
+                if (string.IsNullOrEmpty(actionTypeName)) return false;
+                return actionTypeName == "MoveToMapCoordAction"
+                    || actionTypeName == "VoteForMapCoordAction"
+                    || actionTypeName == "VoteToMoveToNextActAction"
+                    || actionTypeName == "ReadyToBeginEnemyTurnAction";
+            }
+
+            public static bool ShouldEnterP2ActionSenderScope(MegaCrit.Sts2.Core.GameActions.GameAction action, ulong p2Id)
+            {
+                if (action == null || p2Id == 0UL) return false;
+                if (IsGlobalTransitionOrSyncBarrierActionName(action.GetType().Name)) return false;
+                return action.OwnerId == p2Id;
+            }
+
             public static void Prefix(MegaCrit.Sts2.Core.GameActions.GameAction __instance)
             {                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
@@ -5456,7 +5655,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                     };
 
                     ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-                    if (TurnCoordinator.FixedP1CombatControl && p2Id != 0 && __instance.OwnerId == p2Id)
+                    if (TurnCoordinator.FixedP1CombatControl && ShouldEnterP2ActionSenderScope(__instance, p2Id))
                     {
                         var scope = new P2SenderScopeState
                         {
@@ -5650,9 +5849,9 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
 
 
                 try
-
                 {
-
+                    if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return;
+                    if (cardSource == null) return;
                     if (!TurnCoordinator.IsInCombat()) return;
 
 
@@ -5742,113 +5941,51 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
         {
 
             public static void PrefixBlockVar(ref MegaCrit.Sts2.Core.Entities.Creatures.Creature creature, MegaCrit.Sts2.Core.Localization.DynamicVars.BlockVar blockVar, MegaCrit.Sts2.Core.Entities.Cards.CardPlay cardPlay, bool fast)
-
-            {                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
-
-
-                CheckBlockTarget(ref creature, cardPlay);
-
+            {
+                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+                CheckBlockTarget(ref creature, default(MegaCrit.Sts2.Core.ValueProps.ValueProp), cardPlay);
             }
-
-
 
             public static void PrefixDecimal(ref MegaCrit.Sts2.Core.Entities.Creatures.Creature creature, decimal amount, MegaCrit.Sts2.Core.ValueProps.ValueProp props, MegaCrit.Sts2.Core.Entities.Cards.CardPlay cardPlay, bool fast)
-
-            {                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
-
-
-                CheckBlockTarget(ref creature, cardPlay);
-
+            {
+                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+                CheckBlockTarget(ref creature, props, cardPlay);
             }
 
-
-
-            private static void CheckBlockTarget(ref MegaCrit.Sts2.Core.Entities.Creatures.Creature creature, MegaCrit.Sts2.Core.Entities.Cards.CardPlay cardPlay)
-
+            private static void CheckBlockTarget(ref MegaCrit.Sts2.Core.Entities.Creatures.Creature creature, MegaCrit.Sts2.Core.ValueProps.ValueProp props, MegaCrit.Sts2.Core.Entities.Cards.CardPlay cardPlay)
             {
-
                 try
-
                 {
-
+                    if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return;
+                    if ((props & MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered) != 0) return;
+                    if (cardPlay == null) return;
+                    MegaCrit.Sts2.Core.Models.CardModel card = cardPlay.get_Card();
+                    if (card == null) return;
                     if (!TurnCoordinator.IsInCombat()) return;
 
-
-
-                    MegaCrit.Sts2.Core.Entities.Players.Player expectedOwner = null;
-
-                    MegaCrit.Sts2.Core.Models.CardModel card = (cardPlay != null) ? cardPlay.get_Card() : null;
-
-                    if (card != null && card.Owner != null)
-
-                    {
-
-                        expectedOwner = card.Owner;
-
-                    }
-
-                    else if (TurnCoordinator.IsP1ActionExecuting)
-
-                    {
-
-                        var pca = TurnCoordinator.P1ActionExecutingInstance as MegaCrit.Sts2.Core.GameActions.PlayCardAction;
-
-                        if (pca != null && pca.Player != null)
-
-                        {
-
-                            expectedOwner = pca.Player;
-
-                        }
-
-                    }
-
-
-
+                    MegaCrit.Sts2.Core.Entities.Players.Player expectedOwner = card.Owner;
                     if (expectedOwner != null && expectedOwner.Creature != null)
-
                     {
-
-                        bool isSelfCard = (card == null || card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.Self || card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.None);
-
+                        bool isSelfCard = (card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.Self || card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.None);
                         if (isSelfCard && creature != null && creature.Side == MegaCrit.Sts2.Core.Combat.CombatSide.Player)
-
                         {
-
                             if (creature != expectedOwner.Creature)
-
                             {
-
                                 ulong fromId = (creature.Player != null) ? creature.Player.NetId : 0;
-
                                 ulong toId = expectedOwner.NetId;
-
-                                GD.PrintErr(string.Format("[AiTeammate][Attribution] attribution-block: redirected self-block from player {0} to action owner {1} (card={2})",
-
+                                BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Attribution] attribution-block: redirected self-block from player {0} to action owner {1} (card={2})",
                                     fromId,
-
                                     toId,
-
-                                    card != null ? card.Id.ToString() : "unknown"));
-
+                                    card.Id.ToString()));
                                 creature = expectedOwner.Creature;
-
                             }
-
                         }
-
                     }
-
                 }
-
                 catch (Exception ex)
-
                 {
-
-                    GD.PrintErr("[AiTeammate][Attribution] BlockAttributionPatch error: " + ex);
-
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Attribution] BlockAttributionPatch error: " + ex);
                 }
-
             }
 
         }

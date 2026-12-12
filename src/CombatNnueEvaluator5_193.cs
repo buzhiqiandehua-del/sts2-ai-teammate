@@ -533,6 +533,7 @@ namespace AiTeammate
         public static double TerminalResidual(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim,
             int energy, double netIncoming, double rawIncoming, bool boardCleared, bool killAvailable, double currentScore)
         {
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor)) return 0.0;
             MaybeReload();
             if (!_loaded) return 0.0;
             if (currentScore <= -900.0) return 0.0;   // hard "never play" verdict
@@ -564,6 +565,7 @@ namespace AiTeammate
         {
             rawTanh = 0.0;
             weightedResidual = 0.0;
+            if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor)) return false;
             MaybeReload();
             if (!_loaded) return false;
             if (currentScore <= -900.0) return true;
