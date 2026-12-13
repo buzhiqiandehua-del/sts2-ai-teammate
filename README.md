@@ -1,4 +1,4 @@
-# AiTeammate v1.2.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.2.1 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,18 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+### v1.2.1 热修更新（商店残余黑屏清零 + 4P 离店跟票 + 多人界面适配）
+1. **彻底根治商店切房黑屏残余路径与 4P 离店跟票**：
+   - 封堵 AlphaDefect 商店购买绕过危险遗物黑名单的问题，并补齐 3 个交互型商店遗物（`LOST_COFFER`、`SMALL_CAPSULE`、`TOY_BOX`，共 34 项）。
+   - 修复商店兜底购药走单边接口导致的协议不同步、商店残余奖励组兜底释放，以及混合联机离店栅栏与海克斯选牌的同帧时序抢跑。
+   - 修复 4P 商店逛完后队友不跟票与门禁残留（#5.302），并修复 `v0.115.0` 下 `HybridActionResumeAfterChoicePatch` 参数名失效。
+2. **修复 3~4 人房战斗卡死与混合房上下文隔离**：
+   - 消除战斗动作结束跨线程竞态与悬空分支，泛化 4P 多 Bot 动作在途检测，封堵混合房误切 `LocalContext.NetId`。
+3. **修复火堆第三方 Mod 选项黑屏**：
+   - 双层拦截禁止 AI 误选未适配的第三方火堆选项（保留「敲牌 → 睡觉 → 跳过」保底）。
+4. **修复多人页面「本地联机人数」按钮不显示与排版溢出**：
+   - 补齐按钮状态刷新，适配 16:10 / 4:3 分辨率下 5 按钮动态宽度收敛，并补充未知 Mod 弹窗与第三方多控冲突的诊断日志。
 
 ### v1.2.0 重大更新（在线混合联机 + v0.115.0 适配 + 全房型黑屏清零）
 1. **全新：在线混合多人联机（单端装 Mod 即可带未装 Mod 的好友）**
@@ -128,11 +140,10 @@
 
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
-2. **安装核心包（Core Zip）**：
-   - 下载 Release 中的 `AiTeammate-v1.1.1-core.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`。
-3. **（可选，强烈推荐）安装 AlphaDefect 权重包**：
-   - 下载 `v1.0.0` Release 中的 `AiTeammate-v1.0.0-alphadefect-weights.zip`（约 103 MB 压缩 / 196 MB 解压，包含 6 角色干净 FP16 ONNX 权重，v1.1.0 完全兼容无需重复下载），将 `.onnx` 文件解压至同一 `<Slay the Spire 2>/mods/AiTeammate/` 目录即可。
-   - 若跳过此步，AiTeammate 仍可正常运行并自动回退至内置 `neural` 后端。
+2. **首次安装（推荐 Full 完整包）**：
+   - 下载 Release 中的 `AiTeammate-v1.2.1-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+3. **老用户覆盖升级（CoreOnly 轻量包）**：
+   - 已安装过 `v1.1.x` / `v1.2.0` 完整版与权重的用户，只需下载 `AiTeammate-v1.2.1-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -143,6 +154,31 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.2.1
+1. **Shop Transition Black-Screen Closure & 4P Shop Vote Replay**:
+   - Enforced the unsafe background shop relic blacklist inside the AlphaDefect ONNX shop path and added 3 `v0.115.0` `RewardsCmd.OfferCustom` relics (`LOST_COFFER`, `SMALL_CAPSULE`, `TOY_BOX`, 34 entries total).
+   - Fixed fallback shop potion purchases bypassing `MerchantEntryPurchasedMessage`, added residual shop reward-set release on exit, and eliminated same-frame ordering races between Hextech choices and `ExitingMerchantRoomMessage`.
+   - Fixed 4P post-shop map-vote replay/backfill and pending choice counter decrements (#5.302), plus positional `[HarmonyArgument(0)]` binding for `v0.115.0` `ActionQueueSynchronizer.ResumeActionAfterPlayerChoice`.
+2. **3P/4P Combat Softlock & Hybrid Context Isolation**:
+   - Removed cross-thread `TaskScheduler.Default` continuation races on action completion, generalized `IsPlayer2ActionInFlight` across all managed 4P/hybrid bots, and blocked `LocalContext.NetId` switching in hybrid rooms.
+3. **Third-Party Campfire Mod Option Guard**:
+   - Dual-layer filtering prevents AI bots from picking unadapted third-party `RestSiteOption` entries while preserving the Smith → Rest → Skip fallback chain.
+4. **Multiplayer Submenu Squad-Size Button & Layout Fix**:
+   - Restored `LocalSquadSizeButton` refresh in `UpdateButtons`, added responsive button-width scaling for 5-button layouts on 16:10 and 4:3 viewports, and added diagnostics for unknown Mod modals and third-party multi-control conflicts.
+
+### What's New in v1.2.0 (Hybrid Online Multiplayer + STS2 v0.115.0 + All-Room Black-Screen Closure)
+1. **Hybrid Online Multiplayer (Host-Only Mod Install)**:
+   - Host installs AiTeammate and adds 1–2 virtual AI teammates directly in Steam / ENet lobbies, allowing remote friends **with no Mod installed** to play 2–4P co-op runs, boss fights, and loaded saves together.
+   - Bridged all 14 vanilla card/relic/campfire choice broadcast paths, added post-choice action-resume protocol support, and introduced `[HybridBlackScreenDiag]` stall diagnostics.
+2. **Full Slay the Spire 2 `v0.115.0` & Third-Party Mod Adaptation**:
+   - Verified metadata and state-machine compatibility on `v0.115.0` (including the new merchant exit barrier) and hardened third-party Mod character support.
+3. **All-Room Transition Black-Screen Fixes (Local 2–4P & Hybrid)**:
+   - **Merchant / Rest Site / Event / Act Change**: Completed bot exit barriers across `MerchantSynchronizer`, `RestSiteSynchronizer`, `EventSynchronizer` (8s exit fuse), and `ActChangeSynchronizer`, with serial 4P shop batch gating.
+4. **Desync (`StateDivergence`) & Community Bug Fixes**:
+   - Fixed hybrid map-vote swallowing, post-combat reward room-ID mismatches, unilateral hybrid mutations, `LocalContext` concurrency leaks, AI undo-end-turn desync, `Beacon of Hope` / passive block attribution, P1 end-turn button flicker, `Sandworm` devour softlocks, and potion async counter leaks.
+5. **Performance Optimization**:
+   - Added hot-path reflection caching, eliminated repeated per-combat JSON weight reloads, and bounded main-thread beam search budgets in hybrid rooms.
 
 ### What's New in v1.1.1
 1. **HextechRunes (`ARAM: Mayhem`) Co-op AI Compatibility**:
@@ -175,8 +211,8 @@
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Core Mod**: Extract `AiTeammate-v1.1.1-core.zip` into `<Slay the Spire 2>/mods/AiTeammate/`.
-3. **Optional AlphaDefect ONNX Weights (Recommended)**: Reuse `AiTeammate-v1.0.0-alphadefect-weights.zip` from the `v1.0.0` release (fully compatible with `v1.1.0`) in the same `mods/AiTeammate/` folder.
+2. **Fresh Install (Full Pack)**: Extract `AiTeammate-v1.2.1-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries).
+3. **In-Place Upgrade (CoreOnly Pack)**: Existing users can extract `AiTeammate-v1.2.1-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
 
 ## License
 - **AiTeammate**: [MIT License](LICENSE)
