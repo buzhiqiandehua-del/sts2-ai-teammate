@@ -930,7 +930,7 @@ namespace AiTeammate
 				int potionCount = ((p2Inventory.PotionEntries != null) ? p2Inventory.PotionEntries.Count : 0);
 				int removalCost = ((p2Inventory.CardRemovalEntry != null) ? p2Inventory.CardRemovalEntry.Cost : (-1));
 				bool removalAvailable = p2Inventory.CardRemovalEntry != null && p2Inventory.CardRemovalEntry.IsStocked && !p2Inventory.CardRemovalEntry.Used;
-				GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-scan owner=P2 relics={0} cards={1} potions={2} removal_cost={3} removal_available={4}", relicCount, cardCount, potionCount, removalCost, removalAvailable));
+				GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-scan owner=P{0} relics={1} cards={2} potions={3} removal_cost={4} removal_available={5}", p2.NetId, relicCount, cardCount, potionCount, removalCost, removalAvailable));
 				if (p2Inventory.RelicEntries != null)
 				{
 					foreach (MerchantRelicEntry relicEntry in p2Inventory.RelicEntries)
@@ -1165,7 +1165,7 @@ namespace AiTeammate
 					}
 					GD.Print(string.Format("[AiTeammate][Shop] shop-visit-no-qualified-offer owner=P2 rejected_count={0} reasons={1}", rejectedCandidates.Count, text2));
 				}
-				GD.Print(string.Format("[AiTeammate][Shop] shop-visit-summary owner=P2 room={0} gold_before={1} gold_after={2} removed={3} relics={4} cards={5} potions={6}", roomId, initialGold, p2 != null ? p2.Gold : 0, removedCount, relicsBought, cardsBought, potionsBought));
+				GD.Print(string.Format("[AiTeammate][Shop] shop-visit-summary owner=P{0} room={1} gold_before={2} gold_after={3} removed={4} relics={5} cards={6} potions={7}", (p2 != null) ? p2.NetId : 0uL, roomId, initialGold, p2 != null ? p2.Gold : 0, removedCount, relicsBought, cardsBought, potionsBought));
 			}
 		}
 
@@ -4040,6 +4040,44 @@ namespace AiTeammate
 			return isHybridRoom;
 		}
 
+		private static int _shopVoteReplayDepth = 0;
+
+		public static bool IsInShopVoteReplayScope()
+		{
+			return System.Threading.Volatile.Read(ref _shopVoteReplayDepth) > 0;
+		}
+
+		public static void EnterShopVoteReplayScope()
+		{
+			System.Threading.Interlocked.Increment(ref _shopVoteReplayDepth);
+		}
+
+		public static void ExitShopVoteReplayScope()
+		{
+			int val = System.Threading.Interlocked.Decrement(ref _shopVoteReplayDepth);
+			if (val < 0)
+			{
+				System.Threading.Volatile.Write(ref _shopVoteReplayDepth, 0);
+			}
+		}
+
+		public static void ReleaseShopDeferredVoteKey(string shopKey)
+		{
+			if (string.IsNullOrEmpty(shopKey))
+			{
+				return;
+			}
+			lock (RewardGateSync)
+			{
+				DeferredMapVotes.Remove(shopKey);
+			}
+		}
+
+		public static bool ShouldBotBackfillMapVote(string botCurrentCoordKey, string targetCoordKey)
+		{
+			return string.IsNullOrEmpty(botCurrentCoordKey) || !string.Equals(botCurrentCoordKey, targetCoordKey, StringComparison.OrdinalIgnoreCase);
+		}
+
 		public static bool BeforeMapVote(object synchronizer, Player player, MapLocation source, object destination)
 		{
 			// M2.3 red line: in a hybrid room the already-broadcast vote must NEVER be swallowed
@@ -4049,6 +4087,12 @@ namespace AiTeammate
 				return true;
 			}
 			TryCompleteEventRewardGate("before-map-vote");
+			// Issue #2 fix: while ReplayMapVoteAfterShopGate is actively replaying PlayerVotedForMapCoord,
+			// never self-dedupe or re-defer the replay call (even if a timeout unwind is still finishing).
+			if (IsInShopVoteReplayScope())
+			{
+				return true;
+			}
 			// M2.12 T3.3: local loopback + shop still running -> defer the HUMAN vote (never swallow it)
 			// through the existing DeferredMapVotes replay machinery, with an 8s hard cap.
 			if (LocalDuoHost.IsLocalDuoHostActive && IsCurrentRoomMerchant() && IsShopVisitGateActive())
@@ -4115,23 +4159,27 @@ namespace AiTeammate
 			}
 			catch (Exception exWait)
 			{
-				GD.PrintErr("[AiTeammate][Flow] shop-vote-wait-failed key=" + key + " exception=" + exWait.Message);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] shop-vote-wait-failed key=" + key + " exception=" + exWait.Message);
 			}
 			if (timedOut)
 			{
 				try
 				{
-					GD.PrintErr("[AiTeammate][Flow] shop-vote-gate-timeout -> forced-resolve then release key=" + key);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] shop-vote-gate-timeout -> forced-resolve then release key=" + key);
 					ResolveAllPendingManagedBotChoices("loopback-shop-vote-timeout");
+					TurnCoordinator.ResetP2PendingChoiceCount("loopback-shop-vote-timeout");
 					MarkAllManagedBotsLeaving("loopback-shop-vote-timeout");
 				}
 				catch (Exception exForce)
 				{
-					GD.PrintErr("[AiTeammate][Flow] shop-vote-gate-timeout force-resolve exception: " + exForce.Message);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] shop-vote-gate-timeout force-resolve exception: " + exForce.Message);
 				}
 			}
 			Callable.From(delegate
 			{
+				// Issue #2 fix: release the pending-vote dedupe key BEFORE invoking PlayerVotedForMapCoord,
+				// otherwise BeforeMapVote runs synchronously inside Invoke and self-dedupes the replay.
+				ReleaseShopDeferredVoteKey(key);
 				try
 				{
 					if (generation != CurrentRunGeneration())
@@ -4143,21 +4191,26 @@ namespace AiTeammate
 						MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "PlayerVotedForMapCoord");
 						if (methodInfo != null)
 						{
-							GD.Print("[AiTeammate][Flow] shop-vote-replay owner=P" + player.NetId + " destination=" + DestinationKey(destination) + " timeout=" + (timedOut ? "1" : "0") + " key=" + key);
-							methodInfo.Invoke(synchronizer, new object[3] { player, source, destination });
+							EnterShopVoteReplayScope();
+							try
+							{
+								GD.Print("[AiTeammate][Flow] shop-vote-replay owner=P" + player.NetId + " destination=" + DestinationKey(destination) + " timeout=" + (timedOut ? "1" : "0") + " key=" + key);
+								methodInfo.Invoke(synchronizer, new object[3] { player, source, destination });
+							}
+							finally
+							{
+								ExitShopVoteReplayScope();
+							}
 						}
 					}
 				}
 				catch (Exception ex2)
 				{
-					GD.PrintErr("[AiTeammate][Flow] shop-vote-replay-failed key=" + key + " exception=" + ex2);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] shop-vote-replay-failed key=" + key + " exception=" + ex2);
 				}
 				finally
 				{
-					lock (RewardGateSync)
-					{
-						DeferredMapVotes.Remove(key);
-					}
+					ReleaseShopDeferredVoteKey(key);
 				}
 			}).CallDeferred();
 		}
@@ -7646,7 +7699,7 @@ namespace AiTeammate
 						}
 					}
 				}
-				GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-scan owner=P2 room={0} gold={1} candidates={2} best={3}({4:F1})", roomId ?? "0", gold, num8, text3, num9));
+				GD.Print(string.Format("[AiTeammate][Shop] shop-inventory-scan owner=P{0} room={1} gold={2} candidates={3} best={4}({5:F1})", (p2 != null) ? p2.NetId : 0uL, roomId ?? "0", gold, num8, text3, num9));
 				if (obj == null)
 				{
 					break;
@@ -12223,121 +12276,118 @@ namespace AiTeammate
 							text = text2;
 						}
 						bool flag = false;
+						List<Player> botsToSync = new List<Player>();
+						for (int bi = 0; bi < managedBotPlayers.Count; bi++)
+						{
+							Player mb = managedBotPlayers[bi];
+							if (mb != null && (mb.Creature == null || !mb.Creature.IsDead))
+							{
+								botsToSync.Add(mb);
+							}
+						}
+						if (botsToSync.Count == 0 && player3 != null && (player3.Creature == null || !player3.Creature.IsDead))
+						{
+							botsToSync.Add(player3);
+						}
+						List<Player> botsNeedingVote = new List<Player>();
 						try
 						{
-							MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "GetVote", new Type[1] { typeof(Player) });
-							if (methodInfo != null)
+							MethodInfo mGetVote = AccessTools.Method(__instance.GetType(), "GetVote", new Type[1] { typeof(Player) });
+							for (int bi = 0; bi < botsToSync.Count; bi++)
 							{
-								object obj2 = methodInfo.Invoke(__instance, new object[1] { player3 });
-								if (obj2 != null)
+								Player botCand = botsToSync[bi];
+								string botCoordKey = null;
+								if (mGetVote != null)
 								{
-									PropertyInfo property2 = obj2.GetType().GetProperty("HasValue");
-									if (property2 != null)
+									object voteObj = mGetVote.Invoke(__instance, new object[1] { botCand });
+									if (voteObj != null)
 									{
-										flag = (bool)property2.GetValue(obj2, null);
+										botCoordKey = FlowCoordinator.DestinationKey(voteObj);
+										if (player3 != null && botCand.NetId == player3.NetId)
+										{
+											flag = true;
+										}
 									}
+								}
+								if (FlowCoordinator.ShouldBotBackfillMapVote(botCoordKey, text))
+								{
+									botsNeedingVote.Add(botCand);
 								}
 							}
 						}
 						catch
 						{
+							if (botsNeedingVote.Count == 0 && !flag)
+							{
+								botsNeedingVote.AddRange(botsToSync);
+							}
 						}
-						if (flag)
+						if (botsNeedingVote.Count == 0)
 						{
-							GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=DRA", text));
+							if (flag)
+							{
+								GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=DRA", text));
+							}
 						}
 						else
 						{
-							if (!FlowCoordinator.TryReserveRoute(FlowCoordinator.CurrentRunGeneration(), text))
+							// Issue #2 fix: if any living managed bot still lacks a vote for target coord `text`
+							// (e.g. after a replay or missed follow), never let a stale RouteRequests/fuse entry
+							// permanently block follow-voting when re-clicking even the same MapCoord.
+							bool reservedFirst = FlowCoordinator.TryReserveRoute(FlowCoordinator.CurrentRunGeneration(), text);
+							if (!reservedFirst)
 							{
-								return;
+								GD.Print(string.Format("[AiTeammate][Flow] bot-route-backfill coord={0} missingBots={1}", text, botsNeedingVote.Count));
 							}
-							if (AutopilotFuse.TryBeginOffer("route-follow", "coord=" + text))
+							if (AutopilotFuse.TryBeginOffer("route-follow", "coord=" + text, true))
 							{
 								try
 								{
-									if (isHybrid)
-									{
-										MapVote? voteStruct = null;
-										if (destination is MapVote)
-										{
-											voteStruct = (MapVote)destination;
-										}
-										else if (destination is MegaCrit.Sts2.Core.Map.MapCoord)
-										{
-											int genCount = 0;
-											try
-											{
-												PropertyInfo pGen = AccessTools.Property(__instance.GetType(), "MapGenerationCount");
-												if (pGen != null) genCount = (int)pGen.GetValue(__instance, null);
-											}
-											catch { }
-											var mv = new MapVote();
-											mv.mapGenerationCount = genCount;
-											mv.coord = (MegaCrit.Sts2.Core.Map.MapCoord)destination;
-											voteStruct = mv;
-										}
-										if (voteStruct.HasValue)
-										{
-											var allBots = LocalSquadManager5_209.GetManagedBotPlayers(mapRs);
-											MapSelectionSynchronizer routeSync = __instance as MapSelectionSynchronizer;
-											FlowCoordinator.BeginHybridBotMapFollowBatch(routeSync, allBots, source, voteStruct.Value, "HybridMapFollow");
-											AutopilotFuse.MarkResolved("route-follow", "coord=" + text);
-											return;
-										}
-									}
 									MethodInfo methodInfo2 = AccessTools.Method(__instance.GetType(), "PlayerVotedForMapCoord");
 									if (methodInfo2 != null)
 									{
 										ParameterInfo[] parameters = methodInfo2.GetParameters();
-										if (player3 != null)
+										for (int i = 0; i < botsNeedingVote.Count; i++)
 										{
-											if (parameters.Length == 3)
+											Player botVoteTarget = botsNeedingVote[i];
+											if (botVoteTarget == null)
 											{
-												methodInfo2.Invoke(__instance, new object[3] { player3, source, destination });
+												continue;
 											}
-											else if (parameters.Length == 2)
+											try
 											{
-												methodInfo2.Invoke(__instance, new object[2] { player3, destination });
+												if (parameters.Length == 3)
+												{
+													methodInfo2.Invoke(__instance, new object[3] { botVoteTarget, source, destination });
+												}
+												else if (parameters.Length == 2)
+												{
+													methodInfo2.Invoke(__instance, new object[2] { botVoteTarget, destination });
+												}
+												if (player3 != null && botVoteTarget.NetId == player3.NetId)
+												{
+													GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=AiTeammateBridge", text));
+												}
+												else
+												{
+													GD.Print(string.Format("[AiTeammate][Flow] bot-route-follow netId={0} coord={1}", botVoteTarget.NetId, text));
+												}
+											}
+											catch
+											{
 											}
 										}
 										AutopilotFuse.MarkResolved("route-follow", "coord=" + text);
-										GD.Print(string.Format("[AiTeammate][Flow] p2-route-follow coord={0} source=AiTeammateBridge", text));
-										if (HybridRoomRoster.HasAnyManagedAiBot() && !ObserverMode.IsObserverOnlyActive())
-										{
-											for (int i = 0; i < managedBotPlayers.Count; i++)
-											{
-												Player player4 = managedBotPlayers[i];
-												if (player4 != null && (player3 == null || player4.NetId != player3.NetId))
-												{
-													try
-													{
-														if (parameters.Length == 3)
-														{
-															methodInfo2.Invoke(__instance, new object[3] { player4, source, destination });
-														}
-														else if (parameters.Length == 2)
-														{
-															methodInfo2.Invoke(__instance, new object[2] { player4, destination });
-														}
-														GD.Print(string.Format("[AiTeammate][Flow] bot-route-follow netId={0} coord={1}", player4.NetId, text));
-													}
-													catch
-													{
-													}
-												}
-											}
-										}
 									}
 									return;
 								}
 								catch (Exception ex)
 								{
-									GD.PrintErr("[AiTeammate][Flow] Bridge P2 route vote failed: " + ex.Message);
+									BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] Bridge P2 route vote failed: " + ex.Message);
 									return;
 								}
 							}
-							GD.PrintErr("[AiTeammate][Flow] route-follow blocked by fuse: coord=" + text);
+							BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] route-follow blocked by fuse: coord=" + text);
 						}
 					}
 				}

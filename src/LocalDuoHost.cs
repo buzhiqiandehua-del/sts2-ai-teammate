@@ -13055,9 +13055,9 @@ namespace AiTeammate
             }
             finally
             {
-                if (botNetId == TurnCoordinator.GetPlayer2NetId())
+                if (LocalSquadManager5_209.IsAiBotNetId(botNetId))
                 {
-                    TurnCoordinator.ConsumeP2PendingChoice("hextech-compat:" + choiceId);
+                    TurnCoordinator.ConsumeP2PendingChoice("hextech-compat:P" + botNetId + ":" + choiceId);
                 }
             }
         }

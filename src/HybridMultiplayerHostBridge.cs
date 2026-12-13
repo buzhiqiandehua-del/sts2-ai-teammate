@@ -3630,7 +3630,7 @@ namespace AiTeammate
             return true;
         }
 
-        public static void ResumeAfterChoicePostfix(uint actionId)
+        public static void ResumeAfterChoicePostfix([HarmonyArgument(0)] uint actionId)
         {
             lock (_resumeLock)
             {

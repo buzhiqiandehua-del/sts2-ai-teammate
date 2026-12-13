@@ -2676,7 +2676,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     GD.Print("[AiTeammate][Hybrid] Hooked ActionQueueSynchronizer.ResumeActionAfterPlayerChoice.");
                 }
             }
-            catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: HybridActionResumeAfterChoicePatch: " + ex.Message); }
+            catch (Exception ex) { BattleTraceRecorder.SafePrintErr("[AiTeammate] INIT-FAIL: HybridActionResumeAfterChoicePatch: " + ex.Message); }
 
             var setupCombatMethod = AccessTools.Method(typeof(CombatManager), "SetUpCombat");
 
