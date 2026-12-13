@@ -11046,11 +11046,19 @@ namespace AiTeammate
         }
 
         private static int _thirdPartyMultiControlLoadedCache = -1;
+        private static int _thirdPartyMultiControlDormantLogged = 0;
 
         public static bool IsThirdPartyMultiControlLoaded()
         {
             int cached = System.Threading.Volatile.Read(ref _thirdPartyMultiControlLoadedCache);
-            if (cached >= 0) return cached == 1;
+            if (cached >= 0)
+            {
+                if (cached == 1 && System.Threading.Interlocked.CompareExchange(ref _thirdPartyMultiControlDormantLogged, 1, 0) == 0)
+                {
+                    BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Detected third-party LocalMultiControl mod; local multi-control & multiplayer submenu buttons dormant.");
+                }
+                return cached == 1;
+            }
             bool detected = false;
             try
             {
@@ -11066,6 +11074,10 @@ namespace AiTeammate
                 detected = false;
             }
             System.Threading.Volatile.Write(ref _thirdPartyMultiControlLoadedCache, detected ? 1 : 0);
+            if (detected && System.Threading.Interlocked.CompareExchange(ref _thirdPartyMultiControlDormantLogged, 1, 0) == 0)
+            {
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Detected third-party LocalMultiControl mod; local multi-control & multiplayer submenu buttons dormant.");
+            }
             return detected;
         }
 
@@ -11528,6 +11540,137 @@ namespace AiTeammate
 
         // --- Harmony UI & Lobby Postfixes ---
 
+        public static float ComputeMultiplayerSubmenuButtonTargetWidth(
+            float viewportWidth,
+            int visibleButtonCount,
+            float defaultButtonWidth,
+            float minButtonWidth,
+            float hSeparation,
+            float horizontalMargin)
+        {
+            if (visibleButtonCount <= 0) return defaultButtonWidth;
+            if (viewportWidth <= 0f) return defaultButtonWidth;
+            float totalGap = (visibleButtonCount > 1) ? ((float)(visibleButtonCount - 1) * Math.Max(0f, hSeparation)) : 0f;
+            float usableWidth = viewportWidth - Math.Max(0f, horizontalMargin) - totalGap;
+            if (usableWidth <= 0f) return minButtonWidth;
+            float perButton = usableWidth / (float)visibleButtonCount;
+            if (perButton >= defaultButtonWidth) return defaultButtonWidth;
+            if (perButton < minButtonWidth) return minButtonWidth;
+            return (float)Math.Floor(perButton);
+        }
+
+        private static void AdjustMultiplayerSubmenuButtonWidths(NMultiplayerSubmenu submenu, Control container)
+        {
+            if (container == null || !GodotObject.IsInstanceValid(container)) return;
+            try
+            {
+                List<Control> visibleButtons = new List<Control>();
+                float defaultButtonWidth = 362f;
+                int childCount = container.GetChildCount();
+                for (int i = 0; i < childCount; i++)
+                {
+                    Control btn = container.GetChild(i) as Control;
+                    if (btn == null || !GodotObject.IsInstanceValid(btn) || !btn.Visible) continue;
+                    visibleButtons.Add(btn);
+                    float origW;
+                    if (btn.HasMeta("_ai_orig_min_w"))
+                    {
+                        origW = (float)btn.GetMeta("_ai_orig_min_w").AsDouble();
+                    }
+                    else
+                    {
+                        origW = btn.CustomMinimumSize.X > 1f ? btn.CustomMinimumSize.X : (btn.Size.X > 1f ? btn.Size.X : 362f);
+                        btn.SetMeta("_ai_orig_min_w", (double)origW);
+                    }
+                    if (origW > defaultButtonWidth) defaultButtonWidth = origW;
+                }
+                if (visibleButtons.Count == 0) return;
+
+                float viewportWidth = 1920f;
+                try
+                {
+                    Vector2 vpSize = container.GetViewportRect().Size;
+                    if (vpSize.X <= 1f && submenu != null && GodotObject.IsInstanceValid(submenu))
+                    {
+                        vpSize = submenu.GetViewportRect().Size;
+                    }
+                    if (vpSize.X > 1f) viewportWidth = vpSize.X;
+                }
+                catch { }
+
+                float sep = 16f;
+                try
+                {
+                    if (container.HasThemeConstant("separation"))
+                    {
+                        int themeSep = container.GetThemeConstant("separation");
+                        if (themeSep >= 0) sep = (float)themeSep;
+                    }
+                }
+                catch { }
+
+                float targetWidth = ComputeMultiplayerSubmenuButtonTargetWidth(viewportWidth, visibleButtons.Count, defaultButtonWidth, 240f, sep, 120f);
+                for (int i = 0; i < visibleButtons.Count; i++)
+                {
+                    Control btn = visibleButtons[i];
+                    float origW = btn.HasMeta("_ai_orig_min_w") ? (float)btn.GetMeta("_ai_orig_min_w").AsDouble() : defaultButtonWidth;
+                    float appliedW = Math.Min(origW, targetWidth);
+                    Vector2 minSz = btn.CustomMinimumSize;
+                    if (Math.Abs(minSz.X - appliedW) > 0.5f)
+                    {
+                        btn.CustomMinimumSize = new Vector2(appliedW, minSz.Y);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] AdjustMultiplayerSubmenuButtonWidths error: " + ex.Message);
+            }
+        }
+
+        private static NSubmenuButton EnsureLocalSquadSizeButton(Control container, NSubmenuButton templateBtn, NSubmenuButton duoBtn)
+        {
+            if (container == null || !GodotObject.IsInstanceValid(container)) return null;
+            NSubmenuButton sizeBtn = container.GetNodeOrNull<NSubmenuButton>("LocalSquadSizeButton");
+            if (sizeBtn != null && GodotObject.IsInstanceValid(sizeBtn))
+            {
+                sizeBtn.Visible = true;
+                ApplySquadSizeButtonText(sizeBtn);
+                return sizeBtn;
+            }
+            NSubmenuButton srcBtn = (templateBtn != null && GodotObject.IsInstanceValid(templateBtn)) ? templateBtn : duoBtn;
+            if (srcBtn == null || !GodotObject.IsInstanceValid(srcBtn)) return null;
+
+            sizeBtn = srcBtn.Duplicate((int)(Node.DuplicateFlags.Groups | Node.DuplicateFlags.Scripts | Node.DuplicateFlags.UseInstantiation)) as NSubmenuButton;
+            if (sizeBtn == null) return null;
+
+            sizeBtn.Name = "LocalSquadSizeButton";
+            sizeBtn.Visible = true;
+            container.AddChild(sizeBtn);
+            int targetIdx = 1;
+            if (duoBtn != null && GodotObject.IsInstanceValid(duoBtn) && duoBtn.GetParent() == container)
+            {
+                targetIdx = duoBtn.GetIndex() + 1;
+            }
+            if (targetIdx < container.GetChildCount())
+            {
+                container.MoveChild(sizeBtn, targetIdx);
+            }
+            ApplySquadSizeButtonText(sizeBtn);
+            NSubmenuButton sizeRef = sizeBtn;
+            NSubmenuButton duoRef = duoBtn;
+            sizeBtn.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(delegate(NButton _)
+            {
+                LocalSquadManager5_209.CycleConfiguredSquadSize();
+                ApplySquadSizeButtonText(sizeRef);
+                if (duoRef != null && GodotObject.IsInstanceValid(duoRef))
+                {
+                    ApplyDuoButtonText(duoRef);
+                }
+            }));
+            return sizeBtn;
+        }
+
         public static void MultiplayerSubmenuReadyPostfix(NMultiplayerSubmenu __instance)
         {            if (ObserverMode.ObserverOnlyModeRaw) return;  // #5.184 P0 zero-intrusion (manual observer only)
 
@@ -11540,76 +11683,68 @@ namespace AiTeammate
                 NSubmenuButton hostBtn = __instance.GetNodeOrNull<NSubmenuButton>("ButtonContainer/HostButton");
                 if (container == null || hostBtn == null)
                 {
-                    GD.PrintErr("[AiTeammate][LocalDuo] NMultiplayerSubmenu missing ButtonContainer or HostButton.");
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] NMultiplayerSubmenu missing ButtonContainer or HostButton.");
                     return;
                 }
 
-                if (container.GetNodeOrNull("LocalDuoButton") != null) return;
-
-                // Duplicate without DuplicateFlags.Signals (1) so HostButton's OnHostPressed signal is NOT copied!
-                NSubmenuButton duoBtn = hostBtn.Duplicate((int)(Node.DuplicateFlags.Groups | Node.DuplicateFlags.Scripts | Node.DuplicateFlags.UseInstantiation)) as NSubmenuButton;
+                NSubmenuButton duoBtn = container.GetNodeOrNull<NSubmenuButton>("LocalDuoButton");
                 if (duoBtn == null)
                 {
-                    GD.PrintErr("[AiTeammate][LocalDuo] Failed to duplicate HostButton.");
-                    return;
-                }
-
-                duoBtn.Name = "LocalDuoButton";
-                duoBtn.Visible = true;
-
-                // Place right before HostButton or at index 0 for immediate visibility
-                container.AddChild(duoBtn);
-                container.MoveChild(duoBtn, 0);
-
-                // Override label text cleanly
-                ApplyDuoButtonText(duoBtn);
-
-                // Wire press handler (resolve _stack at click time since SetStack runs after _Ready)
-                NMultiplayerSubmenu submenuRef = __instance;
-                duoBtn.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(delegate(NButton _)
-                {
-                    GD.Print("[AiTeammate][LocalDuo] LocalDuoButton clicked!");
-                    NSubmenuStack stack = null;
-                    if (submenuRef != null && GodotObject.IsInstanceValid(submenuRef))
+                    // Duplicate without DuplicateFlags.Signals (1) so HostButton's OnHostPressed signal is NOT copied!
+                    duoBtn = hostBtn.Duplicate((int)(Node.DuplicateFlags.Groups | Node.DuplicateFlags.Scripts | Node.DuplicateFlags.UseInstantiation)) as NSubmenuButton;
+                    if (duoBtn == null)
                     {
-                        FieldInfo fStack = AccessTools.Field(typeof(NSubmenu), "_stack");
-                        if (fStack != null) stack = fStack.GetValue(submenuRef) as NSubmenuStack;
-                        if (stack == null) stack = submenuRef.GetParent() as NSubmenuStack;
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] Failed to duplicate HostButton.");
+                        return;
                     }
-                    if (stack == null && NGame.Instance != null && NGame.Instance.MainMenu != null)
-                    {
-                        stack = NGame.Instance.MainMenu.SubmenuStack;
-                    }
-                    StartLocalDuoLobby(stack);
-                }));
 
-                _localDuoButton = duoBtn;
+                    duoBtn.Name = "LocalDuoButton";
+                    duoBtn.Visible = true;
 
-                // #5.209: Inject 2P / 3P / 4P squad size cycle button right after LocalDuoButton
-                if (container.GetNodeOrNull("LocalSquadSizeButton") == null)
-                {
-                    NSubmenuButton sizeBtn = hostBtn.Duplicate((int)(Node.DuplicateFlags.Groups | Node.DuplicateFlags.Scripts | Node.DuplicateFlags.UseInstantiation)) as NSubmenuButton;
-                    if (sizeBtn != null)
+                    // Place right before HostButton or at index 0 for immediate visibility
+                    container.AddChild(duoBtn);
+                    container.MoveChild(duoBtn, 0);
+
+                    // Override label text cleanly
+                    ApplyDuoButtonText(duoBtn);
+
+                    // Wire press handler (resolve _stack at click time since SetStack runs after _Ready)
+                    NMultiplayerSubmenu submenuRef = __instance;
+                    duoBtn.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(delegate(NButton _)
                     {
-                        sizeBtn.Name = "LocalSquadSizeButton";
-                        sizeBtn.Visible = true;
-                        container.AddChild(sizeBtn);
-                        container.MoveChild(sizeBtn, 1);
-                        ApplySquadSizeButtonText(sizeBtn);
-                        sizeBtn.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(delegate(NButton _)
+                        GD.Print("[AiTeammate][LocalDuo] LocalDuoButton clicked!");
+                        NSubmenuStack stack = null;
+                        if (submenuRef != null && GodotObject.IsInstanceValid(submenuRef))
                         {
-                            LocalSquadManager5_209.CycleConfiguredSquadSize();
-                            ApplySquadSizeButtonText(sizeBtn);
-                            ApplyDuoButtonText(duoBtn);
-                        }));
-                    }
+                            FieldInfo fStack = AccessTools.Field(typeof(NSubmenu), "_stack");
+                            if (fStack != null) stack = fStack.GetValue(submenuRef) as NSubmenuStack;
+                            if (stack == null) stack = submenuRef.GetParent() as NSubmenuStack;
+                        }
+                        if (stack == null && NGame.Instance != null && NGame.Instance.MainMenu != null)
+                        {
+                            stack = NGame.Instance.MainMenu.SubmenuStack;
+                        }
+                        StartLocalDuoLobby(stack);
+                    }));
+
+                    _localDuoButton = duoBtn;
                 }
+                else
+                {
+                    duoBtn.Visible = true;
+                    ApplyDuoButtonText(duoBtn);
+                    _localDuoButton = duoBtn;
+                }
+
+                // #5.209 / #5.301: Ensure 2P / 3P / 4P squad size cycle button right after LocalDuoButton
+                EnsureLocalSquadSizeButton(container, hostBtn, duoBtn);
+                AdjustMultiplayerSubmenuButtonWidths(__instance, container);
 
                 GD.Print("[AiTeammate][LocalDuo] Injected LocalDuoButton + LocalSquadSizeButton on NMultiplayerSubmenu.");
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][LocalDuo] MultiplayerSubmenuReadyPostfix error: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] MultiplayerSubmenuReadyPostfix error: " + ex);
             }
         }
 
@@ -11621,14 +11756,29 @@ namespace AiTeammate
                 if (__instance == null || IsThirdPartyMultiControlLoaded()) return;
                 Control container = __instance.GetNodeOrNull<Control>("ButtonContainer");
                 if (container == null) return;
+                NSubmenuButton hostBtn = __instance.GetNodeOrNull<NSubmenuButton>("ButtonContainer/HostButton");
                 NSubmenuButton duoBtn = container.GetNodeOrNull<NSubmenuButton>("LocalDuoButton");
-                if (duoBtn != null)
+                if (duoBtn != null && GodotObject.IsInstanceValid(duoBtn))
                 {
                     duoBtn.Visible = true;
                     ApplyDuoButtonText(duoBtn);
+                    EnsureLocalSquadSizeButton(container, hostBtn, duoBtn);
                 }
+                else
+                {
+                    NSubmenuButton sizeBtn = container.GetNodeOrNull<NSubmenuButton>("LocalSquadSizeButton");
+                    if (sizeBtn != null && GodotObject.IsInstanceValid(sizeBtn))
+                    {
+                        sizeBtn.Visible = true;
+                        ApplySquadSizeButtonText(sizeBtn);
+                    }
+                }
+                AdjustMultiplayerSubmenuButtonWidths(__instance, container);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] MultiplayerSubmenuUpdateButtonsPostfix error: " + ex);
+            }
         }
 
         public static bool IsLocalDuoSave(SerializableRun save)

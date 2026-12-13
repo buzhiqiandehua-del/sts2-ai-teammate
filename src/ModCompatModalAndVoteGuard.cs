@@ -90,6 +90,7 @@ namespace AiTeammate
 
         private static ulong _trackedModalId = 0UL;
         private static string _trackedModalType = "";
+        private static ulong _lastLoggedUnknownModalId = 0UL;
         private static double _modalVisibleSinceSec = 0.0;
         private static double _lastModalClickAtSec = 0.0;
         private static int _modalClickAttempts = 0;
@@ -647,6 +648,24 @@ namespace AiTeammate
             }
         }
 
+        public static bool ShouldLogUnknownModalDetailOnce(ulong modalId)
+        {
+            lock (_sync)
+            {
+                if (modalId == 0UL)
+                {
+                    _lastLoggedUnknownModalId = 0UL;
+                    return false;
+                }
+                if (_lastLoggedUnknownModalId == modalId)
+                {
+                    return false;
+                }
+                _lastLoggedUnknownModalId = modalId;
+                return true;
+            }
+        }
+
         public static void TickObserveUi(double nowSec)
         {
             lock (_sync)
@@ -660,6 +679,7 @@ namespace AiTeammate
                 Control modal = FindTopUnknownBlockingControl();
                 if (modal == null || !GodotObject.IsInstanceValid(modal) || !modal.Visible)
                 {
+                    ShouldLogUnknownModalDetailOnce(0UL);
                     bool dummyClick;
                     string dummyNotice;
                     EvaluateModalTick(0UL, "", false, AutoAdvanceUnknownModModal, nowSec, out dummyClick, out dummyNotice);
@@ -667,10 +687,27 @@ namespace AiTeammate
                 }
 
                 Button safeBtn = FindFirstSafeVisibleButton(modal);
+                ulong modalId = modal.GetInstanceId();
+                if (ShouldLogUnknownModalDetailOnce(modalId))
+                {
+                    string modalTypeFull = modal.GetType().FullName ?? modal.GetType().Name;
+                    string modalPath = "<no-path>";
+                    try { modalPath = modal.GetPath().ToString(); } catch { }
+                    Vector2 sz = modal.Size;
+                    string safeBtnPath = "<none>";
+                    if (safeBtn != null && GodotObject.IsInstanceValid(safeBtn))
+                    {
+                        try { safeBtnPath = safeBtn.GetPath().ToString(); } catch { safeBtnPath = safeBtn.Name.ToString(); }
+                    }
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][ModCompat] unknown-modal-detail id={0} type={1} path={2} size={3:F0}x{4:F0} safeBtnPath={5}",
+                        modalId, modalTypeFull, modalPath, sz.X, sz.Y, safeBtnPath));
+                }
+
                 bool shouldClick;
                 string notice;
                 EvaluateModalTick(
-                    modal.GetInstanceId(),
+                    modalId,
                     modal.GetType().Name,
                     safeBtn != null,
                     AutoAdvanceUnknownModModal,

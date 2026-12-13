@@ -1082,11 +1082,11 @@ namespace AiTeammate
 					bool ok = false;
 					try
 					{
-						ok = await TryPurchaseEntryAsync(bestPotEntry, p2Inventory, false);
+						ok = await InvokePurchaseAsync(bestPotEntry, p2Inventory, true);
 					}
 					catch (Exception ex2)
 					{
-						GD.PrintErr("[AiTeammate][Shop] potion purchase exception: " + ex2);
+						BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] potion purchase exception: " + ex2);
 					}
 					if (ShouldAbortShopVisit(capturedRunGen, capturedRoomGen, "after-potion-purchase"))
 					{
@@ -1124,7 +1124,7 @@ namespace AiTeammate
 			}
 			catch (Exception ex2)
 			{
-				GD.PrintErr("[AiTeammate][Shop] ExecuteP2ShopVisitAsync exception: " + ex2);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] ExecuteP2ShopVisitAsync exception: " + ex2);
 			}
 			finally
 			{
@@ -1176,7 +1176,7 @@ namespace AiTeammate
 		/// managed AI bot: nobody can confirm the modal, so the awaiter would hang the shop and the
 		/// room exit. Enumerated by IL scan of all 76 &lt;AfterObtained&gt; state machines.
 		/// </summary>
-		private static readonly string[] UnsafeBackgroundShopRelicIds = new string[31]
+		private static readonly string[] UnsafeBackgroundShopRelicIds = new string[34]
 		{
 			"ORRERY",
 			"CAULDRON",
@@ -1208,7 +1208,10 @@ namespace AiTeammate
 			"SCROLL_BOXES",
 			"SEA_GLASS",
 			"TRI_BOOMERANG",
-			"YUMMY_COOKIE"
+			"YUMMY_COOKIE",
+			"LOST_COFFER",
+			"SMALL_CAPSULE",
+			"TOY_BOX"
 		};
 
 		public static bool IsShopRelicIdUnsafeForBackgroundPurchase(string relicId)
@@ -4419,6 +4422,12 @@ namespace AiTeammate
 			}
 		}
 
+		public static string FormatFallbackShopBarrierRoomId(int totalFloor, int roomCount, string locationText)
+		{
+			string locPart = string.IsNullOrEmpty(locationText) ? "loc-none" : locationText;
+			return "no-shop-room:f" + totalFloor.ToString() + ":r" + roomCount.ToString() + ":" + locPart;
+		}
+
 		/// <summary>
 		/// M2.12: stable per-visit id for the shop-exit barrier dedupe key (runGen|roomId|shop-exit).
 		/// </summary>
@@ -4430,7 +4439,11 @@ namespace AiTeammate
 				MerchantRoom merchantRoom = room as MerchantRoom;
 				if (merchantRoom == null)
 				{
-					return "no-shop-room";
+					if (runState != null)
+					{
+						return FormatFallbackShopBarrierRoomId(runState.TotalFloor, runState.CurrentRoomCount, runState.RunLocation.ToString());
+					}
+					return "no-shop-room:no-state";
 				}
 				if (merchantRoom.Id.HasValue)
 				{
@@ -4460,7 +4473,7 @@ namespace AiTeammate
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Shop] ResetShopExitBarrier exception: " + ex.Message);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] ResetShopExitBarrier exception: " + ex.Message);
 			}
 		}
 
@@ -4507,6 +4520,10 @@ namespace AiTeammate
 				{
 					return;
 				}
+				if (hybrid)
+				{
+					HybridVirtualPeerPump.FlushPendingNormalChoicesBeforeBarrier(16, "shop-exit-barrier");
+				}
 				string generation = CurrentRunGeneration();
 				string roomId = GetShopRoomIdForBarrier(runState);
 				string baseKey = generation + "|" + roomId + "|shop-exit";
@@ -4538,17 +4555,21 @@ namespace AiTeammate
 					}
 					catch (Exception exPump)
 					{
-						GD.PrintErr(string.Format("[AiTeammate][Shop] shop-exit-pump-failed owner=P{0}: {1}", bot.NetId, exPump.Message));
+						BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Shop] shop-exit-pump-failed owner=P{0}: {1}", bot.NetId, exPump.Message));
 					}
 					// Host-side insurance either way: the remote clients learn via the broadcast above,
 					// and the local host must never be the one that keeps waiting if the pump drops it.
 					MarkMerchantPlayerLeaving(synchronizer, bot.NetId);
 					GD.Print(string.Format("[AiTeammate][Shop] shop-exit-marked owner=P{0} channel={1} reason={2}", bot.NetId, pumped ? "hybrid-pump" : "hybrid-local", reason ?? "unknown"));
 				}
+				if (hybrid)
+				{
+					HybridVirtualPeerPump.FlushHighPriorityBarrierMessagesNow(16, "shop-exit-barrier");
+				}
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Shop] MarkAllManagedBotsLeaving exception: " + ex);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] MarkAllManagedBotsLeaving exception: " + ex);
 			}
 		}
 
@@ -5075,6 +5096,14 @@ namespace AiTeammate
 		{
 			try
 			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				if (IsCurrentRoomMerchant())
+				{
+					HybridMultiplayerHostBridge.ReleaseResidualShopRewardsForBots(reason ?? "shop-exit");
+				}
 				if (!IsShopVisitGateActive())
 				{
 					return;
@@ -5084,7 +5113,7 @@ namespace AiTeammate
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Shop] ForceStopResidualShopPendingChoices exception: " + ex.Message);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] ForceStopResidualShopPendingChoices exception: " + ex.Message);
 			}
 		}
 
@@ -7358,6 +7387,15 @@ namespace AiTeammate
 							adCompletedLoop = true;
 							break;
 						}
+						MerchantRelicEntry pickedRelicEntry = picked.EntryObject as MerchantRelicEntry;
+						if (pickedRelicEntry != null && !IsShopRelicSafeForBackgroundPurchase(pickedRelicEntry.Model))
+						{
+							BattleTraceRecorder.SafePrint(string.Format(
+								"[AiTeammate][Shop] Blocked unsafe background shop relic in AlphaDefect loop relic={0}",
+								(pickedRelicEntry.Model != null && pickedRelicEntry.Model.Id != null) ? pickedRelicEntry.Model.Id.ToString() : "null"));
+							adCompletedLoop = true;
+							break;
+						}
 						attemptedEntries.Add(picked.EntryObject);
 						if (picked.EntryObject is MerchantCardRemovalEntry)
 						{
@@ -9579,8 +9617,17 @@ namespace AiTeammate
 						{
 							MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption ro = list2[ri] as MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption;
 							string sem = GetRestOptionSemantic(list2[ri]);
-							if (ro != null && allowedSemantics.Contains(sem)) adRestOpts.Add(ro);
-							else adRestOpts.Add(null);
+							if (ro != null
+								&& allowedSemantics.Contains(sem)
+								&& !string.Equals(sem, "unknown", StringComparison.OrdinalIgnoreCase)
+								&& !AlphaDefectMacroEngine.IsUnadaptedRestOption(ro))
+							{
+								adRestOpts.Add(ro);
+							}
+							else
+							{
+								adRestOpts.Add(null);
+							}
 						}
 						int restFloor = runState != null ? runState.TotalFloor : 0;
 						string adRestKind;
@@ -15019,7 +15066,7 @@ namespace AiTeammate
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Shop] MerchantRoomBeforeExitPrefix exception: " + ex.Message);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] MerchantRoomBeforeExitPrefix exception: " + ex.Message);
 				}
 				return true;
 			}

@@ -420,6 +420,7 @@ namespace AiTeammate
             public NetTransferMode Mode;
             public int Channel;
             public string Tag;
+            public bool IsPlayerChoice;
         }
 
         public sealed class PendingLocationSettledMessage
@@ -664,6 +665,7 @@ namespace AiTeammate
             try { mode = message.Mode; } catch { mode = NetTransferMode.Reliable; }
 
             bool highPriority = IsHighPriorityBarrierMessage(message, tag);
+            bool isPlayerChoice = message is PlayerChoiceMessage;
             string resolvedTag = tag ?? message.GetType().Name;
             QueuedBotPacket packet = new QueuedBotPacket
             {
@@ -672,7 +674,8 @@ namespace AiTeammate
                 PacketBytes = packetBytes,
                 Mode = mode,
                 Channel = channel,
-                Tag = resolvedTag
+                Tag = resolvedTag,
+                IsPlayerChoice = isPlayerChoice
             };
 
             lock (_queueLock)
@@ -914,6 +917,160 @@ namespace AiTeammate
             msg.location = GetSafeCurrentRunLocation();
             msg.action = netAct;
             return EnqueueBotMessageToHost(hostSvc, botNetId, msg, tag ?? ("Action:" + actionName));
+        }
+
+        /// <summary>
+        /// Pure queue partition helper for barriers: extracts up to maxItems queued PlayerChoiceMessage
+        /// packets from normalQueue in FIFO order while keeping all remaining packets in FIFO order.
+        /// </summary>
+        public static List<QueuedBotPacket> PartitionNormalChoicesForBarrier(Queue<QueuedBotPacket> normalQueue, int maxItems)
+        {
+            List<QueuedBotPacket> extracted = new List<QueuedBotPacket>();
+            if (normalQueue == null || normalQueue.Count == 0 || maxItems <= 0)
+            {
+                return extracted;
+            }
+            int count = normalQueue.Count;
+            for (int i = 0; i < count; i++)
+            {
+                QueuedBotPacket pkt = normalQueue.Dequeue();
+                if (pkt != null && pkt.IsPlayerChoice && extracted.Count < maxItems)
+                {
+                    extracted.Add(pkt);
+                }
+                else
+                {
+                    normalQueue.Enqueue(pkt);
+                }
+            }
+            return extracted;
+        }
+
+        /// <summary>
+        /// Flushes pending normal-priority PlayerChoiceMessage packets before sending a
+        /// high-priority room-exit barrier (e.g., ExitingMerchantRoomMessage), preventing the
+        /// high-priority barrier from jumping ahead of an in-flight card/reward selection.
+        /// </summary>
+        public static int FlushPendingNormalChoicesBeforeBarrier(int maxItems = 16, string reason = null)
+        {
+            if (maxItems <= 0) return 0;
+            List<QueuedBotPacket> choicesToFlush;
+            lock (_queueLock)
+            {
+                if (_outboundQueue.Count == 0) return 0;
+                choicesToFlush = PartitionNormalChoicesForBarrier(_outboundQueue, maxItems);
+                if (choicesToFlush.Count == 0) return 0;
+                if (_isFlushing)
+                {
+                    // Re-entrant fallback: promote into high-priority queue so choices still precede subsequent barriers.
+                    for (int i = 0; i < choicesToFlush.Count; i++)
+                    {
+                        _highPriorityQueue.Enqueue(choicesToFlush[i]);
+                    }
+                    return choicesToFlush.Count;
+                }
+                _isFlushing = true;
+            }
+
+            int delivered = 0;
+            try
+            {
+                for (int i = 0; i < choicesToFlush.Count; i++)
+                {
+                    QueuedBotPacket item = choicesToFlush[i];
+                    if (item == null || item.HostService == null || item.PacketBytes == null) continue;
+                    if (!item.HostService.IsConnected) continue;
+                    if (!HybridRoomRoster.IsVirtualBotReservedRange(item.BotNetId) && !HybridRoomRoster.IsRegisteredVirtualBot(item.BotNetId))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        item.HostService.OnPacketReceived(item.BotNetId, item.PacketBytes, item.Mode, item.Channel);
+                        delivered++;
+                        _totalFlushedCount++;
+                    }
+                    catch (Exception ex)
+                    {
+                        string errMsg = string.Format(
+                            "[AiTeammate][Hybrid] FlushPendingNormalChoicesBeforeBarrier error peer={0} tag={1} reason={2}: {3}",
+                            item.BotNetId, item.Tag ?? "unknown", reason ?? "unknown", ex.Message);
+                        RecordPumpException(errMsg);
+                        BattleTraceRecorder.SafePrintErr(errMsg);
+                    }
+                }
+                if (delivered > 0)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][Hybrid] Flushed {0} pending PlayerChoiceMessage(s) before barrier reason={1}",
+                        delivered, reason ?? "unknown"));
+                }
+            }
+            finally
+            {
+                _isFlushing = false;
+            }
+            return delivered;
+        }
+
+        /// <summary>
+        /// Synchronously drains queued high-priority barrier packets (e.g. ExitingMerchantRoomMessage,
+        /// RewardSetSkippedMessage) on the current frame before room-exit awaits complete.
+        /// Keeps exact FIFO order inside _highPriorityQueue and guards against re-entrancy.
+        /// </summary>
+        public static int FlushHighPriorityBarrierMessagesNow(int maxItems = 16, string reason = null)
+        {
+            if (maxItems <= 0) return 0;
+            List<QueuedBotPacket> itemsToFlush = new List<QueuedBotPacket>();
+            lock (_queueLock)
+            {
+                if (_isFlushing || _highPriorityQueue.Count == 0) return 0;
+                _isFlushing = true;
+                while (_highPriorityQueue.Count > 0 && itemsToFlush.Count < maxItems)
+                {
+                    itemsToFlush.Add(_highPriorityQueue.Dequeue());
+                }
+            }
+
+            int delivered = 0;
+            try
+            {
+                for (int i = 0; i < itemsToFlush.Count; i++)
+                {
+                    QueuedBotPacket item = itemsToFlush[i];
+                    if (item == null || item.HostService == null || item.PacketBytes == null) continue;
+                    if (!item.HostService.IsConnected) continue;
+                    if (!HybridRoomRoster.IsVirtualBotReservedRange(item.BotNetId) && !HybridRoomRoster.IsRegisteredVirtualBot(item.BotNetId))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        item.HostService.OnPacketReceived(item.BotNetId, item.PacketBytes, item.Mode, item.Channel);
+                        delivered++;
+                        _totalFlushedCount++;
+                    }
+                    catch (Exception ex)
+                    {
+                        string errMsg = string.Format(
+                            "[AiTeammate][Hybrid] FlushHighPriorityBarrierMessagesNow error peer={0} tag={1} reason={2}: {3}",
+                            item.BotNetId, item.Tag ?? "unknown", reason ?? "unknown", ex.Message);
+                        RecordPumpException(errMsg);
+                        BattleTraceRecorder.SafePrintErr(errMsg);
+                    }
+                }
+                if (delivered > 0)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][Hybrid] Flushed {0} high-priority barrier message(s) now reason={1}",
+                        delivered, reason ?? "unknown"));
+                }
+            }
+            finally
+            {
+                _isFlushing = false;
+            }
+            return delivered;
         }
 
         /// <summary>
@@ -2055,6 +2212,119 @@ namespace AiTeammate
                 HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] TryReplyRewardSetSkippedForVirtualBot error: " + ex.Message);
                 return false;
             }
+        }
+
+        public static bool ShouldReleaseResidualBotRewardSetForShopExit(bool isShopExitContext, bool hasActiveUncompletedSet)
+        {
+            return isShopExitContext && hasActiveUncompletedSet;
+        }
+
+        /// <summary>
+        /// Releases any residual uncompleted RewardsSet attached to a managed bot strictly during
+        /// merchant shop exit (e.g. triggered by a third-party shop relic), sending standard
+        /// RewardSetSkippedMessage over hybrid pump or local loopback so room exit never hangs.
+        /// Never invoked during combat/boss reward screens.
+        /// </summary>
+        public static int ReleaseResidualShopRewardsForBots(string reason)
+        {
+            int released = 0;
+            try
+            {
+                if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+                {
+                    return 0;
+                }
+                RunManager rm = RunManager.Instance;
+                if (rm == null || rm.RewardsSetSynchronizer == null) return 0;
+                RewardsSetSynchronizer rssSync = rm.RewardsSetSynchronizer;
+                RunState rs = rm.DebugOnlyGetState();
+                if (rs == null) return 0;
+
+                bool loopback = LocalDuoHost.IsLocalDuoHostActive;
+                bool hybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+                if (!loopback && !hybrid) return 0;
+
+                if (_rewardStatesListField == null || _rewardPlayerCollField == null) return 0;
+                IList rewardStates = _rewardStatesListField.GetValue(rssSync) as IList;
+                IPlayerCollection coll = _rewardPlayerCollField.GetValue(rssSync) as IPlayerCollection;
+                if (rewardStates == null || coll == null) return 0;
+
+                List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(rs);
+                if (bots == null || bots.Count == 0) return 0;
+
+                NetHostGameService hostSvc = hybrid ? HybridRoomRoster.GetActiveHostService() : null;
+                if (hybrid && (hostSvc == null || !hostSvc.IsConnected)) return 0;
+
+                RunLocation loc = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+                for (int bi = 0; bi < bots.Count; bi++)
+                {
+                    Player bot = bots[bi];
+                    if (bot == null || bot.NetId == 0UL) continue;
+                    int slot = coll.GetPlayerSlotIndex(bot);
+                    if (slot < 0 || slot >= rewardStates.Count) continue;
+                    object prs = rewardStates[slot];
+                    if (prs == null) continue;
+                    FieldInfo fStack = GetCachedField(prs.GetType(), "rewardsStack", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    IList stack = fStack != null ? (fStack.GetValue(prs) as IList) : null;
+                    if (stack == null || stack.Count == 0) continue;
+
+                    for (int si = stack.Count - 1; si >= 0; si--)
+                    {
+                        object rss = stack[si];
+                        if (rss == null) continue;
+                        FieldInfo fTcs = GetCachedField(rss.GetType(), "completionSource", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        TaskCompletionSource tcs = fTcs != null ? (fTcs.GetValue(rss) as TaskCompletionSource) : null;
+                        bool tcsPending = tcs == null || !tcs.Task.IsCompleted;
+
+                        FieldInfo fSet = rss.GetType().GetField("set", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        MegaCrit.Sts2.Core.Rewards.RewardsSet setObj = fSet != null ? (fSet.GetValue(rss) as MegaCrit.Sts2.Core.Rewards.RewardsSet) : null;
+                        if (setObj == null) continue;
+                        bool activeUncompleted = tcsPending && !rssSync.IsRewardsSetCompleted(setObj);
+                        if (!ShouldReleaseResidualBotRewardSetForShopExit(true, activeUncompleted)) continue;
+
+                        RewardSetSkippedMessage msg = new RewardSetSkippedMessage();
+                        msg.location = loc;
+                        msg.setId = setObj.Id;
+                        bool sent = false;
+                        string channelName = "none";
+                        if (hybrid)
+                        {
+                            sent = HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, bot.NetId, msg, "shop-exit-rewardset-skip");
+                            channelName = sent ? "hybrid-pump" : "hybrid-failed";
+                        }
+                        else if (loopback)
+                        {
+                            sent = LocalDuoHost.EnqueueAndFlushLoopbackBotMessage(bot.NetId, msg);
+                            if (!sent || !rssSync.IsRewardsSetCompleted(setObj))
+                            {
+                                try
+                                {
+                                    MethodInfo mSkipTop = AccessTools.Method(typeof(RewardsSetSynchronizer), "SkipRewardsSetOnStackTopForPlayer", new Type[] { typeof(Player) });
+                                    if (mSkipTop != null)
+                                    {
+                                        mSkipTop.Invoke(rssSync, new object[] { bot });
+                                        sent = true;
+                                    }
+                                }
+                                catch { }
+                            }
+                            channelName = sent ? "loopback" : "loopback-failed";
+                        }
+                        if (sent)
+                        {
+                            released++;
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                "[AiTeammate][Shop] Released residual shop RewardsSet bot=P{0} setId={1} channel={2} reason={3}",
+                                bot.NetId, setObj.Id, channelName, reason ?? "shop-exit"));
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Shop] ReleaseResidualShopRewardsForBots exception: " + ex.Message);
+            }
+            return released;
         }
 
         public static void RewardsSetBeforeLeavingRoomPostfix(RewardsSetSynchronizer __instance)

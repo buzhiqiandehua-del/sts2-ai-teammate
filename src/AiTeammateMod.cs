@@ -1779,7 +1779,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.2.0 — 2026-12-12 Hybrid Online Multiplayer + STS2 v0.115.0 Adaptation + All-Room Black-Screen Closure");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.2.1 — 2026-12-13 Shop Residual & Submenu Layout Hotfixes + Hybrid/4P Stability");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -5539,8 +5539,17 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                 }
                 if (p2Scope != null)
                 {
-                    if (p2Scope.HadPrevious) if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2Scope.Previous; }
-                    else if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = null; }
+                    if (!ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        if (p2Scope.HadPrevious)
+                        {
+                            LocalContext.NetId = p2Scope.Previous;
+                        }
+                        else
+                        {
+                            LocalContext.NetId = null;
+                        }
+                    }
                     ModEntry.SuppressControlSwitchUi = p2Scope.PreviousSuppressUi;
                     if (TurnCoordinator.P2ActionSenderScopeDepth > 0) TurnCoordinator.P2ActionSenderScopeDepth--;
                     if (action is MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction)
@@ -5610,7 +5619,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Attribution] ExitActionExecutionScope error: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Attribution] ExitActionExecutionScope error: " + ex);
             }
         }
 
@@ -5628,6 +5637,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
             public static bool ShouldEnterP2ActionSenderScope(MegaCrit.Sts2.Core.GameActions.GameAction action, ulong p2Id)
             {
                 if (action == null || p2Id == 0UL) return false;
+                if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return false;
                 if (IsGlobalTransitionOrSyncBarrierActionName(action.GetType().Name)) return false;
                 return action.OwnerId == p2Id;
             }
@@ -5680,27 +5690,49 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                 }
                 catch (Exception ex)
                 {
-                    GD.PrintErr("[AiTeammate][Attribution] ActionExecutionWindowPatch Prefix error: " + ex);
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Attribution] ActionExecutionWindowPatch Prefix error: " + ex);
                 }
             }
 
             public static void Postfix(MegaCrit.Sts2.Core.GameActions.GameAction __instance, Task __result)
-            {                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            {
+                if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
                 try
                 {
                     if (__result != null && __instance != null)
                     {
-                        var captured = __instance;
-                        __result.ContinueWith(delegate(Task t)
+                        MegaCrit.Sts2.Core.GameActions.GameAction captured = __instance;
+                        if (__result.IsCompleted)
                         {
                             AttributionPatches.ExitActionExecutionScope(captured, "execute-task-continue");
-                        }, TaskScheduler.Default);
+                        }
+                        else
+                        {
+                            System.Threading.SynchronizationContext syncCtx = System.Threading.SynchronizationContext.Current;
+                            if (syncCtx != null)
+                            {
+                                __result.ContinueWith(delegate(Task t)
+                                {
+                                    syncCtx.Post(delegate(object stateObj)
+                                    {
+                                        AttributionPatches.ExitActionExecutionScope(captured, "execute-task-continue");
+                                    }, null);
+                                }, TaskContinuationOptions.ExecuteSynchronously);
+                            }
+                            else
+                            {
+                                __result.ContinueWith(delegate(Task t)
+                                {
+                                    AttributionPatches.ExitActionExecutionScope(captured, "execute-task-continue");
+                                }, TaskContinuationOptions.ExecuteSynchronously);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
-                    GD.PrintErr("[AiTeammate][Attribution] ActionExecutionWindowPatch Postfix error: " + ex);
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Attribution] ActionExecutionWindowPatch Postfix error: " + ex);
                 }
             }
         }

@@ -567,11 +567,17 @@ namespace AiTeammate.AlphaDefect
                 double bestUnfilteredLogit = double.NegativeInfinity;
                 bool blockedRestoreInLoop = false;
                 bool blockedHealInLoop = false;
+                bool skippedUnadaptedInLoop = false;
 
                 for (int c = 0; c < candToOptIdx.Count && c < raw.AllLogits.Length; c++)
                 {
                     int optIdx = candToOptIdx[c];
                     RestSiteOption ro = options[optIdx];
+                    if (IsUnadaptedRestOption(ro))
+                    {
+                        skippedUnadaptedInLoop = true;
+                        continue;
+                    }
                     string sem = ClassifyRestOptionKind(ro);
                     if (blacklistedFloorKeys != null && blacklistedFloorKeys.Contains(floor + ":" + optIdx + ":" + sem))
                     {
@@ -605,7 +611,15 @@ namespace AiTeammate.AlphaDefect
                     bestOptIdx = bestUnfilteredOptIdx;
                     bestLogit = bestUnfilteredLogit;
                 }
-                if (bestOptIdx < 0) return Fail("all-rest-options-blacklisted");
+                if (bestOptIdx < 0)
+                {
+                    if (skippedUnadaptedInLoop)
+                    {
+                        BattleTraceRecorder.SafePrint("[AiTeammate][AlphaDefect] rest-unknown-mod-option-avoided all-unadapted fallback=true");
+                        return Fail("only-unadapted-rest-options");
+                    }
+                    return Fail("all-rest-options-blacklisted");
+                }
 
                 RestSiteOption chosenOpt = options[bestOptIdx];
                 // Directive #5.297 Task 3.3: when the anti-white-sleep guard blocked Heal and the ONNX
@@ -630,6 +644,12 @@ namespace AiTeammate.AlphaDefect
                     }
                 }
                 chosenKind = ClassifyRestOptionKind(chosenOpt);
+                if (skippedUnadaptedInLoop)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][AlphaDefect] rest-unknown-mod-option-avoided skipped-in-loop chosen={0} idx={1}",
+                        chosenKind, bestOptIdx));
+                }
                 if (blockedRestoreInLoop && !IsRestoreRestOption(chosenOpt))
                 {
                     BattleTraceRecorder.SafePrint(string.Format(
@@ -899,6 +919,7 @@ namespace AiTeammate.AlphaDefect
                     {
                         var re = inv.RelicEntries[i];
                         if (re == null || re.Model == null) continue;
+                        if (!FlowCoordinator.IsShopRelicSafeForBackgroundPurchase(re.Model)) continue;
                         AlphaDefectMacroObs.ShopOfferItem it = new AlphaDefectMacroObs.ShopOfferItem();
                         it.EntryObject = re;
                         it.Category = 2;

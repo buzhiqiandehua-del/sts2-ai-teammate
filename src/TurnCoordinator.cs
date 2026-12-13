@@ -9703,28 +9703,66 @@ namespace AiTeammate
 			}
 		}
 
+		private static List<ulong> CollectManagedBotNetIdsForInFlight(ulong fallbackPlayer2NetId)
+		{
+			List<ulong> ids = new List<ulong>(4);
+			if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+			{
+				List<ulong> registered = HybridRoomRoster.GetRegisteredBotNetIds();
+				if (registered != null)
+				{
+					for (int i = 0; i < registered.Count; i++)
+					{
+						if (registered[i] != 0UL && !ids.Contains(registered[i]))
+						{
+							ids.Add(registered[i]);
+						}
+					}
+				}
+			}
+			else if (LocalDuoHost.IsLocalDuoHostActive)
+			{
+				int squadSize = LocalSquadManager5_209.ResolveActivePartySize();
+				ulong[] localIds = LocalSquadManager5_209.GetBotNetIds(squadSize);
+				if (localIds != null)
+				{
+					for (int i = 0; i < localIds.Length; i++)
+					{
+						if (localIds[i] != 0UL && !ids.Contains(localIds[i]))
+						{
+							ids.Add(localIds[i]);
+						}
+					}
+				}
+			}
+			if (ids.Count == 0 && fallbackPlayer2NetId != 0UL)
+			{
+				ids.Add(fallbackPlayer2NetId);
+			}
+			return ids;
+		}
+
 		public static bool IsPlayer2ActionInFlight(bool checkScopeDepth, GameAction currentAction)
 		{
 			try
 			{
 				ulong player2NetId = GetPlayer2NetId();
-				if (player2NetId == 0)
-				{
-					return false;
-				}
 				if (currentAction is EndPlayerTurnAction)
 				{
+					ulong targetBotId = (currentAction.OwnerId != 0UL && LocalSquadManager5_209.IsAiBotNetId(currentAction.OwnerId))
+						? currentAction.OwnerId
+						: player2NetId;
+					if (targetBotId == 0UL)
+					{
+						return false;
+					}
 					ActionQueueSet actionQueueSet = ((RunManager.Instance != null) ? RunManager.Instance.ActionQueueSet : null);
-					if (actionQueueSet != null && actionQueueSet.ActionQueueIsPaused(player2NetId))
+					if (actionQueueSet != null && actionQueueSet.ActionQueueIsPaused(targetBotId))
 					{
 						return true;
 					}
-					int p2QueuePlayCardCount = GetP2QueuePlayCardCount(player2NetId);
+					int p2QueuePlayCardCount = GetP2QueuePlayCardCount(targetBotId);
 					return p2QueuePlayCardCount > 0;
-				}
-				if (CurrentExecutingActionOwnerNetId == player2NetId && (currentAction == null || CurrentExecutingActionInstance == null || !object.ReferenceEquals(CurrentExecutingActionInstance, currentAction)))
-				{
-					return true;
 				}
 				if (checkScopeDepth)
 				{
@@ -9738,15 +9776,28 @@ namespace AiTeammate
 						return true;
 					}
 				}
-				ActionQueueSet actionQueueSet2 = ((RunManager.Instance != null) ? RunManager.Instance.ActionQueueSet : null);
-				if (actionQueueSet2 != null && actionQueueSet2.ActionQueueIsPaused(player2NetId))
+				List<ulong> botNetIds = CollectManagedBotNetIdsForInFlight(player2NetId);
+				if (botNetIds.Count == 0)
 				{
-					return true;
+					return false;
 				}
-				int actionQueueCount = GetActionQueueCount(player2NetId);
-				if (actionQueueCount > 0)
+				ActionQueueSet actionQueueSet2 = ((RunManager.Instance != null) ? RunManager.Instance.ActionQueueSet : null);
+				for (int i = 0; i < botNetIds.Count; i++)
 				{
-					return true;
+					ulong botId = botNetIds[i];
+					if (CurrentExecutingActionOwnerNetId == botId && (currentAction == null || CurrentExecutingActionInstance == null || !object.ReferenceEquals(CurrentExecutingActionInstance, currentAction)))
+					{
+						return true;
+					}
+					if (actionQueueSet2 != null && actionQueueSet2.ActionQueueIsPaused(botId))
+					{
+						return true;
+					}
+					int actionQueueCount = GetActionQueueCount(botId);
+					if (actionQueueCount > 0)
+					{
+						return true;
+					}
 				}
 			}
 			catch
