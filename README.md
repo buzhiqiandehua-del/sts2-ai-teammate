@@ -1,4 +1,4 @@
-# AiTeammate v1.2.3 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.2.4 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,12 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+### v1.2.4 正式版更新（在线混合房 AI 职业同步 + 本地多 AI 选人与读档缓存修复）
+1. **修复在线混合房“调了 AI 职业进局仍全变铁甲战士”**：
+   - 修复混合联机大厅下添加 AI 队友与切换职业的异步队列延迟、UI 读取缓存假更新及开局瞬间竞态；在 `StartRunLobby.BeginRunForAllPlayers` 增加开局前同步屏障，并消除观察者早退分支只冲刷入槽包却跳过改职包的撕裂问题。
+2. **修复本地多 AI 房选人按钮偶发漏显与读档缓存同步**：
+   - 消除本地房进入选人界面时的 16ms 观察者缓存窗口隐患；补齐读档恢复时 P3/P4 职业静态缓存同步。
 
 ### v1.2.3 正式版更新（第三幕 CLAWS 转化闪退热修 + 4P 转化护栏加固 + v1.3 协同前置）
 1. **P0 闪退热修（第三幕 TANX / CLAWS 0xC0000005）**：
@@ -160,9 +166,9 @@
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
 2. **首次安装（推荐 Full 完整包）**：
-   - 下载 Release 中的 `AiTeammate-v1.2.3-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+   - 下载 Release 中的 `AiTeammate-v1.2.4-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
 3. **老用户覆盖升级（CoreOnly 轻量包）**：
-   - 已安装过 `v1.1.x` / `v1.2.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.2.3-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
+   - 已安装过 `v1.1.x` / `v1.2.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.2.4-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -173,6 +179,12 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.2.4
+1. **Hybrid Lobby AI Character Selection Sync Fix**:
+   - Fixed the issue where virtual AI teammates in hybrid online lobbies reverted to Ironclad on run start by resolving async lobby profile queue lag, stale UI character caches, and start-run races; added a pre-embark flush barrier on `StartRunLobby.BeginRunForAllPlayers` and fixed the observer early-return split between slot-join and character-change packets.
+2. **Local Multi-AI Character Select & Load-Run Cache Fixes**:
+   - Eliminated the 16ms observer cache window when entering local multiplayer character selection, and synced P3/P4 static character caches on loaded runs.
 
 ### What's New in v1.2.3
 1. **P0 Native Crash Fix (Act 3 TANX / CLAWS `0xC0000005`)**:
@@ -248,8 +260,8 @@
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Fresh Install (Full Pack)**: Extract `AiTeammate-v1.2.3-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries).
-3. **In-Place Upgrade (CoreOnly Pack)**: Existing users can extract `AiTeammate-v1.2.3-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
+2. **Fresh Install (Full Pack)**: Extract `AiTeammate-v1.2.4-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries).
+3. **In-Place Upgrade (CoreOnly Pack)**: Existing users can extract `AiTeammate-v1.2.4-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
 
 ## License
 - **AiTeammate**: [MIT License](LICENSE)
