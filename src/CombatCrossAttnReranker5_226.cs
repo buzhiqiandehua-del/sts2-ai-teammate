@@ -14,17 +14,18 @@ using MegaCrit.Sts2.Core.Runs;
 namespace AiTeammate
 {
     /// <summary>
-    /// Directive #5.235 Task 2.1 (v4): Zero-dependency, zero-allocation 2-head Scaled Dot-Product
-    /// Cross-Attention combat terminal reranker with Shared + Per-Class Residual Heads + party_size_norm.
+    /// Directive #5.235 / #5.305 (v5): Zero-dependency, zero-allocation 2-head Scaled Dot-Product
+    /// Cross-Attention combat terminal reranker with Shared + Per-Class Residual Heads + multiplayer coop context.
     ///
     /// - Query tokens (max 4, QDim=24): 16 combat numerical features + 8-dim Character Embedding.
     /// - Key/Value tokens (max 5, KDim=24): 16 enemy numerical features + 8-dim Monster ID Embedding.
-    /// - Global context (9 dims) -> Rho1 (57 -> 32) -> Shared (w_rho2, b_rho2) + Per-Class (w_rho2_cls[c], b_rho2_cls[c]).
-    /// - Supports VERSION=4 (ctx=9) and backwards-compatible VERSION=3 / VERSION=2 (zero-pads ctx[8]).
+    /// - Global context (15 dims in v5) -> Rho1 (63 -> 32) -> Shared (w_rho2, b_rho2) + Per-Class (w_rho2_cls[c], b_rho2_cls[c]).
+    /// - Supports VERSION=5 (ctx=15) and backwards-compatible VERSION=4 (ctx=9, zero-pads 57..62) and VERSION=3/2 (ctx=8, zero-pads 56..62).
     /// </summary>
     public static class CombatCrossAttnReranker5_226
     {
-        public const int Version = 4;
+        public const int Version = 5;
+        public const int LegacyVersion4 = 4;
         public const int LegacyVersion3 = 3;
         public const int LegacyVersion2 = 2;
         public const int MaxQueries = 4;
@@ -39,9 +40,11 @@ namespace AiTeammate
         public const int AttnDim = 24;
         public const int Heads = 2;
         public const int HeadDim = 12;
-        public const int CtxDim = 9;
+        public const int CtxDim = 15;
+        public const int LegacyCtxDimV4 = 9;
         public const int LegacyCtxDim = 8;
-        public const int RhoInDim = AttnDim * 2 + CtxDim; // 24 + 24 + 9 = 57
+        public const int RhoInDim = AttnDim * 2 + CtxDim; // 24 + 24 + 15 = 63
+        public const int LegacyRhoInDimV4 = AttnDim * 2 + LegacyCtxDimV4; // 57
         public const int LegacyRhoInDim = AttnDim * 2 + LegacyCtxDim; // 56
         public const int RhoH1 = 32;
         public const double DefaultAlpha = 45.0;
@@ -72,28 +75,34 @@ namespace AiTeammate
 
         [ThreadStatic] static float[] _queriesBuf;   // MaxQueries * QDim (96)
         [ThreadStatic] static float[] _keysBuf;      // MaxKeys * KDim (120)
-        [ThreadStatic] static float[] _ctxBuf;       // CtxDim (8)
+        [ThreadStatic] static float[] _ctxBuf;       // CtxDim (15)
         [ThreadStatic] static float[] _qProj;        // MaxQueries * AttnDim (96)
         [ThreadStatic] static float[] _kProj;        // MaxKeys * AttnDim (120)
         [ThreadStatic] static float[] _vProj;        // MaxKeys * AttnDim (120)
         [ThreadStatic] static float[] _scores;       // MaxKeys (5)
         [ThreadStatic] static float[] _qAttn;        // MaxQueries * AttnDim (96)
-        [ThreadStatic] static float[] _rhoIn;        // RhoInDim (56)
+        [ThreadStatic] static float[] _rhoIn;        // RhoInDim (63)
         [ThreadStatic] static float[] _rhoH1;        // RhoH1 (32)
+        [ThreadStatic] static List<Creature> _singleTargetBuf;
+
+        static string _lastLoggedEnvOverridePath = "";
+        static string _lastWarnedMissingEnvPath = "";
 
         static void EnsureBuffers()
         {
             if (_queriesBuf == null || _queriesBuf.Length < MaxQueries * QDim) _queriesBuf = new float[MaxQueries * QDim];
             if (_keysBuf == null || _keysBuf.Length < MaxKeys * KDim) _keysBuf = new float[MaxKeys * KDim];
-            if (_ctxBuf == null) _ctxBuf = new float[CtxDim];
+            if (_ctxBuf == null || _ctxBuf.Length < CtxDim) _ctxBuf = new float[CtxDim];
             if (_qProj == null) _qProj = new float[MaxQueries * AttnDim];
             if (_kProj == null) _kProj = new float[MaxKeys * AttnDim];
             if (_vProj == null) _vProj = new float[MaxKeys * AttnDim];
             if (_scores == null) _scores = new float[MaxKeys];
             if (_qAttn == null) _qAttn = new float[MaxQueries * AttnDim];
-            if (_rhoIn == null) _rhoIn = new float[RhoInDim];
+            if (_rhoIn == null || _rhoIn.Length < RhoInDim) _rhoIn = new float[RhoInDim];
             if (_rhoH1 == null) _rhoH1 = new float[RhoH1];
         }
+
+        public static int LoadedVersion { get { return _loadedVersion; } }
 
         public static bool IsLoaded { get { return _loaded; } }
         public static string LoadedPath { get { return _loadedPath; } }
@@ -193,6 +202,28 @@ namespace AiTeammate
         {
             try
             {
+                string expEnv = Environment.GetEnvironmentVariable("AITEAMMATE_CROSS_ATTN_WEIGHTS_PATH");
+                if (!string.IsNullOrEmpty(expEnv))
+                {
+                    if (File.Exists(expEnv))
+                    {
+                        if (!string.Equals(_lastLoggedEnvOverridePath, expEnv, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _lastLoggedEnvOverridePath = expEnv;
+                            BattleTraceRecorder.SafePrint("[AiTeammate][CombatCrossAttn] override=env path=" + expEnv);
+                        }
+                        return expEnv;
+                    }
+                    if (!string.Equals(_lastWarnedMissingEnvPath, expEnv, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lastWarnedMissingEnvPath = expEnv;
+                        BattleTraceRecorder.SafePrint("[AiTeammate][CombatCrossAttn] WARN env override=env file missing path=" + expEnv + "; falling back to default");
+                    }
+                }
+            }
+            catch { }
+            try
+            {
                 string env = Environment.GetEnvironmentVariable("AITEAMMATE_COMBAT_CROSS_ATTN_WEIGHTS");
                 if (!string.IsNullOrEmpty(env)) return env;
             }
@@ -233,6 +264,8 @@ namespace AiTeammate
                 _loaded = false;
                 _loadedPath = "";
                 _lastWriteUtc = 0;
+                _lastLoggedEnvOverridePath = "";
+                _lastWarnedMissingEnvPath = "";
                 _probedOnce = false;
                 _monsterVocabCount = 0;
                 _monsterLookup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -337,9 +370,9 @@ namespace AiTeammate
             _loadedPath = "";
             if (string.IsNullOrEmpty(json)) { WarnOnce("empty-json"); return false; }
             int ver = (int)ReadDouble(json, "combat_cross_attn_version", -1);
-            if (ver != Version && ver != LegacyVersion3 && ver != LegacyVersion2)
+            if (ver != Version && ver != LegacyVersion4 && ver != LegacyVersion3 && ver != LegacyVersion2)
             {
-                WarnOnce("version-mismatch-expected-v2-to-v4");
+                WarnOnce("version-mismatch-expected-v2-to-v5");
                 return false;
             }
 
@@ -371,8 +404,25 @@ namespace AiTeammate
             {
                 if (!ReadArray(json, "w_rho1", RhoH1 * RhoInDim, out wr1))
                 {
+                    WarnOnce("bad-w_rho1-v5");
+                    return false;
+                }
+            }
+            else if (ver == LegacyVersion4)
+            {
+                float[] wr1V4;
+                if (!ReadArray(json, "w_rho1", RhoH1 * LegacyRhoInDimV4, out wr1V4))
+                {
                     WarnOnce("bad-w_rho1-v4");
                     return false;
+                }
+                wr1 = new float[RhoH1 * RhoInDim];
+                for (int r = 0; r < RhoH1; r++)
+                {
+                    int srcOff = r * LegacyRhoInDimV4;
+                    int dstOff = r * RhoInDim;
+                    for (int c = 0; c < LegacyRhoInDimV4; c++) wr1[dstOff + c] = wr1V4[srcOff + c];
+                    for (int c = LegacyRhoInDimV4; c < RhoInDim; c++) wr1[dstOff + c] = 0f;
                 }
             }
             else
@@ -389,7 +439,7 @@ namespace AiTeammate
                     int srcOff = r * LegacyRhoInDim;
                     int dstOff = r * RhoInDim;
                     for (int c = 0; c < LegacyRhoInDim; c++) wr1[dstOff + c] = wr1Old[srcOff + c];
-                    wr1[dstOff + LegacyRhoInDim] = 0f;
+                    for (int c = LegacyRhoInDim; c < RhoInDim; c++) wr1[dstOff + c] = 0f;
                 }
             }
 
@@ -456,16 +506,257 @@ namespace AiTeammate
             if (_probedOnce && unchecked(now - _lastProbeTick) < 2000) return;
             _probedOnce = true;
             _lastProbeTick = now;
-            string p = string.IsNullOrEmpty(_loadedPath) || _loadedPath.StartsWith("<", StringComparison.Ordinal)
+            string envExp = "";
+            try { envExp = Environment.GetEnvironmentVariable("AITEAMMATE_CROSS_ATTN_WEIGHTS_PATH") ?? ""; } catch { }
+            string p = (!string.IsNullOrEmpty(envExp) || string.IsNullOrEmpty(_loadedPath) || _loadedPath.StartsWith("<", StringComparison.Ordinal))
                 ? DefaultPath()
                 : _loadedPath;
             if (string.IsNullOrEmpty(p) || !File.Exists(p)) return;
             try
             {
                 long ticks = File.GetLastWriteTimeUtc(p).Ticks;
-                if (!_loaded || ticks != _lastWriteUtc) Reload(p);
+                if (!_loaded || ticks != _lastWriteUtc || !string.Equals(p, _loadedPath, StringComparison.OrdinalIgnoreCase)) Reload(p);
             }
             catch { }
+        }
+
+        public struct CoopTeamSnapshot
+        {
+            public int AliveAllies;
+            public int UnendedAllies;
+            public double AllyMaxNetIncoming;
+            public bool AllyLethalThreatAny;
+            public float SharedDebuffBurstPotential;
+            public bool TeamBlockSynergyActive;
+            public float AllyMeanHpRatio;
+            public float AllyMeanBlock;
+            public float AllySpecialResourceNorm;
+        }
+
+        public static void EstimatePlayerIncomingAndNetDamage(
+            CombatState cs,
+            Player targetPlayer,
+            LearnedValueStore.SimCombatOverlay sim,
+            out int rawIncoming,
+            out int netIncoming)
+        {
+            rawIncoming = 0;
+            netIncoming = 0;
+            if (cs == null || targetPlayer == null || targetPlayer.Creature == null) return;
+            if (!targetPlayer.Creature.IsAlive || targetPlayer.Creature.CurrentHp <= 0) return;
+            if (_singleTargetBuf == null) _singleTargetBuf = new List<Creature>(1);
+            _singleTargetBuf.Clear();
+            _singleTargetBuf.Add(targetPlayer.Creature);
+            double rawTotal = 0.0;
+            try
+            {
+                if (cs.Enemies != null)
+                {
+                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    {
+                        Creature e = cs.Enemies[ei];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        if (sim != null)
+                        {
+                            int addedSimBlk = sim.SimEnemyAddedBlock.ContainsKey(e) ? sim.SimEnemyAddedBlock[e] : 0;
+                            int rawBlk = Math.Max(0, e.Block + addedSimBlk)
+                                + LearnedValueStore.GetSimSkittishBlock(e, sim)
+                                + LearnedValueStore.GetSimCrabRageBlock(e, sim);
+                            int extraDmg = sim.SimExtraDamage.ContainsKey(e) ? sim.SimExtraDamage[e] : 0;
+                            int totalDoom = LearnedValueStore.GetCreatureTotalDoom(e, sim);
+                            int totalPoison = LearnedValueStore.EstimatePoisonDamageNextTurn(e, sim);
+                            int absorbedBlk = Math.Min(rawBlk, extraDmg);
+                            int hpDmg = Math.Max(0, extraDmg - absorbedBlk);
+                            int remHp = Math.Max(0, e.CurrentHp - hpDmg);
+                            bool isDotKill = (remHp > 0 && remHp <= (totalDoom + totalPoison));
+                            if (remHp <= 0 || isDotKill) continue;
+                            if (sim.SimEnemyStunned.Contains(e)) continue;
+                        }
+                        if (e.Monster != null && e.Monster.NextMove != null && e.Monster.NextMove.Intents != null)
+                        {
+                            bool existingWeak = LearnedValueStore.HasPowerEntry(e, "WEAK");
+                            bool simWeak = sim != null && sim.SimAddedWeak.Contains(e) && !existingWeak;
+                            int simStrGain = (sim != null && sim.SimEnemyStrengthDelta.ContainsKey(e)) ? sim.SimEnemyStrengthDelta[e] : 0;
+                            int simCrabStr = sim != null ? LearnedValueStore.GetSimCrabRageStrength(e, sim) : 0;
+                            bool simShrunk = sim != null && sim.SimEnemyShrunk.Contains(e);
+                            bool baseHasWeak = existingWeak && e.CombatState != null;
+                            foreach (var intent in e.Monster.NextMove.Intents)
+                            {
+                                var ai = intent as AttackIntent;
+                                if (ai == null) continue;
+                                int h = Math.Max(1, ai.Repeats);
+                                double baseInc = LearnedValueStore.ComputeEnemyAttackIntentDamage(ai, _singleTargetBuf, e, false, false);
+                                rawTotal += LearnedValueStore.ApplyCombatAttackIntentModifiers(
+                                    baseInc, h, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, false, 0, baseHasWeak);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            int blk = Math.Max(0, targetPlayer.Creature.Block);
+            if (sim != null)
+            {
+                int addBlk = 0;
+                if (sim.SimEnemyAddedBlock.TryGetValue(targetPlayer.Creature, out addBlk)) blk += Math.Max(0, addBlk);
+                blk += Math.Max(0, sim.SimTeamBlockGained);
+            }
+            int ostyHp = LearnedValueStore.GetActorOstyHp(targetPlayer, null);
+            rawIncoming = (int)Math.Round(Math.Max(0.0, rawTotal));
+            netIncoming = (int)Math.Max(0.0, rawTotal - blk - Math.Max(0, ostyHp));
+        }
+
+        private static bool HasTeamBlockSynergy(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim)
+        {
+            if (sim != null && sim.SimTeamBlockGained > 0) return true;
+            try
+            {
+                if (cs != null && cs.Players != null)
+                {
+                    for (int i = 0; i < cs.Players.Count; i++)
+                    {
+                        Player pl = cs.Players[i];
+                        if (pl == null || pl.Creature == null || !pl.Creature.IsAlive) continue;
+                        if (LearnedValueStore.HasPowerExact(pl.Creature, "BEACON_OF_HOPE", "BeaconOfHopePower")) return true;
+                        var relics = pl.Relics;
+                        if (relics != null)
+                        {
+                            for (int ri = 0; ri < relics.Count; ri++)
+                            {
+                                RelicModel rel = relics[ri];
+                                if (rel != null && rel.Id != null && rel.Id.Entry != null
+                                    && rel.Id.Entry.IndexOf("BEACON_OF_HOPE", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (actor != null && actor.Creature != null && actor.Creature.IsAlive)
+                {
+                    if (LearnedValueStore.HasPowerExact(actor.Creature, "BEACON_OF_HOPE", "BeaconOfHopePower")) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static void ExtractCoopTeamSnapshot(
+            CombatState cs,
+            Player actor,
+            LearnedValueStore.SimCombatOverlay sim,
+            bool boardCleared,
+            out CoopTeamSnapshot snap)
+        {
+            snap = default(CoopTeamSnapshot);
+            if (cs == null || cs.Players == null) return;
+            double hpRatioSum = 0.0;
+            double blockSum = 0.0;
+            double specialSum = 0.0;
+            int unendedAllyAtkCards = 0;
+
+            for (int pi = 0; pi < cs.Players.Count; pi++)
+            {
+                Player pl = cs.Players[pi];
+                if (pl == null || pl.Creature == null) continue;
+                if (object.ReferenceEquals(pl, actor)) continue;
+                bool alive = pl.Creature.IsAlive && pl.Creature.CurrentHp > 0;
+                if (!alive) continue;
+
+                snap.AliveAllies++;
+                bool endedTurn = false;
+                try
+                {
+                    if (CombatManager.Instance != null && CombatManager.Instance.IsPlayerReadyToEndTurn(pl))
+                        endedTurn = true;
+                }
+                catch { }
+                if (!endedTurn)
+                {
+                    snap.UnendedAllies++;
+                    try
+                    {
+                        if (pl.PlayerCombatState != null && pl.PlayerCombatState.Hand != null && pl.PlayerCombatState.Hand.Cards != null)
+                        {
+                            var cards = pl.PlayerCombatState.Hand.Cards;
+                            for (int hi = 0; hi < cards.Count; hi++)
+                            {
+                                CardModel hc = cards[hi];
+                                if (hc != null && hc.Type == CardType.Attack) unendedAllyAtkCards++;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                float maxHp = Math.Max(1f, pl.Creature.MaxHp);
+                float curHp = Math.Max(0f, pl.Creature.CurrentHp);
+                hpRatioSum += curHp / maxHp;
+
+                float allyBlk = Math.Max(0f, pl.Creature.Block);
+                if (sim != null)
+                {
+                    int addBlk = 0;
+                    if (sim.SimEnemyAddedBlock.TryGetValue(pl.Creature, out addBlk)) allyBlk += Math.Max(0, addBlk);
+                    allyBlk += Math.Max(0, sim.SimTeamBlockGained);
+                }
+                blockSum += allyBlk;
+
+                int ostyHp = LearnedValueStore.GetActorOstyHp(pl, null);
+                int stars = LearnedValueStore.GetActorAvailableStars(pl, null);
+                int orbs = 0;
+                try
+                {
+                    if (pl.PlayerCombatState != null && pl.PlayerCombatState.OrbQueue != null && pl.PlayerCombatState.OrbQueue.Orbs != null)
+                        orbs = pl.PlayerCombatState.OrbQueue.Orbs.Count;
+                }
+                catch { }
+                specialSum += (ostyHp / 60.0) + (stars / 6.0) + (orbs / 6.0);
+
+                if (!boardCleared)
+                {
+                    int rawInc, netInc;
+                    EstimatePlayerIncomingAndNetDamage(cs, pl, sim, out rawInc, out netInc);
+                    if (netInc > snap.AllyMaxNetIncoming) snap.AllyMaxNetIncoming = netInc;
+                    if (netInc >= pl.Creature.CurrentHp && pl.Creature.CurrentHp > 0) snap.AllyLethalThreatAny = true;
+                }
+            }
+
+            if (snap.AliveAllies > 0)
+            {
+                snap.AllyMeanHpRatio = Clamp01(hpRatioSum / snap.AliveAllies);
+                snap.AllyMeanBlock = (float)(blockSum / snap.AliveAllies);
+                snap.AllySpecialResourceNorm = Clamp01(specialSum);
+            }
+            snap.TeamBlockSynergyActive = HasTeamBlockSynergy(cs, actor, sim);
+
+            bool anySharedDebuff = false;
+            try
+            {
+                if (!boardCleared && cs.Enemies != null)
+                {
+                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    {
+                        Creature e = cs.Enemies[ei];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        bool isVuln = LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.SimAddedVulnerable.Contains(e));
+                        bool isWeak = LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.SimAddedWeak.Contains(e));
+                        int totalDoom = LearnedValueStore.GetCreatureTotalDoom(e, sim);
+                        if (isVuln || isWeak || totalDoom > 0)
+                        {
+                            anySharedDebuff = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (anySharedDebuff && snap.UnendedAllies > 0)
+            {
+                snap.SharedDebuffBurstPotential = Clamp01((0.20 * unendedAllyAtkCards) + (0.10 * snap.UnendedAllies));
+            }
         }
 
         static float Clamp01(double v) { return v < 0.0 ? 0f : (v > 1.0 ? 1f : (float)v); }
@@ -914,6 +1205,9 @@ namespace AiTeammate
             catch { }
 
             int partySize = (cs != null && cs.Players != null && cs.Players.Count >= 2) ? cs.Players.Count : 2;
+            CoopTeamSnapshot coopSnap;
+            ExtractCoopTeamSnapshot(cs, actor, sim, nk == 0, out coopSnap);
+
             _ctxBuf[0] = Clamp01(nk / 5.0);
             _ctxBuf[1] = Clamp01(alivePlayers / 4.0);
             _ctxBuf[2] = Clamp01(totalIncoming / 80.0);
@@ -923,6 +1217,12 @@ namespace AiTeammate
             _ctxBuf[6] = Clamp01(actNum / 3.0);
             _ctxBuf[7] = isEliteOrBoss;
             _ctxBuf[8] = DeckDeepSetsEvaluator5_195.ComputePartySizeNorm(partySize);
+            _ctxBuf[9] = Clamp01(coopSnap.UnendedAllies / 3.0);
+            _ctxBuf[10] = Clamp01(coopSnap.AllyMaxNetIncoming / 40.0);
+            _ctxBuf[11] = coopSnap.AllyLethalThreatAny ? 1f : 0f;
+            _ctxBuf[12] = coopSnap.SharedDebuffBurstPotential;
+            _ctxBuf[13] = coopSnap.TeamBlockSynergyActive ? 1f : 0f;
+            _ctxBuf[14] = coopSnap.AllySpecialResourceNorm;
 
             rawDelta = ForwardRaw(_queriesBuf, nq, _keysBuf, nk, _ctxBuf, ResolveCharacterIndex(actor));
             return GetEffectiveAlpha() * rawDelta;

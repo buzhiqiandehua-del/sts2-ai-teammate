@@ -16,11 +16,14 @@ namespace AiTeammate
 {
     public static class CombatNnueEvaluator5_193
     {
-        public const int Version = 1;
-        public const int InputDim = 48;
+        public const int Version = 2;
+        public const int LegacyVersion1 = 1;
+        public const int InputDim = 56;
+        public const int LegacyInputDim = 48;
         public const int Hidden1 = 64;
         public const int Hidden2 = 32;
         public const int WeightCount = 5249;
+        public const int WeightCountV2 = 5761;
         public const double MaxResidual = 15.0;
 
         public static readonly string[] FeatureNames = new string[]
@@ -36,13 +39,19 @@ namespace AiTeammate
             "enemy_total_block_norm", "enemy_vuln_any", "enemy_weak_any", "enemy_poison_norm", "enemy_doom_ratio",
             "enemy_slippery_norm", "enemy_hive_norm", "enemy_burrowed_block_norm", "enemy_skittish_any",
             "enemy_illusion_any", "enemy_asleep_any", "enemy_hard_to_kill_any",
-            "turn_norm", "act_norm", "room_is_elite", "room_is_boss", "potions_held_norm", "sim_cards_played_norm"
+            "turn_norm", "act_norm", "room_is_elite", "room_is_boss", "potions_held_norm", "sim_cards_played_norm",
+            "ally_max_net_incoming_norm", "ally_lethal_threat_any", "unended_allies_norm",
+            "ally_mean_hp_ratio", "ally_mean_block_norm", "shared_debuff_synergy",
+            "team_block_synergy_active", "ally_osty_and_special_norm"
         };
 
         static float[] _w1, _b1, _w2, _b2, _w3, _b3, _mean, _std;
         static double _alpha = 15.0, _scale = 1.0;
         static bool _loaded, _warned;
+        static int _loadedVersion;
         static string _loadedPath = "";
+        static string _lastLoggedEnvOverridePath = "";
+        static string _lastWarnedMissingEnvPath = "";
         static long _lastProbeTick;
         static object _loadLock = new object();
         static long _lastWriteUtc;
@@ -61,8 +70,8 @@ namespace AiTeammate
 
         static void EnsureBuffers()
         {
-            if (_raw == null) _raw = new float[InputDim];
-            if (_norm == null) _norm = new float[InputDim];
+            if (_raw == null || _raw.Length < InputDim) _raw = new float[InputDim];
+            if (_norm == null || _norm.Length < InputDim) _norm = new float[InputDim];
             if (_h1 == null) _h1 = new float[Hidden1];
             if (_h2 == null) _h2 = new float[Hidden2];
         }
@@ -84,14 +93,33 @@ namespace AiTeammate
         }
 
         public static bool IsLoaded { get { return _loaded; } }
+        public static int LoadedVersion { get { return _loadedVersion; } }
         public static string LoadedPath { get { return _loadedPath; } }
         public static double LoadedAlpha { get { return _alpha; } }
 
-        /// <summary>Candidate paths: env override -> assembly dllDir (versioned/workshop folders) -> STS2_ROOT -> game root/mods/AiTeammate.</summary>
+        /// <summary>Candidate paths: experimental env override -> legacy env -> assembly dllDir -> STS2_ROOT -> game root/mods/AiTeammate.</summary>
         public static string ResolveDefaultPath(string dllDirOverride, string baseDirOverride)
         {
             try
             {
+                string expEnv = Environment.GetEnvironmentVariable("AITEAMMATE_NNUE_WEIGHTS_PATH");
+                if (!string.IsNullOrEmpty(expEnv))
+                {
+                    if (File.Exists(expEnv))
+                    {
+                        if (!string.Equals(_lastLoggedEnvOverridePath, expEnv, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _lastLoggedEnvOverridePath = expEnv;
+                            BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] override=env path=" + expEnv);
+                        }
+                        return expEnv;
+                    }
+                    if (!string.Equals(_lastWarnedMissingEnvPath, expEnv, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lastWarnedMissingEnvPath = expEnv;
+                        BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] WARN env override=env file missing path=" + expEnv + "; falling back to default");
+                    }
+                }
                 string env = Environment.GetEnvironmentVariable("AITEAMMATE_NNUE_PATH");
                 if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
                 string dllDir = dllDirOverride;
@@ -167,28 +195,48 @@ namespace AiTeammate
                         && string.Equals(path, _loadedPath, StringComparison.OrdinalIgnoreCase)) return true;
                     string json = File.ReadAllText(path);
                     int version = ReadInt(json, "nnue_version", -1);
-                    if (version != Version) { Disable("version-mismatch"); return false; }
-                    float[] mn = ReadFloatArray(json, "mean", InputDim);
-                    float[] sd = ReadFloatArray(json, "std", InputDim);
-                    if (mn == null || sd == null) { Disable("mean-std-mismatch"); return false; }
-                    float[] a1 = ReadFloatArray(json, "w1", InputDim * Hidden1);
+                    if (version != Version && version != LegacyVersion1) { Disable("version-mismatch"); return false; }
+                    int fileInputDim = (version >= Version) ? InputDim : LegacyInputDim;
+                    float[] mnFile = ReadFloatArray(json, "mean", fileInputDim);
+                    float[] sdFile = ReadFloatArray(json, "std", fileInputDim);
+                    if (mnFile == null || sdFile == null) { Disable("mean-std-mismatch"); return false; }
+                    float[] a1File = ReadFloatArray(json, "w1", fileInputDim * Hidden1);
                     float[] c1 = ReadFloatArray(json, "b1", Hidden1);
                     float[] a2 = ReadFloatArray(json, "w2", Hidden2 * Hidden1);
                     float[] c2 = ReadFloatArray(json, "b2", Hidden2);
                     float[] a3 = ReadFloatArray(json, "w3", Hidden2);
                     float[] c3 = ReadFloatArray(json, "b3", 1);
-                    if (a1 == null || c1 == null || a2 == null || c2 == null || a3 == null || c3 == null)
+                    if (a1File == null || c1 == null || a2 == null || c2 == null || a3 == null || c3 == null)
                     { Disable("weight-shape-mismatch"); return false; }
-                    for (int i = 0; i < sd.Length; i++) if (!(sd[i] > 0.0001f)) sd[i] = 1.0f;
+
+                    float[] mn = new float[InputDim];
+                    float[] sd = new float[InputDim];
+                    float[] a1 = new float[InputDim * Hidden1];
+                    for (int i = 0; i < InputDim; i++) sd[i] = 1.0f;
+                    for (int i = 0; i < fileInputDim; i++)
+                    {
+                        mn[i] = mnFile[i];
+                        sd[i] = (sdFile[i] > 0.0001f) ? sdFile[i] : 1.0f;
+                    }
+                    for (int o = 0; o < Hidden1; o++)
+                    {
+                        int srcOff = o * fileInputDim;
+                        int dstOff = o * InputDim;
+                        for (int i = 0; i < fileInputDim; i++) a1[dstOff + i] = a1File[srcOff + i];
+                        for (int i = fileInputDim; i < InputDim; i++) a1[dstOff + i] = 0.0f;
+                    }
+
                     _mean = mn; _std = sd;
                     _w1 = a1; _b1 = c1; _w2 = a2; _b2 = c2; _w3 = a3; _b3 = c3;
                     _alpha = ReadDouble(json, "alpha", 15.0);
                     _scale = ReadDouble(json, "scale", 1.0);
+                    _loadedVersion = version;
                     _loaded = true;
                     _loadedPath = path;
                     _lastWriteUtc = write;
+                    int pCount = (version >= Version) ? WeightCountV2 : WeightCount;
                     try { BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] loaded " + path
-                        + " version=" + Version + " params=" + WeightCount); }
+                        + " version=" + version + " params=" + pCount); }
                     catch { }
                     return true;
                 }
@@ -270,15 +318,17 @@ namespace AiTeammate
         public static bool ForwardNormalized(float[] input, out double value)
         {
             value = 0.0;
-            if (!_loaded || input == null || input.Length < InputDim) return false;
+            int minReq = (_loadedVersion >= Version) ? InputDim : LegacyInputDim;
+            if (!_loaded || input == null || input.Length < minReq) return false;
             EnsureBuffers();
+            int activeLim = Math.Min(input.Length, InputDim);
             try
             {
                 for (int o = 0; o < Hidden1; o++)
                 {
                     float acc = B1[o];
                     int baseAt = o * InputDim;
-                    for (int i = 0; i < InputDim; i++) acc += W1[baseAt + i] * input[i];
+                    for (int i = 0; i < activeLim; i++) acc += W1[baseAt + i] * input[i];
                     _h1[o] = acc < 0f ? 0f : (acc > 1f ? 1f : acc);
                 }
                 for (int o = 0; o < Hidden2; o++)
@@ -301,11 +351,14 @@ namespace AiTeammate
         public static bool ForwardRaw(float[] raw, out double value)
         {
             value = 0.0;
-            if (!_loaded || raw == null || raw.Length < InputDim) return false;
+            int minReq = (_loadedVersion >= Version) ? InputDim : LegacyInputDim;
+            if (!_loaded || raw == null || raw.Length < minReq) return false;
             EnsureBuffers();
+            int activeLim = Math.Min(raw.Length, InputDim);
             for (int i = 0; i < InputDim; i++)
             {
-                float x = (raw[i] - _mean[i]) / _std[i];
+                float rv = (i < activeLim) ? raw[i] : 0f;
+                float x = (rv - _mean[i]) / _std[i];
                 _norm[i] = x < -5f ? -5f : (x > 5f ? 5f : x);
                 if (float.IsNaN(_norm[i])) { Warn("nan-feature"); return false; }
             }
@@ -313,13 +366,14 @@ namespace AiTeammate
         }
 
         // ------------------------------------------------------------------------------------
-        //  48-dim feature extraction (raw, unnormalised). Python trainer uses the same order.
+        //  56-dim feature extraction (0..47 legacy v1, 48..55 v2 multiplayer coop).
         // ------------------------------------------------------------------------------------
         public static void ExtractFeatures(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim,
             int energy, double netIncoming, double rawIncoming, bool boardCleared, bool killAvailable, float[] dst)
         {
-            if (dst == null || dst.Length < InputDim) return;
-            for (int i = 0; i < InputDim; i++) dst[i] = 0f;
+            if (dst == null || dst.Length < LegacyInputDim) return;
+            int writeDim = Math.Min(dst.Length, InputDim);
+            for (int i = 0; i < writeDim; i++) dst[i] = 0f;
             int party = 0, allyAlive = 0;
             float allyHp = 0f, allyMax = 1f, allyBlock = 0f;
             float selfHp = 0f, selfMax = 1f, selfBlock = 0f;
@@ -480,6 +534,20 @@ namespace AiTeammate
             dst[45] = roomBoss;
             dst[46] = potions / 5f;
             dst[47] = played / 12f;
+
+            if (writeDim >= InputDim)
+            {
+                CombatCrossAttnReranker5_226.CoopTeamSnapshot coopSnap;
+                CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, sim, boardCleared, out coopSnap);
+                dst[48] = (float)Math.Max(0.0, coopSnap.AllyMaxNetIncoming / 60.0);
+                dst[49] = coopSnap.AllyLethalThreatAny ? 1f : 0f;
+                dst[50] = (float)(coopSnap.UnendedAllies / 3.0);
+                dst[51] = coopSnap.AllyMeanHpRatio;
+                dst[52] = coopSnap.AllyMeanBlock / 60f;
+                dst[53] = coopSnap.SharedDebuffBurstPotential;
+                dst[54] = coopSnap.TeamBlockSynergyActive ? 1f : 0f;
+                dst[55] = coopSnap.AllySpecialResourceNorm;
+            }
         }
 
         static int ReadAct()

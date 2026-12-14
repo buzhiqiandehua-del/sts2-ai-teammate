@@ -7473,6 +7473,7 @@ namespace AiTeammate
                 CombatCrossAttnReranker5_226.RerankTraceSummary xrayRerankTrace = null;
                 List<BeamNode> xrayTopKCands = null;
                 List<double> xrayTopKScores = null;
+                bool traceCandidatesActive = !isReadOnlyPreview && BattleTraceRecorder.IsRecording;
                 bool xrayEnabled = !isReadOnlyPreview && FlowCoordinator.IsDecisionXrayLogEffective();
                 if (!anySurvivingSequence)
                 {
@@ -7513,7 +7514,7 @@ namespace AiTeammate
                         if (topKCands.Count > 0)
                         {
                             BeamNode rerankedWinner;
-                            if (xrayEnabled)
+                            if (xrayEnabled || traceCandidatesActive)
                             {
                                 xrayTopKCands = topKCands;
                                 xrayTopKScores = topKScores;
@@ -7525,6 +7526,19 @@ namespace AiTeammate
                             }
                             if (rerankedWinner != null) bestComplete = rerankedWinner;
                         }
+                    }
+                }
+
+                if (traceCandidatesActive)
+                {
+                    try
+                    {
+                        EmitBeamCandidatesToTrace(cs, p2, startEnergy, nodesEvaluated, sw.ElapsedMilliseconds,
+                            bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode);
+                    }
+                    catch (Exception exTrace)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Trace] EmitBeamCandidatesToTrace failed: " + exTrace.Message);
                     }
                 }
 
@@ -7875,6 +7889,132 @@ namespace AiTeammate
             {
                 BattleTraceRecorder.SafePrint(mismatch);
             }
+        }
+
+        private static void EmitBeamCandidatesToTrace(
+            CombatState cs,
+            Player actor,
+            int startEnergy,
+            int nodesEvaluated,
+            long elapsedMs,
+            BeamNode winner,
+            List<BeamNode> rerankCands,
+            List<double> rerankScores,
+            CombatCrossAttnReranker5_226.RerankTraceSummary rerankTrace,
+            List<BeamNode> allCandidateNodes,
+            BeamNode rootNode)
+        {
+            if (cs == null || actor == null || !BattleTraceRecorder.IsRecording) return;
+            List<BeamNode> cands = rerankCands;
+            List<double> scores = rerankScores;
+            if (cands == null || cands.Count == 0)
+            {
+                cands = SelectTopKDiverseCandidates(cs, actor, startEnergy, allCandidateNodes, rootNode, out scores, 6);
+            }
+            if (cands == null || cands.Count == 0) return;
+
+            int cap = Math.Min(6, cands.Count);
+            var items = new List<BattleTraceRecorder.BeamCandidateTraceItem>(cap);
+            bool nnueOn = CombatNnueEvaluator5_193.IsLoaded;
+
+            for (int i = 0; i < cap; i++)
+            {
+                BeamNode cand = cands[i];
+                if (cand == null) continue;
+                double candInc, candNet, candDmg;
+                bool candFatal;
+                int candKills, candBlk;
+                ComputeActorCombatOutcomeSummary(cs, actor, cand.Sim,
+                    out candInc, out candNet, out candFatal, out candDmg, out candKills, out candBlk);
+
+                CombatCrossAttnReranker5_226.CoopTeamSnapshot coopSnap;
+                CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, cand.Sim, false, out coopSnap);
+
+                double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : EvaluateTerminalBeamScore(cs, actor, startEnergy, cand);
+                double nnueRaw = 0.0;
+                double nnueW = 0.0;
+                if (nnueOn)
+                {
+                    int selfLoss = (cand.Sim != null) ? cand.Sim.SimSelfHpLossFromCards : 0;
+                    CombatNnueEvaluator5_193.TryComputeXrayBreakdown(
+                        cs, actor, cand.Sim, cand.Energy, candNet + selfLoss, candInc + selfLoss,
+                        false, candKills > 0, preTotalScore, out nnueRaw, out nnueW);
+                }
+                double rerankRes = 0.0;
+                double finalScore = preTotalScore;
+                if (rerankTrace != null && i < rerankTrace.Entries.Count)
+                {
+                    rerankRes = rerankTrace.Entries[i].WeightedResidual;
+                    finalScore = rerankTrace.Entries[i].FinalScore;
+                }
+
+                var item = new BattleTraceRecorder.BeamCandidateTraceItem
+                {
+                    Rank = i,
+                    BaseScore = preTotalScore - nnueW,
+                    NnueRes = nnueW,
+                    RerankRes = rerankRes,
+                    FinalScore = finalScore,
+                    SelfNetLoss = candNet,
+                    AllyMaxNetLoss = coopSnap.AllyMaxNetIncoming,
+                    EnemyDmgTotal = candDmg,
+                    Kills = candKills
+                };
+                if (cand.Steps != null && cand.Steps.Count > 0)
+                {
+                    for (int si = 0; si < cand.Steps.Count; si++)
+                    {
+                        var st = cand.Steps[si];
+                        if (st == null || st.Action == null) continue;
+                        if (st.Action.Kind == "use_potion")
+                        {
+                            string pid = (st.PotionModel != null && st.PotionModel.Id != null) ? st.PotionModel.Id.Entry : "POTION";
+                            item.Steps.Add("POT:" + pid);
+                        }
+                        else
+                        {
+                            string cid = (st.CardModel != null && st.CardModel.Id != null) ? st.CardModel.Id.Entry : (st.Action.Card ?? "CARD");
+                            item.Steps.Add(cid);
+                        }
+                    }
+                }
+                else
+                {
+                    item.Steps.Add("END_TURN");
+                }
+                items.Add(item);
+            }
+
+            if (items.Count == 0) return;
+
+            int chosenIdx = 0;
+            for (int i = 0; i < cap; i++)
+            {
+                if (object.ReferenceEquals(cands[i], winner))
+                {
+                    chosenIdx = i;
+                    break;
+                }
+            }
+            var chosenItemRef = (chosenIdx >= 0 && chosenIdx < items.Count) ? items[chosenIdx] : items[0];
+
+            items.Sort(delegate(BattleTraceRecorder.BeamCandidateTraceItem a, BattleTraceRecorder.BeamCandidateTraceItem b)
+            {
+                return b.FinalScore.CompareTo(a.FinalScore);
+            });
+            int chosenRank = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                items[i].Rank = i;
+                if (object.ReferenceEquals(items[i], chosenItemRef)) chosenRank = i;
+            }
+            double margin = items.Count >= 2 ? (items[0].FinalScore - items[1].FinalScore) : 0.0;
+            string actorChar = (actor.Character != null && actor.Character.Id != null)
+                ? (actor.Character.Id.Entry ?? actor.Character.Id.ToString())
+                : "UNKNOWN";
+
+            BattleTraceRecorder.RecordBeamCandidates(
+                cs.RoundNumber, actor.NetId, actorChar, chosenRank, margin, nodesEvaluated, elapsedMs, items);
         }
 
         private static void EmitDecisionXrayLog(

@@ -1779,7 +1779,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.2.2 — 2026-12-14 Concurrent Choice / Necrobinder Potions / F9 & ReleaseHold Fixes");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.2.3 — 2026-12-14 Act 3 CLAWS Transform ABI Crash Fix + 4P Transform Guards + v1.3 Coop Feature Foundation");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -3879,7 +3879,13 @@ private static void PatchFlowCoordinator(Harmony harmony)
             return true;
         }
 
-        // Directive #5.69: Enforce native remote/non-local branch for P2 card transformations
+        internal static bool IsManagedTransformBotTarget(ulong ownerNetId)
+        {
+            if (ObserverMode.IsObserverOnlyActive()) return false;
+            return TurnCoordinator.IsP2Target(ownerNetId) || LocalSquadManager5_209.IsAiBotNetId(ownerNetId);
+        }
+
+        // Directive #5.69: Enforce native remote/non-local branch for managed bot card transformations
         public static bool LocalContextCardIsMinePrefix(CardModel card, ref bool __result)
         {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 
@@ -3888,8 +3894,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 if (card == null || card.Owner == null) return true;
                 if (!TurnCoordinator.IsFixedP1CombatControlActive()) return true;
 
-                // Requirement 1: Only affects P2 cards, P1 card transformations remain 100% vanilla.
-                if (!TurnCoordinator.IsP2Target(card.Owner.NetId)) return true;
+                // Only affects managed AI bots (P2/P3/P4); human player card transformations remain 100% vanilla.
+                if (!IsManagedTransformBotTarget(card.Owner.NetId)) return true;
 
                 // Check if caller is inside CardCmd.Transform state machine
                 var st = new System.Diagnostics.StackTrace(1, false);
@@ -3905,7 +3911,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                          (dt.FullName != null && dt.FullName.Contains("CardCmd"))))
                     {
                         __result = false;
-                        GD.Print(string.Format("[AiTeammate][Coord] p2-card-transform-remote-branch-enforced card={0} owner={1}",
+                        BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-card-transform-remote-branch-enforced card={0} owner={1}",
                             card.Id, card.Owner.NetId));
                         return false; // Skip vanilla IsMine, return false!
                     }
@@ -3913,7 +3919,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Coord] LocalContextCardIsMinePrefix error: " + ex.Message);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] LocalContextCardIsMinePrefix error: " + ex.Message);
             }
             return true;
         }
@@ -3960,7 +3966,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
             {
                 if (card != null && card.Owner != null &&
                     TurnCoordinator.IsFixedP1CombatControlActive() &&
-                    TurnCoordinator.IsP2Target(card.Owner.NetId))
+                    IsManagedTransformBotTarget(card.Owner.NetId))
                 {
                     if (!TransformFindOnTableProbed)
                     {
@@ -3982,7 +3988,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         TransformBypassCount++;
                         if (TransformBypassCount <= 20 || TransformBypassCount % 50 == 0)
                         {
-                            GD.Print(string.Format("[AiTeammate][Coord] p2-transform-ui-bypass card={0} owner=P2 count={1}", card.Id, TransformBypassCount));
+                            BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-transform-ui-bypass card={0} owner=P{1} count={2}", card.Id, card.Owner.NetId, TransformBypassCount));
                         }
                         return false;
                     }
@@ -3990,7 +3996,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Coord] P2TransformIsMineGuard error: " + ex.Message);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] P2TransformIsMineGuard error: " + ex.Message);
             }
             return LocalContext.IsMine(card);
         }

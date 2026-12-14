@@ -570,6 +570,20 @@ namespace AiTeammate
                     int maxEn = p.PlayerCombatState != null ? p.PlayerCombatState.MaxEnergy : p.MaxEnergy;
                     int drawN = (p.PlayerCombatState != null && p.PlayerCombatState.DrawPile != null && p.PlayerCombatState.DrawPile.Cards != null) ? p.PlayerCombatState.DrawPile.Cards.Count : 0;
                     int discN = (p.PlayerCombatState != null && p.PlayerCombatState.DiscardPile != null && p.PlayerCombatState.DiscardPile.Cards != null) ? p.PlayerCombatState.DiscardPile.Cards.Count : 0;
+                    bool endedTurn = false;
+                    try
+                    {
+                        if (CombatManager.Instance != null && CombatManager.Instance.IsPlayerReadyToEndTurn(p))
+                            endedTurn = true;
+                    }
+                    catch { }
+                    int pIncomingDmg = 0;
+                    int pNetIncomingDmg = 0;
+                    try { CombatCrossAttnReranker5_226.EstimatePlayerIncomingAndNetDamage(state, p, null, out pIncomingDmg, out pNetIncomingDmg); } catch { }
+                    int pOstyHp = LearnedValueStore.GetActorOstyHp(p, null);
+                    int pOstyMaxHp = LearnedValueStore.GetActorOstyMaxHp(p, null);
+                    int pOrbCount = (p.PlayerCombatState != null && p.PlayerCombatState.OrbQueue != null && p.PlayerCombatState.OrbQueue.Orbs != null) ? p.PlayerCombatState.OrbQueue.Orbs.Count : 0;
+                    int pStars = LearnedValueStore.GetActorAvailableStars(p, null);
 
                     sb.Append("{\"actor\":\"").Append(act)
                       .Append("\",\"hp\":").Append(hp)
@@ -577,6 +591,13 @@ namespace AiTeammate
                       .Append(",\"block\":").Append(blk)
                       .Append(",\"energy\":").Append(en)
                       .Append(",\"max_energy\":").Append(maxEn)
+                      .Append(",\"ended_turn\":").Append(endedTurn ? "true" : "false")
+                      .Append(",\"incoming_dmg\":").Append(pIncomingDmg)
+                      .Append(",\"net_incoming_dmg\":").Append(pNetIncomingDmg)
+                      .Append(",\"osty_hp\":").Append(pOstyHp)
+                      .Append(",\"osty_max_hp\":").Append(pOstyMaxHp)
+                      .Append(",\"orb_count\":").Append(pOrbCount)
+                      .Append(",\"stars\":").Append(pStars)
                       .Append(",\"hand\":[");
 
                     if (p.PlayerCombatState != null && p.PlayerCombatState.Hand != null && p.PlayerCombatState.Hand.Cards != null)
@@ -984,6 +1005,9 @@ namespace AiTeammate
             }
             catch { }
 
+            CombatCrossAttnReranker5_226.CoopTeamSnapshot teamSnap;
+            CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(state, me, null, aliveEnemies == 0, out teamSnap);
+
             StringBuilder sb = new StringBuilder(1024);
             sb.Append("{\"ev\":\"turn_end_state\",\"turn\":").Append(turn)
               .Append(",\"actor\":\"").Append(EscapeJson(actor ?? "unknown")).Append("\"");
@@ -1010,6 +1034,12 @@ namespace AiTeammate
               .Append(",\"ally_hp\":").Append(allyHp)
               .Append(",\"ally_max_hp\":").Append(allyMaxHp)
               .Append(",\"ally_block\":").Append(allyBlock)
+              .Append(",\"unended_allies\":").Append(teamSnap.UnendedAllies)
+              .Append(",\"ally_max_net_incoming_dmg\":").Append((int)Math.Round(teamSnap.AllyMaxNetIncoming))
+              .Append(",\"ally_lethal_threat_any\":").Append(teamSnap.AllyLethalThreatAny ? 1 : 0)
+              .Append(",\"team_block_synergy_active\":").Append(teamSnap.TeamBlockSynergyActive ? 1 : 0)
+              .Append(",\"ally_mean_hp_ratio\":").Append(teamSnap.AllyMeanHpRatio.ToString("F4", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"ally_mean_block\":").Append(teamSnap.AllyMeanBlock.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
               .Append(",\"enemy_mech\":{\"slippery\":").Append(slippery)
               .Append(",\"hive\":").Append(hive)
               .Append(",\"burrowed_block\":").Append(burrowedBlock)
@@ -1019,6 +1049,95 @@ namespace AiTeammate
               .Append(",\"hard_to_kill\":").Append(hardToKill)
               .Append("}}");
             AppendEvent(sb.ToString());
+        }
+
+        public sealed class BeamCandidateTraceItem
+        {
+            public int Rank;
+            public readonly List<string> Steps = new List<string>();
+            public double BaseScore;
+            public double NnueRes;
+            public double RerankRes;
+            public double FinalScore;
+            public double SelfNetLoss;
+            public double AllyMaxNetLoss;
+            public double EnemyDmgTotal;
+            public int Kills;
+        }
+
+        public static string BuildBeamCandidatesJson(
+            int turn,
+            ulong actorNetId,
+            string actorChar,
+            int chosenRank,
+            double marginTop1Top2,
+            int beamNodes,
+            long elapsedMs,
+            IList<BeamCandidateTraceItem> candidates)
+        {
+            StringBuilder sb = new StringBuilder(1024);
+            var ic = System.Globalization.CultureInfo.InvariantCulture;
+            sb.Append("{\"ev\":\"beam_candidates\",\"turn\":").Append(turn)
+              .Append(",\"actor_net_id\":").Append(actorNetId)
+              .Append(",\"actor_char\":\"").Append(EscapeJson(actorChar ?? "UNKNOWN")).Append("\"")
+              .Append(",\"chosen_rank\":").Append(chosenRank)
+              .Append(",\"margin_top1_top2\":").Append(marginTop1Top2.ToString("F4", ic))
+              .Append(",\"beam_nodes\":").Append(beamNodes)
+              .Append(",\"elapsed_ms\":").Append(elapsedMs)
+              .Append(",\"candidates\":[");
+            if (candidates != null)
+            {
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    BeamCandidateTraceItem it = candidates[i];
+                    if (it == null) continue;
+                    if (i > 0) sb.Append(",");
+                    sb.Append("{\"rank\":").Append(it.Rank).Append(",\"steps\":[");
+                    for (int si = 0; si < it.Steps.Count; si++)
+                    {
+                        if (si > 0) sb.Append(",");
+                        sb.Append("\"").Append(EscapeJson(it.Steps[si] ?? "")).Append("\"");
+                    }
+                    sb.Append("],\"base_score\":").Append(it.BaseScore.ToString("F4", ic))
+                      .Append(",\"nnue_res\":").Append(it.NnueRes.ToString("F4", ic))
+                      .Append(",\"rerank_res\":").Append(it.RerankRes.ToString("F4", ic))
+                      .Append(",\"final_score\":").Append(it.FinalScore.ToString("F4", ic))
+                      .Append(",\"self_net_loss\":").Append(it.SelfNetLoss.ToString("F2", ic))
+                      .Append(",\"ally_max_net_loss\":").Append(it.AllyMaxNetLoss.ToString("F2", ic))
+                      .Append(",\"enemy_dmg_total\":").Append(it.EnemyDmgTotal.ToString("F2", ic))
+                      .Append(",\"kills\":").Append(it.Kills)
+                      .Append("}");
+                }
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        public static void RecordBeamCandidates(
+            int turn,
+            ulong actorNetId,
+            string actorChar,
+            int chosenRank,
+            double marginTop1Top2,
+            int beamNodes,
+            long elapsedMs,
+            IList<BeamCandidateTraceItem> candidates)
+        {
+            lock (_lock)
+            {
+                if (_disabledThisBattle || !_isRecording || candidates == null || candidates.Count == 0) return;
+                try
+                {
+                    string json = BuildBeamCandidatesJson(
+                        turn, actorNetId, actorChar, chosenRank, marginTop1Top2, beamNodes, elapsedMs, candidates);
+                    AppendEvent(json);
+                    _consecutiveErrors = 0;
+                }
+                catch (Exception ex)
+                {
+                    SafePrintErr("[AiTeammate][Trace] RecordBeamCandidates failed: " + ex.Message);
+                }
+            }
         }
 
         public static void AbortActiveTraceForReload()

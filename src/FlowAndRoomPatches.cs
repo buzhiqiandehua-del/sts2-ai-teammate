@@ -14116,7 +14116,14 @@ namespace AiTeammate
 
 		public static class CardSelectFromDeckForTransformationPatch
 		{
-			public static bool Prefix(Player player, object prefs, Func<CardModel, CardModel> cardToTransformation, ref Task<IEnumerable<CardModel>> __result)
+			public static bool IsCardEligibleForTransformation(CardModel card)
+			{
+				return card != null
+					&& card.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Quest
+					&& card.IsTransformable;
+			}
+
+			public static bool Prefix(Player player, object prefs, Func<CardModel, MegaCrit.Sts2.Core.Entities.Cards.CardTransformation> cardToTransformation, ref Task<IEnumerable<CardModel>> __result)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
 				{
@@ -14138,10 +14145,10 @@ namespace AiTeammate
 					string fingerprint = "transform:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num;
 					if (!AutopilotFuse.TryBeginOffer("transform", fingerprint))
 					{
-						GD.Print("[AiTeammate][Flow] transform circuit-open: fail-open to manual selection");
+						BattleTraceRecorder.SafePrint("[AiTeammate][Flow] transform circuit-open: fail-open to manual selection");
 						return true;
 					}
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=transform owner=P{0}", player.NetId));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=transform owner=P{0}", player.NetId));
 					List<CardModel> list = new List<CardModel>();
 					List<CardModel> list2 = new List<CardModel>();
 					bool flag = false;
@@ -14172,23 +14179,9 @@ namespace AiTeammate
 						List<CardModel> list4 = new List<CardModel>();
 						foreach (CardModel card2 in player.Deck.Cards)
 						{
-							if (card2 == null)
+							if (!IsCardEligibleForTransformation(card2))
 							{
 								continue;
-							}
-							if (cardToTransformation != null)
-							{
-								try
-								{
-									if (cardToTransformation(card2) == null)
-									{
-										continue;
-									}
-								}
-								catch
-								{
-									continue;
-								}
 							}
 							list4.Add(card2);
 							string cardId = card2.Id.ToString();
@@ -14210,7 +14203,7 @@ namespace AiTeammate
 							}
 							if (flag2)
 							{
-								GD.Print(string.Format("[AiTeammate][Flow] transform-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
+								BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] transform-guard-blocked: card={0} tag={1} sole-source in deck, preserving", cardId, arg));
 							}
 							else
 							{
@@ -14342,13 +14335,10 @@ namespace AiTeammate
 																double value3 = (removeScores.ContainsKey(a) ? removeScores[a] : double.MinValue);
 																return (removeScores.ContainsKey(b) ? removeScores[b] : double.MinValue).CompareTo(value3);
 															});
-															for (int k = 0; k < list5.Count; k++)
+															int targetCount = Math.Min(num, list5.Count);
+															if (targetCount > 0)
 															{
-																if (list.Count >= num)
-																{
-																	break;
-																}
-																list.Add(list5[k]);
+																list = TakeDistinctInstances(list5, null, targetCount, null);
 															}
 															int num3 = Math.Min(5, list5.Count);
 															for (int k = 0; k < num3; k++)
@@ -14375,7 +14365,7 @@ namespace AiTeammate
 						{
 							if (!string.IsNullOrEmpty(text2))
 							{
-								GD.Print(string.Format("[AiTeammate][Flow] transform-core-fallback reason={0}", text2));
+								BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] transform-core-fallback reason={0}", text2));
 							}
 							list.Clear();
 							list5.Sort(delegate(CardModel a, CardModel b)
@@ -14384,13 +14374,10 @@ namespace AiTeammate
 								double remScoreB = FlowCoordinator.GetDynamicRemovalScore(b, player, list5);
 								return remScoreB.CompareTo(remScoreA);
 							});
-							for (int k = 0; k < list5.Count; k++)
+							int fallbackTarget = Math.Min(num, list5.Count);
+							if (fallbackTarget > 0)
 							{
-								if (list.Count >= num)
-								{
-									break;
-								}
-								list.Add(list5[k]);
+								list = TakeDistinctInstances(list5, null, fallbackTarget, null);
 							}
 						}
 					}
@@ -14405,11 +14392,11 @@ namespace AiTeammate
 					if (flag)
 					{
 						string arg3 = string.Join(",", list3.ToArray());
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=core-remove-benefit source=spire-strategist scores={2}", arg2, list.Count, arg3));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=core-remove-benefit source=spire-strategist scores={2}", arg2, list.Count, arg3));
 					}
 					else
 					{
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=card-score-lowest source=card_scores", arg2, list.Count));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=card-score-lowest source=card_scores", arg2, list.Count));
 					}
 					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list).ToNetData(); }, "FromDeckForTransformation", arg2))
 					{
@@ -14420,7 +14407,7 @@ namespace AiTeammate
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] CardSelectFromDeckForTransformationPatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] CardSelectFromDeckForTransformationPatch exception: " + ex);
 					return true;
 				}
 			}
@@ -15868,6 +15855,32 @@ namespace AiTeammate
 
 		public static class CardSelectCmdProbePatch
 		{
+			public static string ResolveProbePlayerRole(ulong targetNetId, ulong player1NetId, ulong player2NetId, Player player)
+			{
+				if (targetNetId == 0UL)
+				{
+					return "unknown";
+				}
+				if (player1NetId != 0UL && targetNetId == player1NetId)
+				{
+					return "P1";
+				}
+				if ((player2NetId != 0UL && targetNetId == player2NetId) || (player != null && TurnCoordinator.IsPlayer2(player)))
+				{
+					return "P2";
+				}
+				int hybridSlot = HybridRoomRoster.GetBotSlotNumber(targetNetId);
+				if (hybridSlot > 0)
+				{
+					return "P" + (1 + hybridSlot);
+				}
+				if (LocalSquadManager5_209.IsAiBotNetId(targetNetId) || (player != null && LocalSquadManager5_209.IsAiBot(player)))
+				{
+					return "P" + targetNetId;
+				}
+				return "unknown";
+			}
+
 			public static void Prefix(MethodBase __originalMethod, object[] __args)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
@@ -15988,18 +16001,7 @@ namespace AiTeammate
 					ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
 					ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
 					ulong num = ((player != null) ? player.NetId : (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0));
-					string text2 = "unknown";
-					if (num != 0)
-					{
-						if (num == player1NetId)
-						{
-							text2 = "P1";
-						}
-						else if (num == player2NetId || (player != null && TurnCoordinator.IsPlayer2(player)))
-						{
-							text2 = "P2";
-						}
-					}
+					string text2 = ResolveProbePlayerRole(num, player1NetId, player2NetId, player);
 					if (text2 == "P2" && player != null && list.Count > 0)
 					{
 						try
@@ -16041,11 +16043,11 @@ namespace AiTeammate
 						}
 					}
 					string text8 = string.Join(" -> ", list3.ToArray());
-					GD.Print(string.Format("[AiTeammate][Probe] card-select-probe method={0} sig=\"{1}\" playerNetId={2} role={3} candidates={4} cards=[{5}] contextType={6} prefsType={7} inEvent={8} enteredPrefix=True returnType={9} stack=\"{10}\"", name, text, num, text2, list.Count, text3, text4, text5, flag, text6, text8));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Probe] card-select-probe method={0} sig=\"{1}\" playerNetId={2} role={3} candidates={4} cards=[{5}] contextType={6} prefsType={7} inEvent={8} enteredPrefix=True returnType={9} stack=\"{10}\"", name, text, num, text2, list.Count, text3, text4, text5, flag, text6, text8));
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Probe] CardSelectCmdProbePatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Probe] CardSelectCmdProbePatch exception: " + ex);
 				}
 			}
 		}
