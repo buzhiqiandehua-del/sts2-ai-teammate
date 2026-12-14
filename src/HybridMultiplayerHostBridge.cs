@@ -136,9 +136,10 @@ namespace AiTeammate
             }
         }
 
-        public static void SetBotCharacter(ulong netId, CharacterModel character)
+        public static bool SetBotCharacter(ulong netId, CharacterModel character)
         {
-            if (netId == 0UL) return;
+            if (netId == 0UL) return false;
+            bool updated = false;
             lock (_rosterLock)
             {
                 VirtualBotEntry e;
@@ -146,6 +147,42 @@ namespace AiTeammate
                 {
                     e.Character = character;
                     e.CharacterEntry = (character != null && character.Id != null) ? character.Id.Entry : "IRONCLAD";
+                    e.PendingProfileSync = true;
+                    updated = true;
+                }
+            }
+            if (updated)
+            {
+                ObserverMode.InvalidateCache();
+            }
+            return updated;
+        }
+
+        internal static bool GetBotCharacterAndSyncState(ulong netId, out CharacterModel character, out bool pendingProfileSync)
+        {
+            character = null;
+            pendingProfileSync = false;
+            lock (_rosterLock)
+            {
+                VirtualBotEntry e;
+                if (_virtualBots.TryGetValue(netId, out e) && e != null)
+                {
+                    character = e.Character;
+                    pendingProfileSync = e.PendingProfileSync;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        internal static void MarkPendingProfileSync(ulong netId, bool pending)
+        {
+            lock (_rosterLock)
+            {
+                VirtualBotEntry e;
+                if (_virtualBots.TryGetValue(netId, out e) && e != null)
+                {
+                    e.PendingProfileSync = pending;
                 }
             }
         }
@@ -387,6 +424,21 @@ namespace AiTeammate
                     return false;
                 }
                 e.PendingProfileSync = false;
+                charModel = e.Character;
+                return true;
+            }
+        }
+
+        internal static bool TryPeekPendingProfileSync(ulong netId, out CharacterModel charModel)
+        {
+            charModel = null;
+            lock (_rosterLock)
+            {
+                VirtualBotEntry e;
+                if (!_virtualBots.TryGetValue(netId, out e) || e == null || !e.PendingProfileSync)
+                {
+                    return false;
+                }
                 charModel = e.Character;
                 return true;
             }
@@ -1451,11 +1503,17 @@ namespace AiTeammate
                     harmony.Patch(mStats, null, new HarmonyMethod(typeof(HybridMultiplayerHostBridge), "NetHostGetStatsForPeerPostfix"));
                 }
 
-                // 4. CleanUp hooks on lobby exit / disconnect so virtual bot roster never leaks into SP or Client sessions.
+                // 4. CleanUp & Pre-Embark hooks on StartRunLobby.
                 MethodInfo mLobbyClean = AccessTools.Method(typeof(StartRunLobby), "CleanUp", new Type[] { typeof(bool), typeof(NetError) });
                 if (mLobbyClean != null)
                 {
                     harmony.Patch(mLobbyClean, null, new HarmonyMethod(typeof(HybridMultiplayerHostBridge), "StartRunLobbyCleanUpPostfix"));
+                }
+                MethodInfo mLobbyBeginRun = AccessTools.Method(typeof(StartRunLobby), "BeginRunForAllPlayers",
+                    new Type[] { typeof(string), typeof(List<ModifierModel>) });
+                if (mLobbyBeginRun != null)
+                {
+                    harmony.Patch(mLobbyBeginRun, new HarmonyMethod(typeof(HybridMultiplayerHostBridge), "StartRunLobbyBeginRunForAllPlayersPrefix"), null);
                 }
 
                 // 5. LoadRunLobby auto-reconnect & CleanUp hooks (Directive v1.2.0-M2.5)
@@ -2592,7 +2650,7 @@ namespace AiTeammate
                 if (nowSec - _lastLobbySyncCheckAt >= 0.05)
                 {
                     _lastLobbySyncCheckAt = nowSec;
-                    TickPendingLobbyBotProfiles();
+                    TickPendingLobbyBotProfiles(false);
                 }
 
                 // Inside active run (Host + >=1 hybrid AI bot, non-headless): drive bot combat & room watchdogs.
@@ -2612,44 +2670,146 @@ namespace AiTeammate
             }
         }
 
+        private static readonly FieldInfo _fStartRunLobbyIsBeginningRun = AccessTools.Field(typeof(StartRunLobby), "_isBeginningRun");
+
+        public static bool IsStartLobbyBeginningRun(StartRunLobby lobby)
+        {
+            if (lobby == null) return false;
+            try
+            {
+                if (_fStartRunLobbyIsBeginningRun != null)
+                {
+                    object val = _fStartRunLobbyIsBeginningRun.GetValue(lobby);
+                    if (val is bool) return (bool)val;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static CharacterModel ResolveHybridUiDisplayCharacter(ulong botNetId, StartRunLobby lobby)
+        {
+            CharacterModel targetChar;
+            bool pendingSync;
+            HybridRoomRoster.GetBotCharacterAndSyncState(botNetId, out targetChar, out pendingSync);
+
+            CharacterModel lobbyChar = null;
+            if (lobby != null && lobby.Players != null)
+            {
+                for (int pi = 0; pi < lobby.Players.Count; pi++)
+                {
+                    if (lobby.Players[pi].id == botNetId)
+                    {
+                        lobbyChar = lobby.Players[pi].character;
+                        break;
+                    }
+                }
+            }
+
+            if (lobbyChar != null && !pendingSync)
+            {
+                return lobbyChar;
+            }
+            return targetChar != null ? targetChar : lobbyChar;
+        }
+
+        public static void StartRunLobbyBeginRunForAllPlayersPrefix(StartRunLobby __instance)
+        {
+            try
+            {
+                if (ObserverMode.ObserverOnlyModeRaw) return;
+                if (HybridRoomRoster.GetRegisteredBotCount() <= 0 || LocalDuoHost.IsLocalDuoHostActive) return;
+                if (__instance == null || __instance.NetService == null || __instance.NetService.Type != NetGameType.Host) return;
+
+                NetHostGameService hostSvc = __instance.NetService as NetHostGameService;
+                if (hostSvc != null && hostSvc.IsConnected)
+                {
+                    HybridRoomRoster.SetActiveLobbyContext(hostSvc, __instance, HybridRoomRoster.GetActiveCharSelectScreen());
+                }
+                HybridVirtualPeerPump.FlushPendingBotMessages(32);
+                TickPendingLobbyBotProfiles(true);
+                HybridVirtualPeerPump.FlushPendingBotMessages(32);
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Hybrid] StartRunLobbyBeginRunForAllPlayersPrefix error: " + ex.Message);
+            }
+        }
+
         private static void TickPendingLobbyBotProfiles()
         {
+            TickPendingLobbyBotProfiles(false);
+        }
+
+        public static void TickPendingLobbyBotProfiles(bool forceImmediate)
+        {
+            if (ObserverMode.ObserverOnlyModeRaw) return;
             NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
             if (hostSvc == null || !hostSvc.IsConnected) return;
 
             StartRunLobby lobby = HybridRoomRoster.GetActiveStartLobby();
             if (lobby != null && lobby.Players != null)
             {
+                bool lobbyBeginning = IsStartLobbyBeginningRun(lobby);
+                bool anyUpdated = false;
                 List<ulong> botIds = HybridRoomRoster.GetRegisteredBotNetIds();
                 for (int i = 0; i < botIds.Count; i++)
                 {
                     ulong botNetId = botIds[i];
                     bool inLobbyPlayers = false;
+                    StartRunLobbyPlayer lobbyPlayer = default(StartRunLobbyPlayer);
                     for (int pi = 0; pi < lobby.Players.Count; pi++)
                     {
                         if (lobby.Players[pi].id == botNetId)
                         {
                             inLobbyPlayers = true;
+                            lobbyPlayer = lobby.Players[pi];
                             break;
                         }
                     }
                     if (!inLobbyPlayers) continue;
 
                     CharacterModel desiredChar;
-                    if (HybridRoomRoster.TryMarkPendingProfileSyncConsumed(botNetId, out desiredChar))
+                    if (!HybridRoomRoster.TryPeekPendingProfileSync(botNetId, out desiredChar))
                     {
-                        if (desiredChar != null)
-                        {
-                            LobbyPlayerChangedCharacterMessage chMsg = new LobbyPlayerChangedCharacterMessage();
-                            chMsg.character = desiredChar;
-                            chMsg.isRotatingDread = false;
-                            HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, botNetId, chMsg, "HybridLobbyCharSync");
-                        }
+                        continue;
+                    }
+
+                    bool charMatches = desiredChar == null
+                        || (lobbyPlayer.character != null && lobbyPlayer.character.Id != null
+                            && desiredChar.Id != null && lobbyPlayer.character.Id == desiredChar.Id);
+                    if (charMatches && lobbyPlayer.isReady)
+                    {
+                        HybridRoomRoster.MarkPendingProfileSync(botNetId, false);
+                        anyUpdated = true;
+                        continue;
+                    }
+
+                    if (lobbyBeginning)
+                    {
+                        continue;
+                    }
+
+                    if (desiredChar != null && !charMatches
+                        && (forceImmediate || !HybridVirtualPeerPump.HasQueuedPacketWithTag(botNetId, "HybridLobbyCharSync")))
+                    {
+                        LobbyPlayerChangedCharacterMessage chMsg = new LobbyPlayerChangedCharacterMessage();
+                        chMsg.character = desiredChar;
+                        chMsg.isRotatingDread = false;
+                        HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, botNetId, chMsg, "HybridLobbyCharSync");
+                    }
+                    if (!lobbyPlayer.isReady
+                        && (forceImmediate || !HybridVirtualPeerPump.HasQueuedPacketWithTag(botNetId, "HybridLobbyReady")))
+                    {
                         LobbyPlayerSetReadyMessage readyMsg = new LobbyPlayerSetReadyMessage();
                         readyMsg.ready = true;
                         HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, botNetId, readyMsg, "HybridLobbyReady");
-                        RefreshHybridLobbyUiControls();
                     }
+                    anyUpdated = true;
+                }
+                if (anyUpdated)
+                {
+                    RefreshHybridLobbyUiControls();
                 }
                 return;
             }
@@ -2776,6 +2936,7 @@ namespace AiTeammate
 
             HybridRoomRoster.SetActiveLobbyContext(hostSvc, lobby, HybridRoomRoster.GetActiveCharSelectScreen());
             HybridRoomRoster.RegisterVirtualBot(assignedNetId, chosenSlot, pickedChar, hostSvc, true);
+            ObserverMode.InvalidateCache();
 
             // Step 1: Admit virtual peer via NetHostGameService.HandshakeSucceeded -> populates _connectedPeers,
             // registers _qualityTracker, fires ClientConnected -> StartRunLobby sends InitialGameInfoMessage (safely intercepted).
@@ -2798,8 +2959,8 @@ namespace AiTeammate
                 return false;
             }
 
-            // Step 2: Enqueue ClientLobbyJoinRequestMessage through HybridVirtualPeerPump -> StartRunLobby processes
-            // on deferred tick, assigns lobby slot, calls SetPeerReadyForBroadcasting, broadcasts PlayerJoinedMessage!
+            // Step 2: Enqueue ClientLobbyJoinRequestMessage through HybridVirtualPeerPump, flush immediately so bot
+            // joins StartRunLobby.Players, then immediately enqueue + flush character & ready sync on the same call.
             int maxStdAsc, maxBlitzAsc;
             ClientLobbyJoinRequestMessage joinMsg = new ClientLobbyJoinRequestMessage();
             joinMsg.unlockState = BuildHostSerializableUnlockState(out maxStdAsc, out maxBlitzAsc);
@@ -2807,12 +2968,16 @@ namespace AiTeammate
             joinMsg.maxBlitzAscension = maxBlitzAsc;
 
             HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, assignedNetId, joinMsg, "HybridLobbyJoinRequest");
+            HybridVirtualPeerPump.FlushPendingBotMessages(16);
+            TickPendingLobbyBotProfiles(true);
+            HybridVirtualPeerPump.FlushPendingBotMessages(16);
+            TickPendingLobbyBotProfiles(true);
 
-            HybridRoomRoster.LogBridgeInfo(string.Format(
+            BattleTraceRecorder.SafePrint(string.Format(
                 "[AiTeammate][Hybrid] Added virtual AI slot={0} netId={1} char={2} playersNow={3}",
                 chosenSlot, assignedNetId,
                 (pickedChar != null && pickedChar.Id != null) ? pickedChar.Id.Entry : "default",
-                currentCount + 1));
+                lobby.Players != null ? lobby.Players.Count : (currentCount + 1)));
             return true;
         }
 
@@ -2876,19 +3041,31 @@ namespace AiTeammate
 
         public static bool CycleHybridBotCharacter(ulong botNetId, NCharacterSelectScreen screen)
         {
+            if (ObserverMode.ObserverOnlyModeRaw) return false;
             if (!HybridRoomRoster.IsRegisteredVirtualBot(botNetId)) return false;
+            StartRunLobby lobby = HybridRoomRoster.GetActiveStartLobby();
+            if (IsStartLobbyBeginningRun(lobby))
+            {
+                BattleTraceRecorder.SafePrint(string.Format(
+                    "[AiTeammate][Hybrid] Ignored CycleHybridBotCharacter netId={0}: StartRunLobby already beginning run.",
+                    botNetId));
+                return false;
+            }
+
             List<CharacterModel> chars = LocalDuoHost.GetHybridCharactersInScreenOrder(screen);
             if (chars == null || chars.Count == 0) chars = LocalDuoHost.GetAllPlayableCharacters(true);
             if (chars == null || chars.Count == 0) return false;
 
-            CharacterModel current = HybridRoomRoster.GetBotCharacter(botNetId);
+            CharacterModel current = ResolveHybridUiDisplayCharacter(botNetId, lobby);
+            if (current == null) current = HybridRoomRoster.GetBotCharacter(botNetId);
             int idx = LocalDuoHost.ComputeNextCycledCharacterIndex(chars, current);
             if (idx < 0 || idx >= chars.Count) idx = 0;
             CharacterModel nextChar = chars[idx];
 
             HybridRoomRoster.SetBotCharacter(botNetId, nextChar);
+            ObserverMode.InvalidateCache();
+
             NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
-            StartRunLobby lobby = HybridRoomRoster.GetActiveStartLobby();
             ulong hostId = hostSvc != null ? hostSvc.NetId : 0UL;
             string remoteHumans = FormatRemoteHumanIdsInLobby(lobby, hostId);
             if (hostSvc != null && hostSvc.IsConnected)
@@ -2901,9 +3078,12 @@ namespace AiTeammate
                 LobbyPlayerSetReadyMessage readyMsg = new LobbyPlayerSetReadyMessage();
                 readyMsg.ready = true;
                 HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, botNetId, readyMsg, "HybridCycleReady");
+
+                HybridVirtualPeerPump.FlushPendingBotMessages(16);
+                TickPendingLobbyBotProfiles(true);
             }
             RefreshHybridLobbyUiControls();
-            HybridRoomRoster.LogBridgeInfo(string.Format("[AiTeammate][Hybrid] Cycled AI netId={0} -> {1} remoteHumans=[{2}]",
+            BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Hybrid] Cycled AI netId={0} -> {1} remoteHumans=[{2}]",
                 botNetId, (nextChar != null && nextChar.Id != null) ? nextChar.Id.Entry : "unknown", remoteHumans));
             return true;
         }
@@ -2925,6 +3105,7 @@ namespace AiTeammate
         {
             try
             {
+                if (ObserverMode.ObserverOnlyModeRaw) return;
                 if (__instance == null || gameService == null || lobby == null) return;
                 // Strict boundary: ONLY inject on real Steam/ENet Host (NOT Client, NOT LocalDuoHost loopback, NOT Singleplayer).
                 if (gameService.Type != NetGameType.Host) return;
@@ -2932,6 +3113,8 @@ namespace AiTeammate
 
                 NetHostGameService hostSvc = gameService as NetHostGameService;
                 if (hostSvc == null) return;
+
+                LocalDuoHost.EnsureTickerAttached();
 
                 // Fresh lobby start: clear any stale bots from previous runs.
                 HybridVirtualPeerPump.Clear();
@@ -2942,11 +3125,11 @@ namespace AiTeammate
                 lobby.PlayerDisconnected += delegate(StartRunLobbyPlayer _) { RefreshHybridLobbyUiDeferred(); };
 
                 InjectHybridLobbyUi(__instance, lobby);
-                HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] Initialized real multiplayer lobby Host controls.");
+                BattleTraceRecorder.SafePrint("[AiTeammate][Hybrid] Initialized real multiplayer lobby Host controls.");
             }
             catch (Exception ex)
             {
-                HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] OnCharacterSelectInitMultiplayerAsHostPostfix error: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Hybrid] OnCharacterSelectInitMultiplayerAsHostPostfix error: " + ex);
             }
         }
 
@@ -3078,7 +3261,7 @@ namespace AiTeammate
                     ulong netId = _botCharButtonIds[i];
                     if (HybridRoomRoster.IsRegisteredVirtualBot(netId))
                     {
-                        CharacterModel ch = HybridRoomRoster.GetBotCharacter(netId);
+                        CharacterModel ch = ResolveHybridUiDisplayCharacter(netId, lobby);
                         btn.Text = LocalDuoHost.GetBotCharacterButtonLabel(netId, ch);
                         btn.Visible = true;
                     }

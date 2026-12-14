@@ -1412,7 +1412,7 @@ namespace AiTeammate
                 ResetTreasureDiagTracking();
                 try { AiTeammateUiToggleOverlay.TickLiveUiSync(); } catch { }
                 // Directive v1.2.0-M2.1 (B5): Even if ObserverMode is transiently true, never starve hybrid virtual bot packet pump.
-                if (HybridRoomRoster.GetRegisteredBotCount() > 0 && !LocalDuoHost.IsLocalDuoHostActive)
+                if (HybridRoomRoster.GetRegisteredBotCount() > 0 && !LocalDuoHost.IsLocalDuoHostActive && !ObserverMode.ObserverOnlyModeRaw)
                 {
                     double transientNowSec = 0.0;
                     try { transientNowSec = Time.GetTicksMsec() / 1000.0; } catch { }
@@ -1420,6 +1420,8 @@ namespace AiTeammate
                     {
                         transientNowSec = (double)System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
                     }
+                    try { HybridVirtualPeerPump.FlushPendingBotMessages(16); } catch { }
+                    try { HybridMultiplayerHostBridge.TickPendingLobbyBotProfiles(true); } catch { }
                     try { HybridVirtualPeerPump.FlushPendingBotMessages(16); } catch { }
                     try { HybridMultiplayerHostBridge.TryDrainPendingCombatSyncRetries(transientNowSec); } catch { }
                 }
@@ -11508,6 +11510,7 @@ namespace AiTeammate
                 NetHostGameService service = CreateLoopbackHostService(out host, squadSize);
                 _activeHost = host;
                 _activeService = service;
+                ObserverMode.InvalidateCache();
                 _currentSenderId = host.HostNetId;
                 _resolvedChoiceIds.Clear();
                 _handledRewardsSetIds.Clear();
@@ -12132,6 +12135,7 @@ namespace AiTeammate
                                 {
                                     host.SetBotCharacter(sp.NetId, botChar);
                                     if (sp.NetId == 2UL) SelectedBotCharacter = botChar;
+                                    else _selectedBotCharacters[sp.NetId] = botChar;
                                 }
                             }
                             catch { }

@@ -1779,7 +1779,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.2.3 — 2026-12-14 Act 3 CLAWS Transform ABI Crash Fix + 4P Transform Guards + v1.3 Coop Feature Foundation");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.2.4 — 2026-12-14 Hybrid Bot Character Sync + Local Multi Character Select & Load Cache Fixes");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
