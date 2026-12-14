@@ -248,17 +248,27 @@ namespace AiTeammate
             return null;
         }
 
-        public static List<Player> GetManagedBotPlayers(IRunState rs)
+        private static List<Player> FilterManagedBotPlayers(IReadOnlyList<Player> players)
         {
             var list = new List<Player>();
-            if (rs == null || rs.Players == null) return list;
+            if (players == null) return list;
             if (ObserverMode.IsObserverOnlyActive() || !HybridRoomRoster.HasAnyManagedAiBot()) return list;
-            for (int i = 0; i < rs.Players.Count; i++)
+            for (int i = 0; i < players.Count; i++)
             {
-                Player p = rs.Players[i];
+                Player p = players[i];
                 if (p != null && IsAiBotNetId(p.NetId)) list.Add(p);
             }
             return list;
+        }
+
+        public static List<Player> GetManagedBotPlayers(IRunState rs)
+        {
+            return FilterManagedBotPlayers(rs != null ? rs.Players : null);
+        }
+
+        public static List<Player> GetManagedBotPlayers(CombatState cs)
+        {
+            return FilterManagedBotPlayers(cs != null ? cs.Players : null);
         }
 
         /// <summary>

@@ -4243,20 +4243,30 @@ namespace AiTeammate
 						MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "PlayerVotedForMapCoord");
 						if (methodInfo != null)
 						{
-							GD.Print("[AiTeammate][Flow] route-follow-replay owner=P1 destination=" + DestinationKey(destination) + " key=" + key);
+							BattleTraceRecorder.SafePrint("[AiTeammate][Flow] route-follow-replay owner=P1 destination=" + DestinationKey(destination) + " key=" + key);
 							methodInfo.Invoke(synchronizer, new object[3] { player, source, destination });
-							Player player2 = GetPlayer2();
-							if (player2 != null)
+							if (!HybridRoomRoster.HasHybridRealMultiplayerBots())
 							{
-								methodInfo.Invoke(synchronizer, new object[3] { player2, source, destination });
-								GD.Print("[AiTeammate][Flow] p2-route-follow owner=P2 destination=" + DestinationKey(destination) + " source=replay");
+								List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(GetRunState());
+								if (bots.Count == 0)
+								{
+									Player p2Fallback = GetPlayer2();
+									if (p2Fallback != null) bots.Add(p2Fallback);
+								}
+								for (int bi = 0; bi < bots.Count; bi++)
+								{
+									Player bot = bots[bi];
+									if (bot == null || (bot.Creature != null && !bot.Creature.IsAlive)) continue;
+									methodInfo.Invoke(synchronizer, new object[3] { bot, source, destination });
+									BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-route-follow owner=P{0} destination={1} source=replay", bot.NetId, DestinationKey(destination)));
+								}
 							}
 						}
 					}
 				}
 				catch (Exception ex2)
 				{
-					GD.PrintErr("[AiTeammate][Flow] route-vote-replay-failed key=" + key + " exception=" + ex2);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] route-vote-replay-failed key=" + key + " exception=" + ex2);
 				}
 				finally
 				{
@@ -13939,8 +13949,43 @@ namespace AiTeammate
 
 		internal static class HybridCardSelectBridge
 		{
-			private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, int> _lastTokenByBot =
-				new System.Collections.Concurrent.ConcurrentDictionary<ulong, int>();
+			private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _lastTokenBySlot =
+				new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+
+			public static string CanonicalChoiceSourceFamily(string source)
+			{
+				if (string.IsNullOrEmpty(source)) return "card-select";
+				if (string.Equals(source, "CardSelectFromHandBotPatch", StringComparison.Ordinal)
+					|| string.Equals(source, "FromHand", StringComparison.Ordinal)
+					|| source.StartsWith("FromHand:", StringComparison.Ordinal))
+				{
+					return "FromHand";
+				}
+				if (string.Equals(source, "CardSelectFromSimpleGridPatch", StringComparison.Ordinal)
+					|| string.Equals(source, "FromSimpleGrid", StringComparison.Ordinal)
+					|| source.StartsWith("FromSimpleGrid:", StringComparison.Ordinal))
+				{
+					return "FromSimpleGrid";
+				}
+				if (string.Equals(source, "CardSelectFromSimpleGridForRewardsPatch", StringComparison.Ordinal)
+					|| string.Equals(source, "FromSimpleGridForRewards", StringComparison.Ordinal)
+					|| source.StartsWith("FromSimpleGridForRewards:", StringComparison.Ordinal))
+				{
+					return "FromSimpleGridForRewards";
+				}
+				if (string.Equals(source, "CardSelectFromChooseACardScreenPatch", StringComparison.Ordinal)
+					|| string.Equals(source, "FromChooseACardScreen", StringComparison.Ordinal)
+					|| source.StartsWith("FromChooseACardScreen:", StringComparison.Ordinal))
+				{
+					return "FromChooseACardScreen";
+				}
+				return source;
+			}
+
+			private static string BuildSlotKey(ulong botNetId, bool isCombatCard, string source)
+			{
+				return botNetId.ToString() + ":" + (isCombatCard ? "1" : "0") + ":" + CanonicalChoiceSourceFamily(source);
+			}
 
 			public static bool TryPassThrough(
 				Player player,
@@ -13960,21 +14005,23 @@ namespace AiTeammate
 				}
 				try
 				{
+					var netRes = buildNetResult();
+					bool isCombatCard = (netRes.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+					string slotKey = BuildSlotKey(player.NetId, isCombatCard, source);
 					int prevToken;
-					if (_lastTokenByBot.TryGetValue(player.NetId, out prevToken) && prevToken > 0)
+					if (_lastTokenBySlot.TryGetValue(slotKey, out prevToken) && prevToken > 0)
 					{
 						LocalDuoHost.DiscardUnconsumedPrecomputedChoice(player.NetId, prevToken);
 					}
-					var netRes = buildNetResult();
-					int token = LocalDuoHost.EnqueueHybridPrecomputedChoice(player.NetId, netRes, source, summary);
+					int token = LocalDuoHost.EnqueueHybridPrecomputedChoice(player.NetId, netRes, source, summary, isCombatCard);
 					if (token > 0)
 					{
-						_lastTokenByBot[player.NetId] = token;
+						_lastTokenBySlot[slotKey] = token;
 					}
 					else
 					{
 						int removed;
-						_lastTokenByBot.TryRemove(player.NetId, out removed);
+						_lastTokenBySlot.TryRemove(slotKey, out removed);
 					}
 				}
 				catch (Exception ex)
@@ -14007,17 +14054,36 @@ namespace AiTeammate
 			public static void ClearLastTokenIfMatch(ulong botNetId, int token)
 			{
 				if (botNetId == 0UL || token <= 0) return;
-				int cur;
-				if (_lastTokenByBot.TryGetValue(botNetId, out cur) && cur == token)
+				string prefix = botNetId.ToString() + ":";
+				foreach (KeyValuePair<string, int> kv in _lastTokenBySlot)
 				{
-					int removed;
-					_lastTokenByBot.TryRemove(botNetId, out removed);
+					if (kv.Key != null && kv.Key.StartsWith(prefix, StringComparison.Ordinal) && kv.Value == token)
+					{
+						int removed;
+						_lastTokenBySlot.TryRemove(kv.Key, out removed);
+					}
 				}
+			}
+
+			public static void ClearAllTokens()
+			{
+				_lastTokenBySlot.Clear();
 			}
 
 			public static bool TryGetLastTokenForTests(ulong botNetId, out int token)
 			{
-				return _lastTokenByBot.TryGetValue(botNetId, out token);
+				token = 0;
+				if (botNetId == 0UL) return false;
+				string prefix = botNetId.ToString() + ":";
+				foreach (KeyValuePair<string, int> kv in _lastTokenBySlot)
+				{
+					if (kv.Key != null && kv.Key.StartsWith(prefix, StringComparison.Ordinal) && kv.Value > 0)
+					{
+						token = kv.Value;
+						return true;
+					}
+				}
+				return false;
 			}
 
 			public static void CleanupIfSyncCompleted(object[] args, Task resultTask)
@@ -14029,10 +14095,17 @@ namespace AiTeammate
 					{
 						Player p = args[i] as Player;
 						if (p == null) continue;
-						int token;
-						if (_lastTokenByBot.TryRemove(p.NetId, out token) && token > 0)
+						string prefix = p.NetId.ToString() + ":";
+						foreach (KeyValuePair<string, int> kv in _lastTokenBySlot)
 						{
-							LocalDuoHost.DiscardUnconsumedPrecomputedChoice(p.NetId, token);
+							if (kv.Key != null && kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+							{
+								int token;
+								if (_lastTokenBySlot.TryRemove(kv.Key, out token) && token > 0)
+								{
+									LocalDuoHost.DiscardUnconsumedPrecomputedChoice(p.NetId, token);
+								}
+							}
 						}
 						break;
 					}
@@ -16385,6 +16458,37 @@ namespace AiTeammate
 
 		public static class CardSelectFromChooseACardScreenPatch
 		{
+			public static bool IsCrossPlayerTriggeredByP1(object context, Player choicePlayer)
+			{
+				if (choicePlayer == null || !LocalSquadManager5_209.IsAiBot(choicePlayer))
+				{
+					return false;
+				}
+				ulong p1NetId = TurnCoordinator.GetPlayer1NetId();
+				if (TurnCoordinator.IsP1ActionExecuting)
+				{
+					return true;
+				}
+				if (p1NetId != 0UL && TurnCoordinator.CurrentExecutingActionOwnerNetId == p1NetId)
+				{
+					return true;
+				}
+				if (context != null && p1NetId != 0UL)
+				{
+					MegaCrit.Sts2.Core.GameActions.Multiplayer.GameActionPlayerChoiceContext gac = context as MegaCrit.Sts2.Core.GameActions.Multiplayer.GameActionPlayerChoiceContext;
+					if (gac != null && gac.Action != null && gac.Action.OwnerId == p1NetId)
+					{
+						return true;
+					}
+					MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext pcc = context as MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext;
+					if (pcc != null && pcc.OwnerId.HasValue && pcc.OwnerId.Value == p1NetId)
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+
 			public static bool Prefix(object context, IEnumerable<CardModel> cards, Player player, bool canSkip, ref Task<CardModel> __result)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
@@ -16416,6 +16520,7 @@ namespace AiTeammate
 						}
 					}
 					bool flag = TurnCoordinator.IsInEventRoom() || !TurnCoordinator.IsInCombat();
+					bool triggeredByP1 = IsCrossPlayerTriggeredByP1(context, player);
 					CardModel cardModel = null;
 					double num = double.MinValue;
 					foreach (CardModel item in list)
@@ -16465,10 +16570,10 @@ namespace AiTeammate
 								}
 							}
 						}
-						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P2 event={0} page={1} cards={2}", arg, currentEventPage, arg2));
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P2 options={0}", list.Count));
-						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P2 choiceId={0} pick={1}", arg3, text));
-						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P2 choiceId={0}", arg3));
+						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3}", player.NetId, arg, currentEventPage, arg2));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P{0} options={1}", player.NetId, list.Count));
+						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2}", player.NetId, arg3, text));
+						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, arg3));
 						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason=card-score-highest source=card_scores", text));
 						FlowCoordinator.LastChildCardChoiceCompleted = true;
 						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen:event", text))
@@ -16478,8 +16583,9 @@ namespace AiTeammate
 						__result = Task.FromResult(cardModel);
 						return false;
 					}
-					string fingerprint = "choose-card:" + list.Count + ":" + list[0].Id;
-					if (!AutopilotFuse.TryBeginOffer("choose-card", fingerprint))
+					string fingerprint = "choose-card:p" + player.NetId + ":" + list.Count + ":" + list[0].Id;
+					bool allowFastRepeat = triggeredByP1 || TurnCoordinator.IsInCombat();
+					if (!AutopilotFuse.TryBeginOffer("choose-card", fingerprint, allowFastRepeat))
 					{
 						if (TurnCoordinator.IsInCombat())
 						{
@@ -16499,7 +16605,7 @@ namespace AiTeammate
 						GD.Print("[AiTeammate][Flow] choose-card circuit-open: fail-open to manual selection");
 						return true;
 					}
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=choose-card owner=P2 options={0}", list.Count));
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=choose-card owner=P{0} options={1} crossP1={2}", player.NetId, list.Count, triggeredByP1));
 					double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
 					if (totalSeconds > 3.0 || cardModel == null)
 					{
@@ -16524,8 +16630,15 @@ namespace AiTeammate
 						return true;
 					}
 					AutopilotFuse.MarkResolved("choose-card", fingerprint);
-					TurnCoordinator.ActivePotionResolvedCard = text;
-					GD.Print(string.Format("[AiTeammate][Coord] p2-potion-choice-resolved owner=P2 card={0}", text));
+					if (!triggeredByP1)
+					{
+						TurnCoordinator.ActivePotionResolvedCard = text;
+						GD.Print(string.Format("[AiTeammate][Coord] p2-potion-choice-resolved owner=P{0} card={1}", player.NetId, text));
+					}
+					else
+					{
+						GD.Print(string.Format("[AiTeammate][Coord] cross-player-potion-choice-resolved target=P{0} card={1} (ActivePotionResolvedCard untouched)", player.NetId, text));
+					}
 					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=choose-card pick={0} reason=card-score-highest source=card_scores", text));
 					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen", text))
 					{
@@ -16536,7 +16649,7 @@ namespace AiTeammate
 				}
 				catch (Exception ex)
 				{
-					GD.PrintErr("[AiTeammate][Flow] CardSelectFromChooseACardScreenPatch exception: " + ex);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] CardSelectFromChooseACardScreenPatch exception: " + ex);
 					if (TurnCoordinator.IsInCombat() && LocalSquadManager5_209.IsAiBot(player) && cards != null)
 					{
 						foreach (CardModel card in cards)
@@ -17248,8 +17361,7 @@ namespace AiTeammate
 					{
 						return null;
 					}
-					ulong player2NetId = TurnCoordinator.GetPlayer2NetId();
-					bool flag3 = player.NetId == player2NetId || TurnCoordinator.IsPlayer2(player);
+					bool flag3 = LocalSquadManager5_209.IsAiBot(player);
 					flag = flag3 && ObserverMode.IsAiControlledPlayer(player);
 					flag2 = !flag3 && LocalDuoHost.IsAutoClimbP1Active && CombatManager.Instance != null && CombatManager.Instance.IsInProgress;
 					if (!flag && !flag2)
@@ -17257,7 +17369,7 @@ namespace AiTeammate
 						ChoiceSuppressionPatches.LastP1ChoicePassThroughTime = DateTime.UtcNow;
 						return null;
 					}
-					string text = (flag ? "P2" : "P1");
+					string text = (flag ? ("P" + player.NetId) : "P1");
 					string text2 = ((source != null) ? source.Id.ToString() : methodTag);
 					if (customPile != null && customPile.Cards != null)
 					{
@@ -18873,11 +18985,12 @@ namespace AiTeammate
 		public static void PotionRebuildPrefix(out DateTime __state)
 		{
 			__state = DateTime.UtcNow;
-			TurnCoordinator.P1InputLockDepth++;
-			GD.Print("[AiTeammate][Coord] input-lock-window begin=potion");
-			if (!ObserverMode.IsObserverOnlyActive())
+			if (ObserverMode.IsObserverOnlyActive())
 			{
+				return;
 			}
+			TurnCoordinator.P1InputLockDepth++;
+			BattleTraceRecorder.SafePrint("[AiTeammate][Coord] input-lock-window begin=potion");
 		}
 
 		public static void PotionRebuildPostfix(DateTime __state)
@@ -18886,7 +18999,7 @@ namespace AiTeammate
 			{
 				double totalMilliseconds = (DateTime.UtcNow - __state).TotalMilliseconds;
 				TurnCoordinator.P1InputLockDepth = Math.Max(0, TurnCoordinator.P1InputLockDepth - 1);
-				GD.Print("[AiTeammate][Coord] input-lock-window end=potion");
+				BattleTraceRecorder.SafePrint("[AiTeammate][Coord] input-lock-window end=potion");
 				TurnCoordinator.PotionRebuildMs += totalMilliseconds;
 			}
 		}

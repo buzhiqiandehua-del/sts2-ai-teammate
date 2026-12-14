@@ -910,6 +910,10 @@ namespace AiTeammate
                     int prevD = next.SimDoomAdded.ContainsKey(tgt) ? next.SimDoomAdded[tgt] : 0;
                     next.SimDoomAdded[tgt] = prevD + info.Doom;
                 }
+                if (info.PotionId == "POWDERED_DEMISE")
+                {
+                    next.SimPowerInvestmentValue += 28.0;
+                }
             }
             if (info.Poison > 0 && tgt != null)
             {
@@ -4177,6 +4181,10 @@ namespace AiTeammate
                 }
             }
 
+            bool doomBossRoom, doomEliteRoom;
+            GetPotionRoomFlags(out doomBossRoom, out doomEliteRoom);
+            double doomTerminalValue = ComputeNonLethalDoomTerminalValue(cs, node.Sim, doomBossRoom, doomEliteRoom);
+
             // #5.164 TheKinBoss: with permanent KinFollower adds alive, the leader cannot be
             // decapitated this turn. Reward sequences that actually remove follower attack/Strength
             // engines and discount raw chip damage banked on the high-HP KinPriest.
@@ -5034,6 +5042,7 @@ namespace AiTeammate
                 + metaScalingTerminalAdjust178
                 + preventedIncoming * 1.6
                 + poisonTerminalValue
+                + doomTerminalValue
                 + kinFocusTerminal
                 + blockedDamage * blockWeight
                 - netHpLoss * hpLossWeight
@@ -5097,6 +5106,39 @@ namespace AiTeammate
                 remainingIncoming + selfLoss,
                 boardCleared, killCount > 0, finalScore5193);
             return finalScore5193 + nnueResidual5193;
+        }
+
+        /// <summary>
+        /// #5.303: non-lethal Doom progress still advances an execution clock even when the target
+        /// does not die this turn (unlike Poison, Doom stacks do not decay unless triggered).
+        /// Lethal Doom is skipped here because EvaluateTerminalBeamScore already awards DoT kill credit.
+        /// </summary>
+        public static double ComputeNonLethalDoomTerminalValue(
+            CombatState cs,
+            LearnedValueStore.SimCombatOverlay sim,
+            bool isBossRoom,
+            bool isEliteRoom)
+        {
+            if (sim == null || sim.SimDoomAdded == null || cs == null || cs.Enemies == null) return 0.0;
+            double roomWeight = isBossRoom ? 1.05 : (isEliteRoom ? 0.98 : 0.55);
+            double total = 0.0;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                Creature de = cs.Enemies[i];
+                if (de == null || !de.IsAlive || de.CurrentHp <= 0) continue;
+                int addedDoom;
+                if (!sim.SimDoomAdded.TryGetValue(de, out addedDoom) || addedDoom <= 0) continue;
+                int extraDmg = sim.SimExtraDamage.ContainsKey(de) ? sim.SimExtraDamage[de] : 0;
+                int remHpDirect = Math.Max(0, de.CurrentHp - extraDmg);
+                if (remHpDirect <= 0) continue;
+                int totalDoom = LearnedValueStore.GetCreatureTotalDoom(de, sim);
+                int poisonNext = LearnedValueStore.EstimatePoisonDamageNextTurn(de, sim);
+                if (remHpDirect <= (totalDoom + poisonNext)) continue;
+                int baseDoom = Math.Max(0, totalDoom - addedDoom);
+                int marginalDoom = Math.Max(0, Math.Min(remHpDirect, totalDoom) - Math.Min(remHpDirect, baseDoom));
+                total += marginalDoom * roomWeight;
+            }
+            return total;
         }
 
         /// <summary>

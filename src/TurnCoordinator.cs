@@ -5676,10 +5676,23 @@ namespace AiTeammate
 			}
 		}
 
+		public static bool IsBotControlDiverged(bool isObserverOnly, bool isHybridRoom, ulong localNetId, ulong p1NetId)
+		{
+			if (isObserverOnly || isHybridRoom) return false;
+			if (localNetId == 0UL || localNetId == p1NetId) return false;
+			return LocalSquadManager5_209.IsAiBotNetId(localNetId);
+		}
+
 		public static void CheckControlDivergenceGuard(DateTime now)
 		{
 			try
 			{
+				if (ObserverMode.IsObserverOnlyActive() || HybridRoomRoster.HasHybridRealMultiplayerBots())
+				{
+					ConsecutiveDivergenceTicks = 0;
+					TransientIgnoredCount = 0;
+					return;
+				}
 				CombatManager instance = CombatManager.Instance;
 				if (instance == null)
 				{
@@ -5698,19 +5711,17 @@ namespace AiTeammate
 					return;
 				}
 				ulong netId = player.NetId;
-				Player player2 = combatState.Players[combatState.Players.Count - 1];
-				ulong num = ((player2 != null) ? player2.NetId : 0);
 				ulong num2 = (LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0);
-				if (num2 == num)
+				if (IsBotControlDiverged(ObserverMode.IsObserverOnlyActive(), HybridRoomRoster.HasHybridRealMultiplayerBots(), num2, netId))
 				{
-					if (P2PendingChoiceCount > 0 || IsP2ActionGatheringChoice(num))
+					if (P2PendingChoiceCount > 0 || IsP2ActionGatheringChoice(num2))
 					{
 						ConsecutiveDivergenceTicks = 0;
 						TransientIgnoredCount = 0;
 						if ((now - LastDivergenceDeferLogTime).TotalSeconds >= 1.5)
 						{
 							LastDivergenceDeferLogTime = now;
-							GD.Print(string.Format("[AiTeammate][Coord] divergence-deferred-during-pending-choice: pendingChoice={0}, gatheringChoice={1}", P2PendingChoiceCount, IsP2ActionGatheringChoice(num)));
+							GD.Print(string.Format("[AiTeammate][Coord] divergence-deferred-during-pending-choice: owner=P{0} pendingChoice={1} gatheringChoice={2}", num2, P2PendingChoiceCount, IsP2ActionGatheringChoice(num2)));
 						}
 						return;
 					}
@@ -5729,7 +5740,7 @@ namespace AiTeammate
 					else if ((now - LastDivergenceHealTime).TotalSeconds >= 1.0)
 					{
 						LastDivergenceHealTime = now;
-						GD.PrintErr(string.Format("[AiTeammate][Coord] control-divergence detected (localContext={0}, p1={1}), persistent >=1.5s, recovering control to P1 (logic unsuppressed, UI suppressed)", num2, netId));
+						BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Coord] control-divergence detected (localContext={0}, p1={1}), persistent >=1.5s, recovering control to P1 (logic unsuppressed, UI suppressed)", num2, netId));
 						TurnFlowPatches.SwitchControlToPlayer(netId, "wakuu-divergence-heal");
 						TurnFlowPatches.RefreshPlayer1CombatUiMinimal();
 						ConsecutiveDivergenceTicks = 0;
@@ -5744,7 +5755,7 @@ namespace AiTeammate
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Coord] CheckControlDivergenceGuard error: " + ex);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] CheckControlDivergenceGuard error: " + ex);
 			}
 		}
 
@@ -7224,7 +7235,7 @@ namespace AiTeammate
 				}
 				ActivePotionId = null;
 				ActivePotionResolvedCard = null;
-				Player player = FlowCoordinator.GetPlayer2();
+				Player player = ResolveContinuationBotPlayer(action.OwnerId);
 				if (player != null)
 				{
 					if (status == "completed")
@@ -7232,12 +7243,12 @@ namespace AiTeammate
 						IReadOnlyList<CardModel> readOnlyList = ((player.PlayerCombatState != null && player.PlayerCombatState.Hand != null) ? player.PlayerCombatState.Hand.Cards : null);
 						int num = ((readOnlyList != null) ? readOnlyList.Count : 0);
 						int num2 = ((player.PlayerCombatState != null) ? player.PlayerCombatState.Energy : 0);
-						GD.Print(string.Format("[AiTeammate][Coord] p2-potion-effect-complete owner=P2 hand={0} energy={1} actionId={2}", num, num2, action.Id));
+						GD.Print(string.Format("[AiTeammate][Coord] p2-potion-effect-complete owner=P{0} hand={1} energy={2} actionId={3}", player.NetId, num, num2, action.Id));
 						ScheduleP2PotionContinuation(player, action.Id.ToString());
 					}
 					else
 					{
-						GD.Print(string.Format("[AiTeammate][Coord] p2-potion-action-{0} actionId={1} owner=P2 reason={2}", status, action.Id, (ex != null) ? ex.Message : "canceled"));
+						GD.Print(string.Format("[AiTeammate][Coord] p2-potion-action-{0} actionId={1} owner=P{2} reason={3}", status, action.Id, player.NetId, (ex != null) ? ex.Message : "canceled"));
 						PendingPotionContinuation = false;
 						PotionContinuationScheduled = false;
 					}
@@ -7245,8 +7256,41 @@ namespace AiTeammate
 			}
 			catch (Exception ex2)
 			{
-				GD.PrintErr("[AiTeammate][Coord] HandlePotionActionCompleted error: " + ex2);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] HandlePotionActionCompleted error: " + ex2);
 			}
+		}
+
+		private static ulong _activePotionContinuationOwnerNetId = 0UL;
+
+		public static Player ResolveContinuationBotPlayer(ulong ownerNetId)
+		{
+			if (ownerNetId != 0UL)
+			{
+				try
+				{
+					RunState rs = (RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null;
+					if (rs != null && rs.Players != null)
+					{
+						for (int i = 0; i < rs.Players.Count; i++)
+						{
+							Player cand = rs.Players[i];
+							if (cand != null && cand.NetId == ownerNetId) return cand;
+						}
+					}
+					CombatManager cm = CombatManager.Instance;
+					CombatState cs = (cm != null) ? cm.DebugOnlyGetState() : null;
+					if (cs != null && cs.Players != null)
+					{
+						for (int i = 0; i < cs.Players.Count; i++)
+						{
+							Player cand = cs.Players[i];
+							if (cand != null && cand.NetId == ownerNetId) return cand;
+						}
+					}
+				}
+				catch { }
+			}
+			return FlowCoordinator.GetPlayer2();
 		}
 
 		public static void OnP2PotionEffectComplete(UsePotionAction action)
@@ -7304,6 +7348,7 @@ namespace AiTeammate
 					return;
 				}
 				LastPotionContinuationMarker = text;
+				_activePotionContinuationOwnerNetId = p2.NetId;
 				PendingPotionContinuation = true;
 				PotionContinuationTurn = TurnNumber;
 				PotionContinuationRequestTime = DateTime.UtcNow;
@@ -7332,15 +7377,17 @@ namespace AiTeammate
 				{
 					PendingPotionContinuation = false;
 					PotionContinuationScheduled = false;
+					_activePotionContinuationOwnerNetId = 0UL;
 					return;
 				}
-				Player player = FlowCoordinator.GetPlayer2();
+				Player player = ResolveContinuationBotPlayer(_activePotionContinuationOwnerNetId);
 				CombatManager instance = CombatManager.Instance;
 				CombatState combatState = ((instance != null) ? instance.DebugOnlyGetState() : null);
 				if (player == null || combatState == null)
 				{
 					PendingPotionContinuation = false;
 					PotionContinuationScheduled = false;
+					_activePotionContinuationOwnerNetId = 0UL;
 					return;
 				}
 				PotionContinuationRetryCount++;
@@ -7413,20 +7460,22 @@ namespace AiTeammate
 					EnqueueP2EndTurn(player);
 					return;
 				}
-				GD.Print("[AiTeammate][Coord] p2-continuation-requested owner=P2 reason=potion-complete");
+				GD.Print(string.Format("[AiTeammate][Coord] p2-continuation-requested owner=P{0} reason=potion-complete", player.NetId));
 				CleanHangingDeployment();
 				IsDeploying = false;
 				MidDeployStartTime = DateTime.MinValue;
 				ArmIndependentP2Lifeline("potion-continuation");
 				PendingPotionContinuation = false;
 				PotionContinuationScheduled = false;
+				_activePotionContinuationOwnerNetId = 0UL;
 				KickSolverRecalculation(combatState, "potion-complete");
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Coord] ExecuteP2PotionContinuation exception: " + ex);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] ExecuteP2PotionContinuation exception: " + ex);
 				PendingPotionContinuation = false;
 				PotionContinuationScheduled = false;
+				_activePotionContinuationOwnerNetId = 0UL;
 			}
 		}
 
@@ -8537,17 +8586,37 @@ namespace AiTeammate
 			}
 		}
 
+		public static List<Player> SelectReleaseHoldTargetBots(CombatState combatState, Func<Player, bool> isReadyToEndTurn)
+		{
+			var targets = new List<Player>();
+			if (combatState == null) return targets;
+			List<Player> managedBots = LocalSquadManager5_209.GetManagedBotPlayers(combatState);
+			for (int i = 0; i < managedBots.Count; i++)
+			{
+				Player bot = managedBots[i];
+				if (bot == null || bot.Creature == null || !bot.Creature.IsAlive) continue;
+				bool ready = (isReadyToEndTurn != null) ? isReadyToEndTurn(bot) : false;
+				if (!PendingP2EndTurn && ready) continue;
+				targets.Add(bot);
+			}
+			return targets;
+		}
+
 		public static void ReleaseHold(string reason)
 		{
 			try
 			{
+				if (ObserverMode.IsObserverOnlyActive())
+				{
+					return;
+				}
 				if (HasReleasedHoldThisTurn)
 				{
 					return;
 				}
 				HasReleasedHoldThisTurn = true;
 				HoldActive = false;
-				GD.Print("[AiTeammate][Coord] hold-release reason=" + reason);
+				BattleTraceRecorder.SafePrint("[AiTeammate][Coord] hold-release reason=" + reason);
 				CombatManager instance = CombatManager.Instance;
 				if (instance == null)
 				{
@@ -8558,33 +8627,37 @@ namespace AiTeammate
 				{
 					return;
 				}
-				Player player = combatState.Players[combatState.Players.Count - 1];
-				if (player == null || player.Creature == null || !player.Creature.IsAlive || (!PendingP2EndTurn && instance.IsPlayerReadyToEndTurn(player)))
+				List<Player> bots = SelectReleaseHoldTargetBots(combatState, delegate(Player b)
+				{
+					return instance.IsPlayerReadyToEndTurn(b);
+				});
+				if (bots.Count == 0)
 				{
 					return;
 				}
-				ModEntry.SuppressControlSwitchUi = true;
+				bool isHybridRoom = HybridRoomRoster.HasHybridRealMultiplayerBots();
+				ModEntry.SuppressControlSwitchUi = !isHybridRoom;
 				try
 				{
-					if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player))
+					for (int i = 0; i < bots.Count; i++)
 					{
-						EnqueueP2EndTurnInternal(player, "DirectEndTurnHybridRedirect");
-					}
-					else
-					{
-						GD.Print("[AiTeammate][Coord] Dispatching P2 end turn after hold release.");
-						PlayerCmd.EndTurn(player, false);
-					}
-				}
-				catch (Exception ex)
-				{
-					GD.PrintErr("[AiTeammate][Coord] PlayerCmd.EndTurn on hold release failed: " + ex);
-					try
-					{
-						instance.SetReadyToEndTurn(player, true);
-					}
-					catch
-					{
+						Player bot = bots[i];
+						try
+						{
+							if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(bot))
+							{
+								EnqueueP2EndTurnInternal(bot, "DirectEndTurnHybridRedirect");
+							}
+							else
+							{
+								BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] Dispatching managed bot P{0} end turn after hold release.", bot.NetId));
+								EnqueueP2EndTurn(bot);
+							}
+						}
+						catch (Exception exBot)
+						{
+							BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Coord] EnqueueP2EndTurn on hold release failed for P{0}: {1}", bot.NetId, exBot));
+						}
 					}
 				}
 				finally
@@ -8594,7 +8667,7 @@ namespace AiTeammate
 			}
 			catch (Exception ex2)
 			{
-				GD.PrintErr("[AiTeammate][Coord] ReleaseHold fail-open exception: " + ex2);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] ReleaseHold fail-open exception: " + ex2);
 			}
 		}
 

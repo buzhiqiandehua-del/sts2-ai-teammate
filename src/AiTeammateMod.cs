@@ -1779,7 +1779,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.2.1 — 2026-12-13 Shop Residual & Submenu Layout Hotfixes + Hybrid/4P Stability");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.2.2 — 2026-12-14 Concurrent Choice / Necrobinder Potions / F9 & ReleaseHold Fixes");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -2493,16 +2493,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     }
                 }
                 if (!inputHooked) GD.Print("[AiTeammate][R1] endturn-input-layer-hook none on NEndTurnButton");
-                Type ct = AccessTools.TypeByName("MegaCrit.Sts2.Core.Nodes.Combat.NCombatUi");
-                if (ct != null) foreach (MethodInfo mm in ct.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) {
-                    string n = mm.Name.ToLowerInvariant();
-                    if (n == "_input" || n == "_unhandledinput" || n == "guiinput") {
-                        harmony.Patch(mm, new HarmonyMethod(typeof(EndTurnHandlerFallbackPatch), "InputPrefix"));
-                        GD.Print("[AiTeammate][Coord] Hooked F9 end-turn input " + mm.Name);
-                    }
-                }
-                GD.Print("[AiTeammate][Coord] end-turn hotkey F9 enabled for active P1");
-            } catch (Exception ex) { GD.PrintErr("[AiTeammate][Coord] end-turn handler/hotkey hook fail-open: " + ex.Message); }
+            } catch (Exception ex) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] end-turn handler hook fail-open: " + ex.Message); }
 
             // Directive #5.34 T0.5: Hook NCardPlayQueue.OnActionEnqueued
             try
@@ -2677,6 +2668,29 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
             }
             catch (Exception ex) { BattleTraceRecorder.SafePrintErr("[AiTeammate] INIT-FAIL: HybridActionResumeAfterChoicePatch: " + ex.Message); }
+
+            try
+            {
+                MethodInfo mGameCtxSig = AccessTools.Method(typeof(MegaCrit.Sts2.Core.GameActions.Multiplayer.GameActionPlayerChoiceContext), "SignalPlayerChoiceEnded");
+                if (mGameCtxSig != null)
+                {
+                    harmony.Patch(mGameCtxSig,
+                        new HarmonyMethod(typeof(SignalPlayerChoiceEndedGuardPatch), "GameActionPrefix"),
+                        null, null,
+                        new HarmonyMethod(typeof(SignalPlayerChoiceEndedGuardPatch), "Finalizer"));
+                    GD.Print("[AiTeammate][Coord] Hooked GameActionPlayerChoiceContext.SignalPlayerChoiceEnded (local-duo cross-player P1 resume guard).");
+                }
+                MethodInfo mHookCtxSig = AccessTools.Method(typeof(MegaCrit.Sts2.Core.GameActions.Multiplayer.HookPlayerChoiceContext), "SignalPlayerChoiceEnded");
+                if (mHookCtxSig != null)
+                {
+                    harmony.Patch(mHookCtxSig,
+                        new HarmonyMethod(typeof(SignalPlayerChoiceEndedGuardPatch), "HookPrefix"),
+                        null, null,
+                        new HarmonyMethod(typeof(SignalPlayerChoiceEndedGuardPatch), "Finalizer"));
+                    GD.Print("[AiTeammate][Coord] Hooked HookPlayerChoiceContext.SignalPlayerChoiceEnded (local-duo cross-player P1 resume guard).");
+                }
+            }
+            catch (Exception ex) { BattleTraceRecorder.SafePrintErr("[AiTeammate] INIT-FAIL: SignalPlayerChoiceEndedGuardPatch: " + ex.Message); }
 
             var setupCombatMethod = AccessTools.Method(typeof(CombatManager), "SetUpCombat");
 
@@ -5159,11 +5173,11 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static bool IsCombatUiPresent(){try{SceneTree tree=Engine.GetMainLoop() as SceneTree;return tree!=null&&FindCombatUi(tree.Root);}catch{return false;}}
         static bool FindCombatUi(Node n){if(n==null)return false;string t=n.GetType().Name;if(t.IndexOf("NCombatUi",StringComparison.OrdinalIgnoreCase)>=0||t.IndexOf("CombatUi",StringComparison.OrdinalIgnoreCase)>=0)return true;foreach(Node c in n.GetChildren())if(FindCombatUi(c))return true;return false;}
         static bool Active(){return IsP1TurnActive();}
-        public static bool Submit(string source){try{if(!Active())return true;DateTime n=DateTime.UtcNow;if((n-LastRequest).TotalMilliseconds<150)return false;LastRequest=n;PlayerCmd.EndTurn(FlowCoordinator.GetPlayer1(),false,null);GD.Print("[AiTeammate][Coord] endturn-recorded source="+source);return false;}catch(Exception ex){GD.PrintErr("[AiTeammate][Coord] endturn-handler-fail-open: "+ex.Message);return true;}}
+        public static bool Submit(string source){try{if(!Active())return true;DateTime n=DateTime.UtcNow;if((n-LastRequest).TotalMilliseconds<150)return false;LastRequest=n;PlayerCmd.EndTurn(FlowCoordinator.GetPlayer1(),false,null);GD.Print("[AiTeammate][Coord] endturn-recorded source="+source);return false;}catch(Exception ex){BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] endturn-handler-fail-open: "+ex.Message);return true;}}
         public static bool ButtonPrefix(object __instance, object[] __args, MethodBase __originalMethod){    if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 EndTurnR1Telemetry.ButtonMethodPrefix(__instance, __args, __originalMethod); return true;}
         public static bool InputPrefix(object __instance, object[] __args){    if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
-try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(object a in __args??new object[0]){if(a==null)continue;string n=a.GetType().Name;if(n.IndexOf("InputEventKey",StringComparison.OrdinalIgnoreCase)<0)continue;object pressed=Get(a,"Pressed");if(pressed is bool && !(bool)pressed)continue;object kc=Get(a,"Keycode")??Get(a,"PhysicalKeycode");if(kc!=null&&kc.ToString().IndexOf("F9",StringComparison.OrdinalIgnoreCase)>=0){Submit("hotkey-F9");return false;}}}catch(Exception ex){GD.PrintErr("[AiTeammate][Coord] endturn-hotkey fail-open: "+ex.Message);}return true;}
+try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Exception ex){BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] endturn-input fail-open: "+ex.Message);}return true;}
         static object Get(object o,string n){var p=o.GetType().GetProperty(n,BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic);try{return p!=null?p.GetValue(o,null):null;}catch{return null;}}
     }
 
@@ -5411,52 +5425,76 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
 
                 if (isP2Action)
                 {
-                    // Directive #5.56 Task 1: Bot action MUST target Bot's NetId, never Host/Human!
-                    bool switchedLocalNetId = false;
-                    if (resolvedBotId != 0 && local != resolvedBotId)
-                    {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = resolvedBotId; switchedLocalNetId = true; }
-                        local = resolvedBotId;
-                    }
-
-                    // Directive #5.56 Task 3: Mandatory diagnostic check
-                    GD.Print(string.Format("[AiTeammate][Coord] p2-action-owner-check actionOwner={0} queueOwner={1} card={2}", actionOwner, local, cardStr));
-
-                    // Directive #5.56 Task 3: Fail-closed validation
-                    if (actionOwner != local || !TurnCoordinator.IsManagedBotNetId(local))
-                    {
-                        GD.PrintErr(string.Format("[AiTeammate][Coord] p2-action-owner-mismatch-blocked actionOwner={0} queueOwner={1} card={2} reason=p2-queue-mismatch fail-closed", actionOwner, local, cardStr));
-                        TryCancelAction(action);
-                        if (switchedLocalNetId && p1NetId != 0UL && !ObserverMode.IsObserverOnlyActive())
-                        {
-                            LocalContext.NetId = p1NetId;
-                        }
-                        return false;
-                    }
-
-                    // Directive v1.2.0-M2: Route hybrid online bots via serialized INetMessage -> OnPacketReceived (deferred).
+                    // Directive v1.2.0-M2 / #5.304: Hybrid online bots NEVER mutate LocalContext.NetId!
                     if (HybridRoomRoster.HasHybridRealMultiplayerBots() && HybridRoomRoster.IsHybridRealMultiplayerBot(resolvedBotId))
                     {
+                        BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] hybrid-bot-action-owner-check actionOwner={0} bot={1} card={2}", actionOwner, resolvedBotId, cardStr));
+                        if (actionOwner != resolvedBotId || !TurnCoordinator.IsManagedBotNetId(resolvedBotId))
+                        {
+                            BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Coord] p2-action-owner-mismatch-blocked actionOwner={0} queueOwner={1} card={2} reason=hybrid-bot-mismatch fail-closed", actionOwner, resolvedBotId, cardStr));
+                            TryCancelAction(action);
+                            return false;
+                        }
                         bool queued = HybridVirtualPeerPump.EnqueueBotActionToHost(resolvedBotId, action, "ActionQueueOwnerPatch");
-                        if (p1NetId != 0 && !ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1NetId; }
                         if (!queued) TryCancelAction(action);
                         return false;
                     }
 
-                    // Directive #5.106 Clean-Room: native ActionQueueSynchronizer.RequestEnqueue passes _netService.NetId (HostNetId)
-                    // into EnqueueAction(action, actionOwnerId). Under LocalDuoHost, route Bot actions directly to EnqueueAction(action, botNetId).
-                    if (LocalDuoHost.IsActive)
+                    // Directive #5.56 / #5.304: Local loopback bot swap MUST restore LocalContext.NetId via try-finally.
+                    bool hadPrevLocal = LocalContext.NetId.HasValue;
+                    ulong? prevLocalNetId = LocalContext.NetId;
+                    bool switchedLocalNetId = false;
+                    try
                     {
-                        var aqSync = __instance as MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSynchronizer;
-                        if (aqSync != null)
+                        if (resolvedBotId != 0 && local != resolvedBotId)
                         {
-                            LocalDuoHost.EnqueueBotActionDirectly(aqSync, action, resolvedBotId);
-                            if (p1NetId != 0) if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1NetId; }
+                            if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = resolvedBotId; switchedLocalNetId = true; }
+                            local = resolvedBotId;
+                        }
+
+                        // Directive #5.56 Task 3: Mandatory diagnostic check
+                        GD.Print(string.Format("[AiTeammate][Coord] p2-action-owner-check actionOwner={0} queueOwner={1} card={2}", actionOwner, local, cardStr));
+
+                        // Directive #5.56 Task 3: Fail-closed validation
+                        if (actionOwner != local || !TurnCoordinator.IsManagedBotNetId(local))
+                        {
+                            BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Coord] p2-action-owner-mismatch-blocked actionOwner={0} queueOwner={1} card={2} reason=p2-queue-mismatch fail-closed", actionOwner, local, cardStr));
+                            TryCancelAction(action);
                             return false;
                         }
-                    }
 
-                    return true;
+                        // Directive #5.106 Clean-Room: native ActionQueueSynchronizer.RequestEnqueue passes _netService.NetId (HostNetId)
+                        // into EnqueueAction(action, actionOwnerId). Under LocalDuoHost, route Bot actions directly to EnqueueAction(action, botNetId).
+                        if (LocalDuoHost.IsActive)
+                        {
+                            var aqSync = __instance as MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSynchronizer;
+                            if (aqSync != null)
+                            {
+                                LocalDuoHost.EnqueueBotActionDirectly(aqSync, action, resolvedBotId);
+                                return false;
+                            }
+                        }
+
+                        return true;
+                    }
+                    finally
+                    {
+                        if (switchedLocalNetId && !ObserverMode.IsObserverOnlyActive())
+                        {
+                            if (hadPrevLocal)
+                            {
+                                LocalContext.NetId = prevLocalNetId;
+                            }
+                            else if (p1NetId != 0UL)
+                            {
+                                LocalContext.NetId = p1NetId;
+                            }
+                            else
+                            {
+                                LocalContext.NetId = null;
+                            }
+                        }
+                    }
                 }
                 else
                 {
@@ -5522,6 +5560,51 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
             catch { }
         }
 
+        public static bool ShouldUnlockP1ActionsAfterBotEndTurn(
+            string source,
+            bool isEndPlayerTurnAction,
+            bool isBotOwner,
+            bool isP1Dead,
+            int p2ScopeDepth,
+            bool isP1ReadyToEndTurn)
+        {
+            if (!isEndPlayerTurnAction || !isBotOwner) return false;
+            bool botCompleted = (source == "after-action-finished" || source == "execute-task-continue");
+            return botCompleted && !isP1Dead && p2ScopeDepth == 0 && !isP1ReadyToEndTurn;
+        }
+
+        private static void TryUnlockP1ActionsAfterBotEndTurn(
+            MegaCrit.Sts2.Core.GameActions.GameAction action,
+            string source,
+            ulong p1Id,
+            bool queueRestore)
+        {
+            var cm = CombatManager.Instance;
+            var state = (cm != null) ? cm.DebugOnlyGetState() : null;
+            Player p1 = (state != null && state.Players != null && state.Players.Count > 0) ? state.Players[0] : null;
+            bool p1Ready = (cm != null && p1 != null) ? cm.IsPlayerReadyToEndTurn(p1) : false;
+            bool isBotOwner = action != null && (TurnCoordinator.IsP2Target(action.OwnerId) || LocalSquadManager5_209.IsAiBotNetId(action.OwnerId));
+            bool isEndTurn = action is MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction;
+            if (!ShouldUnlockP1ActionsAfterBotEndTurn(source, isEndTurn, isBotOwner, TurnCoordinator.IsPlayer1Dead(), TurnCoordinator.P2ActionSenderScopeDepth, p1Ready))
+            {
+                return;
+            }
+            if (cm != null)
+            {
+                TurnFlowPatches.SetPlayerActionsDisabled(cm, false);
+                TurnCoordinator.RefreshPlayerHandVisuals(state);
+                TurnFlowPatches.RefreshPlayer1CombatUiMinimal();
+                ulong localId = LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0;
+                BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-endturn-actions-unlocked action={0} owner={1} p1={2} local={3} disabled=false",
+                    action.GetType().Name, action.OwnerId, p1Id, localId));
+            }
+            if (queueRestore)
+            {
+                TurnCoordinator.MarkP1RestoreAfterP2Scope("action=EndPlayerTurnAction:" + source);
+                TurnCoordinator.QueueP1RestoreAfterP2Scope();
+            }
+        }
+
         public static void ExitActionExecutionScope(MegaCrit.Sts2.Core.GameActions.GameAction action, string source)
         {
             try
@@ -5559,32 +5642,9 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                         ulong p1Id = TurnCoordinator.GetPlayer1NetId();
                         if (TurnCoordinator.FixedP1CombatControl && p1Id != 0 && LocalContext.NetId != p1Id)
                         {
-                            if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1Id; }
+                            if (!ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots()) { LocalContext.NetId = p1Id; }
                         }
-                        ulong localId = LocalContext.NetId.HasValue ? LocalContext.NetId.Value : 0;
-                        bool p2Completed = (source == "after-action-finished" || source == "execute-task-continue");
-                        if (TurnCoordinator.IsP2Target(action.OwnerId) &&
-                            p2Completed &&
-                            !TurnCoordinator.IsPlayer1Dead() &&
-                            TurnCoordinator.P2ActionSenderScopeDepth == 0)
-                        {
-                            var cm = CombatManager.Instance;
-                            if (cm != null)
-                            {
-                                var state = cm.DebugOnlyGetState();
-                                Player p1 = (state != null && state.Players != null && state.Players.Count > 0) ? state.Players[0] : null;
-                                if (p1 == null || !cm.IsPlayerReadyToEndTurn(p1))
-                                {
-                                    TurnFlowPatches.SetPlayerActionsDisabled(cm, false);
-                                    TurnCoordinator.RefreshPlayerHandVisuals(state);
-                                    TurnFlowPatches.RefreshPlayer1CombatUiMinimal();
-                                    GD.Print(string.Format("[AiTeammate][Coord] p2-endturn-actions-unlocked action={0} owner={1} p1={2} local={3} disabled=false",
-                                        action.GetType().Name, action.OwnerId, p1Id, localId));
-                                }
-                            }
-                            TurnCoordinator.MarkP1RestoreAfterP2Scope("action=EndPlayerTurnAction:" + source);
-                            TurnCoordinator.QueueP1RestoreAfterP2Scope();
-                        }
+                        TryUnlockP1ActionsAfterBotEndTurn(action, source, p1Id, true);
                     }
                     else
                     {
@@ -5595,6 +5655,13 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                     GD.Print("[AiTeammate][Coord] p2-action-executed owner=P2 action=" + action.GetType().Name);
                     TurnCoordinator.LogFixedP1StateCheck("p2-action-scope-end", action.OwnerId);
                     TurnCoordinator.CheckNativeChoiceContinuation("action-exit");
+                }
+                else if (!ObserverMode.IsObserverOnlyActive()
+                    && action is MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction
+                    && (TurnCoordinator.IsP2Target(action.OwnerId) || LocalSquadManager5_209.IsAiBotNetId(action.OwnerId)))
+                {
+                    // #5.304: 3P/4P and hybrid bots intentionally run without P2SenderScope; still unlock P1 if EndPlayerTurnAction finished.
+                    TryUnlockP1ActionsAfterBotEndTurn(action, source, TurnCoordinator.GetPlayer1NetId(), false);
                 }
 
                 if (action != null && object.ReferenceEquals(TurnCoordinator.P1ActionExecutingInstance, action))
@@ -5754,7 +5821,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
 
                 AttributionPatches.ExitActionExecutionScope(action, "after-action-finished");
                 // Directive #5.48 Priority 4: Ensure potion completion is processed upon action exit
-                if (action is MegaCrit.Sts2.Core.GameActions.UsePotionAction && TurnCoordinator.IsP2Target(action.OwnerId))
+                if (action is MegaCrit.Sts2.Core.GameActions.UsePotionAction && (TurnCoordinator.IsP2Target(action.OwnerId) || LocalSquadManager5_209.IsAiBotNetId(action.OwnerId)))
                 {
                     var upa = action as MegaCrit.Sts2.Core.GameActions.UsePotionAction;
                     string status = action.State == MegaCrit.Sts2.Core.Entities.Actions.GameActionState.Canceled ? "canceled" : "completed";
@@ -6933,7 +7000,23 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                     ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.ActionQueueSet
                     : null;
                 bool p1QueuePausedForChoice = aqs != null && p1NetId != 0 && aqs.ActionQueueIsPaused(p1NetId);
-                bool p2QueuePausedForChoice = aqs != null && p2NetId != 0 && aqs.ActionQueueIsPaused(p2NetId);
+                bool anyBotQueuePausedForChoice = aqs != null && p2NetId != 0 && aqs.ActionQueueIsPaused(p2NetId);
+                if (aqs != null && !anyBotQueuePausedForChoice)
+                {
+                    IRunState rsOvl = FlowCoordinator.GetRunState();
+                    if (rsOvl != null && rsOvl.Players != null)
+                    {
+                        for (int oi = 0; oi < rsOvl.Players.Count; oi++)
+                        {
+                            Player op = rsOvl.Players[oi];
+                            if (op != null && LocalSquadManager5_209.IsAiBot(op) && aqs.ActionQueueIsPaused(op.NetId))
+                            {
+                                anyBotQueuePausedForChoice = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 bool recentP1PassThrough = (DateTime.UtcNow - LastP1ChoicePassThroughTime).TotalSeconds < 2.5;
 
                 bool isExplicitlyP1 =
@@ -6941,21 +7024,22 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
                     TurnCoordinator.IsP1ActionExecuting ||
                     (p1NetId != 0 && TurnCoordinator.CurrentExecutingActionOwnerNetId == p1NetId) ||
                     recentP1PassThrough ||
-                    (p1QueuePausedForChoice && !p2QueuePausedForChoice && TurnCoordinator.P2ActionSenderScopeDepth == 0);
+                    (p1QueuePausedForChoice && !anyBotQueuePausedForChoice && TurnCoordinator.P2ActionSenderScopeDepth == 0);
 
-                if (isExplicitlyP1 && (owner == null || owner.NetId != p2NetId))
+                if (isExplicitlyP1 && (owner == null || !LocalSquadManager5_209.IsAiBot(owner)))
                 {
                     GD.Print("[AiTeammate][Coord] overlay-allowed-p1 screen=" + (screen != null ? screen.GetType().Name : "null"));
                     return true;
                 }
 
-                bool isP2 = (owner != null && owner.NetId == p2NetId);
-                bool isP2ActivelyChoosing =
+                bool isBotOwner = owner != null && (owner.NetId == p2NetId || LocalSquadManager5_209.IsAiBot(owner));
+                bool isBotActivelyChoosing =
                     TurnCoordinator.P2ActionSenderScopeDepth > 0 ||
                     (p2NetId != 0 && TurnCoordinator.CurrentExecutingActionOwnerNetId == p2NetId) ||
-                    p2QueuePausedForChoice;
+                    LocalSquadManager5_209.IsAiBotNetId(TurnCoordinator.CurrentExecutingActionOwnerNetId) ||
+                    anyBotQueuePausedForChoice;
 
-                bool shouldSuppress = isP2 || (owner == null && isP2ActivelyChoosing);
+                bool shouldSuppress = isBotOwner || (owner == null && isBotActivelyChoosing);
 
                 if (shouldSuppress)
                 {
@@ -6973,9 +7057,89 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null); foreach(objec
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][Coord] OverlayStackPushPrefix fail-open exception: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] OverlayStackPushPrefix fail-open exception: " + ex);
             }
             return true;
+        }
+    }
+
+    public static class SignalPlayerChoiceEndedGuardPatch
+    {
+        public struct SignalChoiceNetIdGuardState
+        {
+            public bool Swapped;
+            public ulong? PrevNetId;
+        }
+
+        public static bool ShouldAlignP1NetIdForSignalChoiceEnded(
+            ulong actionOwnerId,
+            ulong p1NetId,
+            bool isLocalDuoHostActive,
+            bool isHybridRoom,
+            bool isObserverOnly,
+            ulong? currentLocalNetId)
+        {
+            if (isObserverOnly || !isLocalDuoHostActive || isHybridRoom) return false;
+            if (p1NetId == 0UL || actionOwnerId != p1NetId) return false;
+            return !currentLocalNetId.HasValue || currentLocalNetId.Value != p1NetId;
+        }
+
+        public static void GameActionPrefix(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.GameActionPlayerChoiceContext __instance,
+            out SignalChoiceNetIdGuardState __state)
+        {
+            __state = default(SignalChoiceNetIdGuardState);
+            try
+            {
+                ulong ownerId = (__instance != null && __instance.Action != null) ? __instance.Action.OwnerId : 0UL;
+                ulong p1NetId = TurnCoordinator.GetPlayer1NetId();
+                if (ShouldAlignP1NetIdForSignalChoiceEnded(
+                    ownerId,
+                    p1NetId,
+                    LocalDuoHost.IsLocalDuoHostActive,
+                    HybridRoomRoster.HasHybridRealMultiplayerBots(),
+                    ObserverMode.IsObserverOnlyActive(),
+                    LocalContext.NetId))
+                {
+                    __state.PrevNetId = LocalContext.NetId;
+                    __state.Swapped = true;
+                    LocalContext.NetId = p1NetId;
+                }
+            }
+            catch { }
+        }
+
+        public static void HookPrefix(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.HookPlayerChoiceContext __instance,
+            out SignalChoiceNetIdGuardState __state)
+        {
+            __state = default(SignalChoiceNetIdGuardState);
+            try
+            {
+                ulong ownerId = (__instance != null && __instance.OwnerId.HasValue) ? __instance.OwnerId.Value : 0UL;
+                ulong p1NetId = TurnCoordinator.GetPlayer1NetId();
+                if (ShouldAlignP1NetIdForSignalChoiceEnded(
+                    ownerId,
+                    p1NetId,
+                    LocalDuoHost.IsLocalDuoHostActive,
+                    HybridRoomRoster.HasHybridRealMultiplayerBots(),
+                    ObserverMode.IsObserverOnlyActive(),
+                    LocalContext.NetId))
+                {
+                    __state.PrevNetId = LocalContext.NetId;
+                    __state.Swapped = true;
+                    LocalContext.NetId = p1NetId;
+                }
+            }
+            catch { }
+        }
+
+        public static void Finalizer(SignalChoiceNetIdGuardState __state)
+        {
+            if (__state.Swapped)
+            {
+                LocalContext.NetId = __state.PrevNetId;
+            }
         }
     }
 

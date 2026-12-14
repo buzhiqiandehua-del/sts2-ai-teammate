@@ -12801,6 +12801,7 @@ namespace AiTeammate
                     isBundleChoice = choiceStack.IndexOf("FromChooseABundleScreen", StringComparison.OrdinalIgnoreCase) >= 0;
                     preferCombatCardChoice = !isBundleChoice && (
                         choiceStack.IndexOf("CardSelectCmd.FromHand", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        choiceStack.IndexOf("CardSelectCmd.FromCombatPile", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         choiceStack.IndexOf("Survivor.OnPlay", StringComparison.OrdinalIgnoreCase) >= 0);
                 }
                 catch { }
@@ -12828,7 +12829,7 @@ namespace AiTeammate
                             inCombatChoice = choiceCm != null && choiceCm.IsInProgress && !choiceCm.IsOverOrEnding;
                         }
                         catch { }
-                        if (TryTakeP2PendingChoice(out pending, player.NetId, preferCombatCardChoice || inCombatChoice) && pending != null)
+                        if (TryTakeP2PendingChoice(out pending, player.NetId, preferCombatCardChoice) && pending != null)
                         {
                             bool isCombatCardResult = pending.UseCardResult ||
                                 (pending.HasExactNetResult && pending.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
@@ -13277,12 +13278,18 @@ namespace AiTeammate
 
         public static int EnqueueHybridPrecomputedChoice(ulong botNetId, NetPlayerChoiceResult netRes, string source, string cardSummary)
         {
+            bool isCombatCardResult = (netRes.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+            return EnqueueHybridPrecomputedChoice(botNetId, netRes, source, cardSummary, isCombatCardResult);
+        }
+
+        public static int EnqueueHybridPrecomputedChoice(ulong botNetId, NetPlayerChoiceResult netRes, string source, string cardSummary, bool isCombatCardResult)
+        {
             try
             {
                 int token = System.Threading.Interlocked.Increment(ref _nextPrecomputedToken);
                 lock (_p2PendingChoiceLock)
                 {
-                    if (_p2PendingChoices.Count >= 16) _p2PendingChoices.RemoveAt(0);
+                    if (_p2PendingChoices.Count >= 32) _p2PendingChoices.RemoveAt(0);
                     var e = new P2PendingChoice();
                     e.Index = 0;
                     e.CardId = cardSummary ?? "exact-net-result";
@@ -13291,6 +13298,7 @@ namespace AiTeammate
                     e.ExpectedSource = source ?? "card-select";
                     e.RegisteredAtMsec = SafeNowMsec();
                     e.OwnerNetId = botNetId;
+                    e.UseCardResult = isCombatCardResult || (netRes.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
                     e.ExactNetResult = netRes;
                     e.HasExactNetResult = true;
                     e.PrecomputedToken = token;
@@ -13328,11 +13336,16 @@ namespace AiTeammate
 
         public static bool TryTakeHybridPrecomputedChoiceForTests(ulong botNetId, out NetPlayerChoiceResult netRes, out int token, out string source)
         {
+            return TryTakeHybridPrecomputedChoiceForTests(botNetId, false, out netRes, out token, out source);
+        }
+
+        public static bool TryTakeHybridPrecomputedChoiceForTests(ulong botNetId, bool preferCombatCard, out NetPlayerChoiceResult netRes, out int token, out string source)
+        {
             netRes = default(NetPlayerChoiceResult);
             token = 0;
             source = null;
             P2PendingChoice p;
-            if (TryTakeP2PendingChoice(out p, botNetId, false) && p != null && p.HasExactNetResult)
+            if (TryTakeP2PendingChoice(out p, botNetId, preferCombatCard) && p != null && p.HasExactNetResult)
             {
                 netRes = p.ExactNetResult;
                 token = p.PrecomputedToken;
@@ -13347,13 +13360,14 @@ namespace AiTeammate
         {
             try
             {
+                FlowPatches.HybridCardSelectBridge.ClearAllTokens();
                 lock (_p2PendingChoiceLock)
                 {
                     int n = _p2PendingChoices.Count;
                     _p2PendingChoices.Clear();
                     if (n > 0)
                     {
-                        GD.Print(string.Format("[AiTeammate][LocalDuo] p2-pending-choices-cleared count={0} reason={1}", n, reason ?? "unknown"));
+                        BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][LocalDuo] p2-pending-choices-cleared count={0} reason={1}", n, reason ?? "unknown"));
                     }
                 }
             }
@@ -13422,26 +13436,20 @@ namespace AiTeammate
                 long now = SafeNowMsec();
                 lock (_p2PendingChoiceLock)
                 {
-                    int fallbackIndex = -1;
                     for (int i = 0; i < _p2PendingChoices.Count; i++)
                     {
                         P2PendingChoice candidate = _p2PendingChoices[i];
                         if (candidate == null) continue;
                         if (now - candidate.RegisteredAtMsec > P2PendingChoiceMaxAgeMsec) continue;
                         if (ownerNetId != 0UL && candidate.OwnerNetId != 0UL && candidate.OwnerNetId != ownerNetId) continue;
-                        if (fallbackIndex < 0) fallbackIndex = i;
-                        if (preferCombatCard && candidate.UseCardResult)
+                        bool candidateIsCombatCard = candidate.UseCardResult ||
+                            (candidate.HasExactNetResult && candidate.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                        if (candidateIsCombatCard == preferCombatCard)
                         {
                             choice = candidate;
                             _p2PendingChoices.RemoveAt(i);
                             return true;
                         }
-                    }
-                    if (fallbackIndex >= 0)
-                    {
-                        choice = _p2PendingChoices[fallbackIndex];
-                        _p2PendingChoices.RemoveAt(fallbackIndex);
-                        return true;
                     }
                     // Drop stale entries so they cannot poison a later choice.
                     for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)

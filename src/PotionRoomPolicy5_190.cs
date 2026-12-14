@@ -61,6 +61,7 @@ namespace AiTeammate
         public bool EnemySnowballThreatNextTurn; // scaling/summon threat even if unblocked == 0 this turn
         public bool IsBossApproach;          // Directive #5.239: last 3 floors before act Boss
         public bool GroundHasPotionDrop;     // true when swapping out of a full belt keeps value
+        public bool PotionAllowsEliteSetup;  // Necrobinder summon/doom/tempo potions allowed in Elite setup turns
     }
 
     public static class PotionRoomPolicy5_190
@@ -209,6 +210,7 @@ namespace AiTeammate
                 if (preventedElite >= 8) return PotionNormalReason5_190.MassiveHpSwing;
                 if (unblockedElite >= MassiveHpSwingThreshold && (g.PotionDamage > 0 || g.PotionKillsAllRemaining))
                     return PotionNormalReason5_190.MassiveHpSwing;
+                if (g.PotionAllowsEliteSetup) return PotionNormalReason5_190.BeltFullValue;
                 return PotionNormalReason5_190.Denied;
             }
             return NormalGate(g);

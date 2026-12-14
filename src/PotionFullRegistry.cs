@@ -616,6 +616,7 @@ namespace AiTeammate
             if (bossScaling)
             {
                 if (earlyBossTurn) score += 95.0;
+                else if (c.IsBossOrElite && c.EnemyHp >= 45) score += 35.0;
                 else if (conserve) score -= 65.0;
             }
             if (e.SaveForBossOrElite && conserve && score < 90.0) score -= 25.0;

@@ -19,8 +19,6 @@ namespace AiTeammate
 {
 	public sealed class FloatingEndTurnOverlay : Control
 	{
-		private const string HotkeyAction = "aiteammate_end_turn_f9";
-
 		private static FloatingEndTurnOverlay _instance;
 
 		private Button _button;
@@ -32,8 +30,6 @@ namespace AiTeammate
 		private bool _lastCombatActive;
 
 		private bool _shownLogged;
-
-		private static bool _hotkeyRegistered;
 
 		public static void Initialize()
 		{
@@ -55,50 +51,26 @@ namespace AiTeammate
 					_instance.ZIndex = 2000;
 					_instance._button = new Button();
 					_instance._button.Name = "FloatingEndTurnButton";
-					_instance._button.Text = "结束回合  [F9]";
+					_instance._button.Text = "结束回合";
 					_instance._button.Size = new Vector2(220f, 62f);
 					_instance._button.AddThemeFontSizeOverride("font_size", 22);
-					_instance._button.TooltipText = "结束 P1 回合（F9）";
+					_instance._button.TooltipText = "结束 P1 回合";
 					_instance._button.MouseFilter = MouseFilterEnum.Stop;
 					_instance._button.Visible = false;
 					_instance._button.Pressed += _instance.OnPressed;
 					_instance.AddChild(_instance._button, false, InternalMode.Disabled);
 					_instance._hint = new Label();
-					_instance._hint.Text = "结束回合失灵时，点击右下悬浮按钮或按 F9";
+					_instance._hint.Text = "结束回合失灵时，点击右下悬浮按钮";
 					_instance._hint.AddThemeFontSizeOverride("font_size", 18);
 					_instance._hint.Visible = false;
 					_instance._hint.MouseFilter = MouseFilterEnum.Ignore;
 					_instance.AddChild(_instance._hint, false, InternalMode.Disabled);
 				}
-				RegisterHotkey();
 				GD.Print("[AiTeammate][Coord] floating-endturn-ready");
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Coord] floating-endturn initialize failed: " + ex);
-			}
-		}
-
-		private static void RegisterHotkey()
-		{
-			try
-			{
-				if (!_hotkeyRegistered)
-				{
-					if (!InputMap.HasAction("aiteammate_end_turn_f9"))
-					{
-						InputMap.AddAction("aiteammate_end_turn_f9");
-					}
-					InputEventKey inputEventKey = new InputEventKey();
-					inputEventKey.Keycode = Key.F9;
-					InputMap.ActionAddEvent("aiteammate_end_turn_f9", inputEventKey);
-					_hotkeyRegistered = true;
-					GD.Print("[AiTeammate][Coord] hotkey-registered F9=end-turn");
-				}
-			}
-			catch (Exception ex)
-			{
-				GD.PrintErr("[AiTeammate][Coord] hotkey registration failed: " + ex.Message);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] floating-endturn initialize failed: " + ex);
 			}
 		}
 
@@ -131,7 +103,7 @@ namespace AiTeammate
 					_hint.Visible = true;
 					_hint.Position = new Vector2(24f, 24f);
 				}
-				GD.Print("[AiTeammate][Coord] user-hint-shown: 结束回合失灵时点右下悬浮按钮或按 F9");
+				GD.Print("[AiTeammate][Coord] user-hint-shown: 结束回合失灵时点右下悬浮按钮");
 			}
 			if (!flag)
 			{
@@ -148,18 +120,6 @@ namespace AiTeammate
 				{
 					_shownLogged = true;
 					GD.Print("[AiTeammate][Coord] floating-endturn-shown canvas-layer=2000 mouse-filter=Stop");
-				}
-			}
-			if (Input.IsActionJustPressed("aiteammate_end_turn_f9"))
-			{
-				if (flag)
-				{
-					GD.Print("[AiTeammate][Coord] endturn-hotkey");
-					EndTurnHandlerFallbackPatch.Submit("hotkey-F9");
-				}
-				else
-				{
-					GD.Print("[AiTeammate][Coord] endturn-hotkey-ignored reason=non-p1-or-noncombat");
 				}
 			}
 		}

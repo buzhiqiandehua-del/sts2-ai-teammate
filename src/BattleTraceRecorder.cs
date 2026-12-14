@@ -3291,17 +3291,65 @@ namespace AiTeammate
                 gate.EmptyPotionSlots = CountEmptyPotionSlots(actor);
                 gate.LivingEnemies = aliveEnemyCount;
                 gate.EnemyTotalEffectiveHp = sumEnemyEffHp;
+                bool doomKillsAll = false;
                 if (gateInfo != null)
                 {
                     gate.PotionDamage = gateInfo.DamageAllEnemies && aliveEnemyCount > 1
                         ? gateInfo.Damage * aliveEnemyCount
                         : gateInfo.Damage;
                     gate.PotionBlock = Math.Max(gateInfo.Block + gateInfo.NextTurnBlock, gateInfo.TriplesCurrentBlock ? actorBlock * 2 : 0);
+                    if (gateInfo.Summon > 0 && (unblockedDamage > 0 || isBossOrElite))
+                    {
+                        gate.PotionBlock += gateInfo.Summon;
+                    }
+                    if (gateInfo.Doom > 0 && cs != null && cs.Enemies != null)
+                    {
+                        bool isPerTurnDoom = pid.Contains("POWDERED_DEMISE");
+                        int horizonDoom = isPerTurnDoom ? (gateInfo.Doom * 3) : gateInfo.Doom;
+                        Creature doomCand = target;
+                        if (doomCand == null || !doomCand.IsAlive || doomCand.CurrentHp <= 0)
+                        {
+                            int bestHp = -1;
+                            for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                            {
+                                Creature ce = cs.Enemies[ei];
+                                if (ce == null || !ce.IsAlive || ce.CurrentHp <= 0) continue;
+                                int sDmg = (sim != null && sim.SimExtraDamage.ContainsKey(ce)) ? sim.SimExtraDamage[ce] : 0;
+                                int remC = ce.CurrentHp - sDmg;
+                                if (remC > bestHp) { bestHp = remC; doomCand = ce; }
+                            }
+                        }
+                        if (doomCand != null && doomCand.IsAlive && doomCand.CurrentHp > 0)
+                        {
+                            int simDirect = (sim != null && sim.SimExtraDamage.ContainsKey(doomCand)) ? sim.SimExtraDamage[doomCand] : 0;
+                            int remDirectHp = Math.Max(0, doomCand.CurrentHp - simDirect);
+                            int curDoom = GetCreatureTotalDoom(doomCand, sim);
+                            if (remDirectHp > 0 && DoomLethal5_190.IsLethal(remDirectHp, curDoom, gateInfo.Doom))
+                            {
+                                gate.PotionDamage += remDirectHp + Math.Max(0, doomCand.Block);
+                                if (aliveEnemyCount <= 1) doomKillsAll = true;
+                            }
+                            else if (remDirectHp > 0 && (isBossOrElite || remDirectHp >= 25))
+                            {
+                                gate.PotionDamage += Math.Min(remDirectHp, horizonDoom);
+                            }
+                        }
+                    }
                     gate.PotionIsIntangible = gateInfo.GrantsIntangible || gateInfo.BufferStacks > 0;
                     gate.PotionIsMetaOnly = gateInfo.KeepForShop || gateInfo.Automatic;
+                    if (potionRoomKind == PotionRoomKind5_190.Elite && aliveEnemyCount > 0)
+                    {
+                        if (gateInfo.Summon > 0
+                            || (gateInfo.Doom > 0 && maxEnemyEffHp >= 25)
+                            || gateInfo.RandomCards >= 2
+                            || gateInfo.DrawCards >= 2)
+                        {
+                            gate.PotionAllowsEliteSetup = true;
+                        }
+                    }
                 }
                 gate.PotionIsRevive = pid.Contains("FAIRY") || pid.Contains("GHOST_IN_A_JAR");
-                gate.PotionKillsAllRemaining = gate.PotionDamage > 0 && gate.PotionDamage >= sumEnemyEffHp;
+                gate.PotionKillsAllRemaining = doomKillsAll || (gate.PotionDamage > 0 && gate.PotionDamage >= sumEnemyEffHp);
                 gate.EnemySnowballThreatNextTurn = enemySnowballThreat;
                 try
                 {
@@ -3491,7 +3539,13 @@ namespace AiTeammate
                 bool exactDoomKill = target != null
                     && DoomLethal5_190.IsLethal(target.CurrentHp, GetCreatureTotalDoom(target, sim), pinfo.Doom);
                 if (exactDoomKill) score += 210.0;
+                else if (pid.Contains("POWDERED_DEMISE") && isBossOrElite && cs.RoundNumber <= 2) score += 52.0;
                 else score += 30.0;
+            }
+            if (!isDrawPotion && (pinfo.RandomCards > 0 || pinfo.DrawCards > 0))
+            {
+                if (actorEnergy > 0 || zeroCostPlayable > 0 || isBossOrElite) score += 28.0;
+                else score -= 20.0;
             }
             if (pinfo.EnemyStrengthLoss > 0)
             {
