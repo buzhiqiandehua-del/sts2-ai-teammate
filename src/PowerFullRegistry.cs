@@ -252,6 +252,7 @@ namespace AiTeammate
             add("PaperCutsPower", LearnedValueStore.PowerSemanticRole.DamageTakenReact, "纸伤", "未格挡受伤永久失去N最大生命");
             add("RampartPower", LearnedValueStore.PowerSemanticRole.BlockAdd, "盾墙", "每回合初为炮手加N格挡");
             add("StockPower", LearnedValueStore.PowerSemanticRole.DeathHook, "库存", "阵亡后按层数再召唤N具机体");
+            add("ReattachPower", LearnedValueStore.PowerSemanticRole.DeathHook, "断节再生", "未全灭时复活回血");
             add("BattlewornDummyTimeLimitPower", LearnedValueStore.PowerSemanticRole.TurnEndCountdown, "限期傀儡", "倒数N回合后离场");
             add("HighVoltagePower", LearnedValueStore.PowerSemanticRole.TurnEndCountdown, "高压", "回合末+N力量");
 

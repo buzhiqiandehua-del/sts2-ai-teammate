@@ -1563,6 +1563,56 @@ namespace AiTeammate
 			}
 		}
 
+		private static PropertyInfo _propHandHasDraggedHolder;
+		private static PropertyInfo _propHandCurrentMode;
+		private static FieldInfo _fieldHandDraggedHolder;
+		private static FieldInfo _fieldHandPlayer;
+		private static PropertyInfo _propHandPlayer;
+		private static bool _handReflectionInit = false;
+
+		private static void EnsureHandReflectionCached(Type handType)
+		{
+			if (_handReflectionInit || handType == null) return;
+			_handReflectionInit = true;
+			_propHandHasDraggedHolder = handType.GetProperty("HasDraggedHolder", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			_propHandCurrentMode = handType.GetProperty("CurrentMode", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+			_fieldHandDraggedHolder = AccessTools.Field(handType, "_draggedHolder");
+			_fieldHandPlayer = AccessTools.Field(handType, "_player");
+			_propHandPlayer = handType.GetProperty("Player", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+		}
+
+		public static bool ShouldAllowCancelAllCardPlayOnRebind(bool isMobilePlatform, bool isHandBusy, bool handConfirmedBoundToBot)
+		{
+			if (isHandBusy) return false;
+			if (isMobilePlatform) return false;
+			if (!handConfirmedBoundToBot) return false;
+			return true;
+		}
+
+		private static bool IsHandConfirmedBoundToBot(NPlayerHand hand)
+		{
+			if (hand == null) return false;
+			try
+			{
+				EnsureHandReflectionCached(hand.GetType());
+				Player bound = null;
+				if (_fieldHandPlayer != null)
+				{
+					bound = _fieldHandPlayer.GetValue(hand) as Player;
+				}
+				if (bound == null && _propHandPlayer != null)
+				{
+					bound = _propHandPlayer.GetValue(hand, null) as Player;
+				}
+				if (bound != null && LocalSquadManager5_209.IsAiBot(bound))
+				{
+					return true;
+				}
+			}
+			catch { }
+			return false;
+		}
+
 		public static bool IsPlayer1HandBusy(NPlayerHand hand)
 		{
 			if (hand == null)
@@ -1571,6 +1621,7 @@ namespace AiTeammate
 			}
 			try
 			{
+				EnsureHandReflectionCached(hand.GetType());
 				if (hand.InCardPlay)
 				{
 					return true;
@@ -1579,14 +1630,17 @@ namespace AiTeammate
 				{
 					return true;
 				}
-				PropertyInfo property = hand.GetType().GetProperty("HasDraggedHolder", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-				if (property != null)
+				if (_propHandHasDraggedHolder != null)
 				{
-					object value = property.GetValue(hand, null);
+					object value = _propHandHasDraggedHolder.GetValue(hand, null);
 					if (value is bool && (bool)value)
 					{
 						return true;
 					}
+				}
+				if (_fieldHandDraggedHolder != null && _fieldHandDraggedHolder.GetValue(hand) != null)
+				{
+					return true;
 				}
 				if (_fieldCurrentCardPlay == null)
 				{
@@ -1632,10 +1686,9 @@ namespace AiTeammate
 						return true;
 					}
 				}
-				PropertyInfo property2 = hand.GetType().GetProperty("CurrentMode");
-				if (property2 != null)
+				if (_propHandCurrentMode != null)
 				{
-					object value3 = property2.GetValue(hand, null);
+					object value3 = _propHandCurrentMode.GetValue(hand, null);
 					if (value3 != null)
 					{
 						string text = value3.ToString();
@@ -1648,7 +1701,7 @@ namespace AiTeammate
 			}
 			catch (Exception ex)
 			{
-				GD.PrintErr("[AiTeammate][Coord] IsPlayer1HandBusy exception: " + ex.Message);
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] IsPlayer1HandBusy exception: " + ex.Message);
 			}
 			return false;
 		}
@@ -5339,7 +5392,9 @@ namespace AiTeammate
 				}
 				try
 				{
-					if (!instance2.InCardPlay)
+					bool handBusyNow = IsPlayer1HandBusy(instance2);
+					bool boundToBot = IsHandConfirmedBoundToBot(instance2);
+					if (ShouldAllowCancelAllCardPlayOnRebind(FlowCoordinator.IsMobilePlatform(), handBusyNow, boundToBot))
 					{
 						instance2.CancelAllCardPlay();
 					}
@@ -6309,6 +6364,32 @@ namespace AiTeammate
 			}
 		}
 
+		private static FieldInfo _etbStateField;
+		private static PropertyInfo _etbStateProp;
+		private static PropertyInfo _etbCanTurnBeEndedProp;
+		private static PropertyInfo _etbShowPosProp;
+		private static MethodInfo _etbSetStateMethod;
+		private static Type _etbSetStateParamType;
+		private static MethodInfo _etbAnimInMethod;
+		private static bool _etbReflectionInit = false;
+
+		private static void EnsureEndTurnButtonReflectionCached(Type btnType)
+		{
+			if (_etbReflectionInit || btnType == null) return;
+			_etbReflectionInit = true;
+			_etbStateField = AccessTools.Field(btnType, "_state");
+			_etbStateProp = AccessTools.Property(btnType, "State");
+			_etbCanTurnBeEndedProp = AccessTools.Property(btnType, "CanTurnBeEnded");
+			_etbShowPosProp = AccessTools.Property(btnType, "ShowPos");
+			_etbSetStateMethod = AccessTools.Method(btnType, "SetState");
+			if (_etbSetStateMethod != null)
+			{
+				ParameterInfo[] ps = _etbSetStateMethod.GetParameters();
+				if (ps.Length > 0) _etbSetStateParamType = ps[0].ParameterType;
+			}
+			_etbAnimInMethod = AccessTools.Method(btnType, "AnimIn");
+		}
+
 		public static void HealEndTurnButtonIfMisplaced(NEndTurnButton btn, string caller)
 		{
 			if (_isHealingEndTurnButton)
@@ -6331,9 +6412,8 @@ namespace AiTeammate
 				{
 					return;
 				}
-				FieldInfo fieldInfo = AccessTools.Field(btn.GetType(), "_state");
-				PropertyInfo propertyInfo = AccessTools.Property(btn.GetType(), "State");
-				object obj = ((fieldInfo != null) ? fieldInfo.GetValue(btn) : ((propertyInfo != null) ? propertyInfo.GetValue(btn, null) : null));
+				EnsureEndTurnButtonReflectionCached(btn.GetType());
+				object obj = ((_etbStateField != null) ? _etbStateField.GetValue(btn) : ((_etbStateProp != null) ? _etbStateProp.GetValue(btn, null) : null));
 				int num = -1;
 				try
 				{
@@ -6345,11 +6425,9 @@ namespace AiTeammate
 				catch
 				{
 				}
-				PropertyInfo propertyInfo2 = AccessTools.Property(btn.GetType(), "CanTurnBeEnded");
-				object obj3 = ((propertyInfo2 != null) ? propertyInfo2.GetValue(btn, null) : null);
+				object obj3 = ((_etbCanTurnBeEndedProp != null) ? _etbCanTurnBeEndedProp.GetValue(btn, null) : null);
 				bool flag3 = obj3 is bool && (bool)obj3;
-				PropertyInfo propertyInfo3 = AccessTools.Property(btn.GetType(), "ShowPos");
-				object obj4 = ((propertyInfo3 != null) ? propertyInfo3.GetValue(btn, null) : null);
+				object obj4 = ((_etbShowPosProp != null) ? _etbShowPosProp.GetValue(btn, null) : null);
 				Vector2 vector = ((obj4 is Vector2) ? ((Vector2)obj4) : Vector2.Zero);
 				bool flag4 = (DateTime.UtcNow - LastEndTurnAnimInUtc).TotalMilliseconds < 650.0;
 				float num2 = ((vector != Vector2.Zero) ? (btn.Position - vector).Length() : 0f);
@@ -6369,33 +6447,27 @@ namespace AiTeammate
 					modulate.A = 1f;
 					btn.Modulate = modulate;
 				}
-				if (fieldInfo != null)
+				if (_etbStateField != null)
 				{
-					fieldInfo.SetValue(btn, Enum.ToObject(fieldInfo.FieldType, 2));
+					_etbStateField.SetValue(btn, Enum.ToObject(_etbStateField.FieldType, 2));
 				}
-				MethodInfo methodInfo = AccessTools.Method(btn.GetType(), "SetState");
-				if (methodInfo != null)
+				if (_etbSetStateMethod != null && _etbSetStateParamType != null)
 				{
-					ParameterInfo[] parameters = methodInfo.GetParameters();
-					if (parameters.Length > 0)
+					if (flag3)
 					{
-						if (flag3)
+						_etbSetStateMethod.Invoke(btn, new object[1] { Enum.ToObject(_etbSetStateParamType, 0) });
+					}
+					else
+					{
+						if (_etbAnimInMethod != null)
 						{
-							methodInfo.Invoke(btn, new object[1] { Enum.ToObject(parameters[0].ParameterType, 0) });
+							_etbAnimInMethod.Invoke(btn, null);
 						}
-						else
-						{
-							MethodInfo methodInfo2 = AccessTools.Method(btn.GetType(), "AnimIn");
-							if (methodInfo2 != null)
-							{
-								methodInfo2.Invoke(btn, null);
-							}
-							methodInfo.Invoke(btn, new object[1] { Enum.ToObject(parameters[0].ParameterType, 1) });
-						}
+						_etbSetStateMethod.Invoke(btn, new object[1] { Enum.ToObject(_etbSetStateParamType, 1) });
 					}
 				}
-				string text = ((fieldInfo != null) ? (fieldInfo.GetValue(btn) ?? "unknown").ToString() : ((propertyInfo != null) ? (propertyInfo.GetValue(btn, null) ?? "unknown").ToString() : "unknown"));
-				GD.Print(string.Format("[AiTeammate][Coord] endturn-button-refresh-anim-healed caller={0} state={1} pos={2} showPos={3}", caller, text, btn.Position, vector));
+				string text = ((_etbStateField != null) ? (_etbStateField.GetValue(btn) ?? "unknown").ToString() : ((_etbStateProp != null) ? (_etbStateProp.GetValue(btn, null) ?? "unknown").ToString() : "unknown"));
+				BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] endturn-button-refresh-anim-healed caller={0} state={1} pos={2} showPos={3}", caller, text, btn.Position, vector));
 			}
 			catch (Exception ex)
 			{
@@ -9889,10 +9961,44 @@ namespace AiTeammate
 			return IsPlayer2ActionInFlight(true, null);
 		}
 
+		private static ulong _lastProcessTickFrame = ulong.MaxValue;
+		private static DateTime _lastFrontPollUtc = DateTime.MinValue;
+
+		public static bool ShouldSkipDuplicateProcessTickFrame(ulong currentFrame)
+		{
+			if (currentFrame != 0UL && currentFrame == _lastProcessTickFrame)
+			{
+				return true;
+			}
+			_lastProcessTickFrame = currentFrame;
+			return false;
+		}
+
+		public static void ResetProcessTickFrameDedupForTests()
+		{
+			_lastProcessTickFrame = ulong.MaxValue;
+			_lastFrontPollUtc = DateTime.MinValue;
+		}
+
 		public static void OnProcessTick()
 		{
 			try
 			{
+				ulong curFrame = 0UL;
+				try
+				{
+					if (BattleTraceRecorder.IsGodotInitialized())
+					{
+						curFrame = Engine.GetProcessFrames();
+					}
+				}
+				catch
+				{
+				}
+				if (ShouldSkipDuplicateProcessTickFrame(curFrame))
+				{
+					return;
+				}
 				try
 				{
 					CheckCombatEndTeardownOnly();
@@ -9900,9 +10006,20 @@ namespace AiTeammate
 				catch
 				{
 				}
+				if (P1RestorePendingForPhaseAdvance && IsInCombat() && !IsPlayPhase())
+				{
+					P1RestorePendingForPhaseAdvance = false;
+					ExecuteFixedP1UiRestore(GetCurrentCombatPhaseString(), "phase-advance");
+				}
+				DateTime utcNow = DateTime.UtcNow;
+				if ((utcNow - _lastFrontPollUtc).TotalMilliseconds < 150.0)
+				{
+					return;
+				}
+				_lastFrontPollUtc = utcNow;
 				try
 				{
-					FlowCoordinator.CheckPostCombatStallRecovery(DateTime.UtcNow);
+					FlowCoordinator.CheckPostCombatStallRecovery(utcNow);
 				}
 				catch
 				{
@@ -9919,12 +10036,6 @@ namespace AiTeammate
 					}
 					return;
 				}
-				if (P1RestorePendingForPhaseAdvance && !IsPlayPhase())
-				{
-					P1RestorePendingForPhaseAdvance = false;
-					ExecuteFixedP1UiRestore(GetCurrentCombatPhaseString(), "phase-advance");
-				}
-				DateTime utcNow = DateTime.UtcNow;
 				CombatState state = null;
 				try
 				{

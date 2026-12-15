@@ -42,7 +42,7 @@ from train_from_traces import (  # noqa: E402
 )
 import train_nnue_value as tnv  # noqa: E402
 
-VERSION = 4
+VERSION = 5
 MAX_QUERIES = 4
 MAX_KEYS = 5
 Q_NUM_DIM = 16
@@ -56,12 +56,44 @@ K_DIM = K_NUM_DIM + MONSTER_EMB_DIM  # 24
 ATTN_DIM = 24
 HEADS = 2
 HEAD_DIM = 12
-CTX_DIM = 9
-RHO_IN_DIM = ATTN_DIM * 2 + CTX_DIM  # 57
+CTX_DIM = 15
+LEGACY_CTX_DIM_V4 = 9
+RHO_IN_DIM = ATTN_DIM * 2 + CTX_DIM  # 63
+LEGACY_RHO_IN_DIM_V4 = ATTN_DIM * 2 + LEGACY_CTX_DIM_V4  # 57
 RHO_H1 = 32
 DEFAULT_ALPHA = 45.0
 SCALE = 1.0
 GAMMA = 0.92
+SCHEMA_NAME = "aiteammate_combat_cross_attn_reranker_v5"
+DEFAULT_OUT_PATH = r"F:\dev\AiTeammate\scratch\exp_v13\combat_cross_attn_weights_v5.json"
+DEFAULT_MIRROR_PATH = ""
+_REPO_ROOT = os.path.normcase(os.path.normpath(os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))))
+
+
+def is_frozen_output_path(path: str) -> bool:
+    if not path:
+        return False
+    norm = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    norm_bs = norm.replace("/", "\\").lower()
+    for root in (_REPO_ROOT, os.path.normcase(os.path.normpath(r"F:\dev\AiTeammate"))):
+        for sub in ("mod", "dist"):
+            sub_dir = os.path.normcase(os.path.normpath(os.path.join(root, sub)))
+            if norm == sub_dir or norm.startswith(sub_dir + os.sep):
+                return True
+    if "\\mods\\aiteammate" in norm_bs:
+        return True
+    return False
+
+
+def guard_frozen_output_path(path: str, allow_overwrite_frozen: bool, tag: str = "combat_cross_attn") -> None:
+    if not path or allow_overwrite_frozen:
+        return
+    if is_frozen_output_path(path):
+        print(
+            f"[{tag}] ERROR: refusing to write frozen path '{path}' without --allow-overwrite-frozen",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
 
 def f32(x: float) -> float:
@@ -115,17 +147,18 @@ def normalize_monster_id(raw_id: str) -> str:
     return s
 
 
-def analyze_trace_hand(hand_list):
-    hand = [str(c) for c in (hand_list or []) if c]
+def analyze_trace_hand(hand_list, battle_card_types=None):
+    hand = [c for c in (hand_list or []) if c]
     h_cnt = len(hand)
     atk_cnt = 0
     blk_cnt = 0
     hi_burst = 0.0
     has_deb = 0.0
     has_aoe = 0.0
-    for s in hand:
+    for c in hand:
+        s = str(c.get("id") or c.get("card") or c.get("name") or "") if isinstance(c, dict) else str(c)
         u = s.upper()
-        if "ATTACK" in u:
+        if tnv.is_attack_card(c, battle_card_types):
             atk_cnt += 1
             m = _CARD_DMG_RE.search(s)
             if m and int(m.group(1)) >= 12:
@@ -147,13 +180,13 @@ def analyze_trace_hand(hand_list):
     )
 
 
-def extract_query_num_features(p: dict, is_self: bool) -> list:
+def extract_query_num_features(p: dict, is_self: bool, battle_card_types=None) -> list:
     hp = max(0.0, float(p.get("hp", 0) or 0))
     max_hp = max(1.0, float(p.get("max_hp", 1) or 1))
     blk = max(0.0, float(p.get("block", 0) or 0))
     en = max(0.0, float(p.get("energy", 0) or 0))
     hand = p.get("hand") or []
-    h_n, a_n, b_n, hi_burst, has_deb, has_aoe = analyze_trace_hand(hand)
+    h_n, a_n, b_n, hi_burst, has_deb, has_aoe = analyze_trace_hand(hand, battle_card_types)
     ended_turn = 0.0 if is_self else (1.0 if (en <= 0.0 and len(hand) == 0) else 0.0)
     powers = p.get("powers") or []
     p_str = tnv.power_amount(powers, "strength")
@@ -227,16 +260,175 @@ def extract_key_num_features(e: dict) -> list:
     ]
 
 
-def build_samples_from_battles(trace_dir: str):
-    files = tnv.collect_dedup_battle_files(trace_dir)
+def _is_attack_card_str(card_str, battle_card_types=None) -> bool:
+    """Classify serialized hand card entries (annotated, dict, or bare 'CARD.ID+lvl') as Attack."""
+    return tnv.is_attack_card(card_str, battle_card_types)
+
+
+def _enemy_has_shared_debuff(enemies) -> bool:
+    for e in (enemies or []):
+        if not isinstance(e, dict):
+            continue
+        powers = e.get("powers") or []
+        if (
+            tnv.power_amount(powers, "vulnerable") > 0
+            or tnv.power_amount(powers, "weak") > 0
+            or tnv.power_amount(powers, "doom") > 0
+        ):
+            return True
+        for pw in powers:
+            if not isinstance(pw, dict):
+                continue
+            pid = str(pw.get("id", "")).upper()
+            try:
+                amt = float(pw.get("amount", 0) or 0)
+            except (TypeError, ValueError):
+                amt = 0.0
+            if amt > 0.0 and ("VULNERABLE" in pid or "WEAK" in pid or "DOOM" in pid):
+                return True
+    return False
+
+
+def _has_beacon_of_hope(players, bs_players_by_actor) -> bool:
+    for p in (players or []):
+        if not isinstance(p, dict):
+            continue
+        if float(p.get("hp", 0) or 0) <= 0.0:
+            continue
+        for pw in (p.get("powers") or []):
+            if not isinstance(pw, dict):
+                continue
+            pid = str(pw.get("id", "")).upper()
+            if "BEACON_OF_HOPE" in pid or "BEACONOFHOPE" in pid:
+                try:
+                    amt = float(pw.get("amount", 1) if pw.get("amount") is not None else 1)
+                except (TypeError, ValueError):
+                    amt = 1.0
+                if amt > 0.0:
+                    return True
+        act_key = p.get("actor")
+        bs_p = (bs_players_by_actor or {}).get(act_key) or {}
+        for rel_src in (p.get("relics") or [], bs_p.get("relics") or []):
+            for rel in rel_src:
+                ru = str(rel).upper()
+                if "BEACON_OF_HOPE" in ru or "BEACONOFHOPE" in ru:
+                    return True
+    return False
+
+
+def extract_coop_context_features(
+    ev: dict,
+    players: list,
+    me: dict,
+    enemies: list,
+    bs_players_by_actor: dict,
+    battle_card_types=None,
+) -> list:
+    """Extract v5 ctx[9..14] matching CombatCrossAttnReranker5_226.cs L609-759 & L1220-1225."""
+    self_actor = me.get("actor") if isinstance(me, dict) else None
+    alive_allies = [
+        p for p in (players or [])
+        if isinstance(p, dict)
+        and (p is not me and p.get("actor") != self_actor)
+        and float(p.get("hp", 0) or 0) > 0.0
+    ]
+    board_cleared = (len(enemies or []) == 0)
+
+    if "unended_allies" in ev and ev.get("unended_allies") is not None:
+        try:
+            unended_allies = max(0, int(float(ev.get("unended_allies"))))
+        except (TypeError, ValueError):
+            unended_allies = 0
+    else:
+        unended_allies = sum(1 for p in alive_allies if p.get("ended_turn") is False)
+    ctx9 = clamp01(unended_allies / 3.0)
+
+    if board_cleared or not alive_allies:
+        ally_max_net_inc = 0.0
+        ctx10 = 0.0
+        ctx11 = 0.0
+    else:
+        if "ally_max_net_incoming_dmg" in ev and ev.get("ally_max_net_incoming_dmg") is not None:
+            try:
+                ally_max_net_inc = max(0.0, float(ev.get("ally_max_net_incoming_dmg")))
+            except (TypeError, ValueError):
+                ally_max_net_inc = 0.0
+        else:
+            ally_max_net_inc = max(
+                (max(0.0, float(p.get("net_incoming_dmg", 0) or 0)) for p in alive_allies),
+                default=0.0,
+            )
+        ctx10 = clamp01(ally_max_net_inc / 40.0)
+
+        if "ally_lethal_threat_any" in ev and ev.get("ally_lethal_threat_any") is not None:
+            val = ev.get("ally_lethal_threat_any")
+            ctx11 = 1.0 if (bool(val) if isinstance(val, bool) else float(val or 0) > 0.0) else 0.0
+        else:
+            lethal = any(
+                float(p.get("net_incoming_dmg", 0) or 0) >= float(p.get("hp", 0) or 0) > 0.0
+                for p in alive_allies
+            )
+            ctx11 = 1.0 if lethal else 0.0
+
+    any_shared_debuff = (not board_cleared) and _enemy_has_shared_debuff(enemies)
+    if any_shared_debuff and unended_allies > 0:
+        unended_ally_atk_cards = 0
+        for p in alive_allies:
+            if p.get("ended_turn") is False:
+                for card_str in (p.get("hand") or []):
+                    if _is_attack_card_str(card_str, battle_card_types):
+                        unended_ally_atk_cards += 1
+        ctx12 = clamp01(0.20 * unended_ally_atk_cards + 0.10 * unended_allies)
+    else:
+        ctx12 = 0.0
+
+    if "team_block_synergy_active" in ev and ev.get("team_block_synergy_active") is not None:
+        val = ev.get("team_block_synergy_active")
+        ctx13 = 1.0 if (bool(val) if isinstance(val, bool) else float(val or 0) > 0.0) else 0.0
+    else:
+        ctx13 = 1.0 if _has_beacon_of_hope(players, bs_players_by_actor) else 0.0
+
+    if not alive_allies:
+        ctx14 = 0.0
+    else:
+        special_sum = 0.0
+        for p in alive_allies:
+            osty_hp = max(0.0, float(p.get("osty_hp", 0) or 0))
+            stars = max(0.0, float(p.get("stars", 0) or 0))
+            orbs = max(0.0, float(p.get("orb_count", 0) or 0))
+            special_sum += (osty_hp / 60.0) + (stars / 6.0) + (orbs / 6.0)
+        ctx14 = clamp01(special_sum)
+
+    return [ctx9, ctx10, ctx11, ctx12, ctx13, ctx14]
+
+
+def build_samples_from_battles(
+    trace_dir: str,
+    fixed_monster_vocab=None,
+    exit_weight: float = 0.35,
+    exit_blend: float = 0.15,
+    extra_trace_dirs=None,
+    extra_max_files: int = 0,
+    primary_weight_mult: float = 1.0,
+    seed: int = 5229,
+    stats_out: dict = None,
+):
+    file_records = tnv.select_multi_dir_battle_files(
+        trace_dir,
+        extra_dirs=extra_trace_dirs,
+        extra_max_files=extra_max_files,
+        seed=seed,
+    )
     now_ts = time.time()
     recency_ws = []
     parsed_battles = []
     monster_counts = collections.Counter()
+    seen_battle_ids = set()
+    primary_files = 0
+    extra_files = 0
+    pmult = max(0.0, float(primary_weight_mult))
 
-    for path in files:
-        recency_w = compute_recency_weight(path, now_ts=now_ts, is_human=is_human_archive_path(path))
-        recency_ws.append(recency_w)
+    for path, is_primary in file_records:
         events = []
         try:
             with open(path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -255,6 +447,18 @@ def build_samples_from_battles(trace_dir: str):
         be = next((e for e in events if isinstance(e, dict) and e.get("ev") == "battle_end"), None)
         if not bs or not be:
             continue
+        bid = str(bs.get("battle_id") or "")
+        if bid:
+            if bid in seen_battle_ids:
+                continue
+            seen_battle_ids.add(bid)
+        if is_primary:
+            primary_files += 1
+        else:
+            extra_files += 1
+
+        recency_w = compute_recency_weight(path, now_ts=now_ts, is_human=is_human_archive_path(path))
+        recency_ws.append(recency_w)
 
         result = str(be.get("result", "")).lower()
         start = {p.get("actor"): p for p in bs.get("players", []) if isinstance(p, dict)}
@@ -282,15 +486,93 @@ def build_samples_from_battles(trace_dir: str):
                     if nm and nm != "UNKNOWN":
                         monster_counts[nm] += 1
 
-        parsed_battles.append((path, events, bs, be, start, result, loss_ratio, recency_w))
+        card_types = tnv.extract_battle_card_types(events)
+        parsed_battles.append((path, is_primary, events, bs, be, start, result, loss_ratio, recency_w, card_types))
 
-    monster_vocab = ["<UNK>"] + [m for m, _ in monster_counts.most_common(MAX_MONSTER_TOP)]
+    if isinstance(stats_out, dict):
+        stats_out["primary_files"] = primary_files
+        stats_out["extra_files"] = extra_files
+
+    if fixed_monster_vocab:
+        monster_vocab = list(fixed_monster_vocab)
+    else:
+        monster_vocab = ["<UNK>"] + [m for m, _ in monster_counts.most_common(MAX_MONSTER_TOP)]
     monster_to_idx = {m: i for i, m in enumerate(monster_vocab)}
 
     train_s, val_s = [], []
     a2_w = a2_l = a3_w = a3_l = 0
-    for path, events, bs, be, start, result, loss_ratio, recency_w in parsed_battles:
+    exit_matched_total = 0
+    for path, is_primary, events, bs, be, start, result, loss_ratio, recency_w, card_types in parsed_battles:
+        battle_id = str(bs.get("battle_id") or os.path.basename(path))
         char_by_actor = {act: resolve_char_index(p.get("character", "")) for act, p in start.items()}
+
+        # Build net_id -> actor map and unique-character fallback map for beam_candidates matching.
+        net_id_to_actor = {}
+        char_to_actors = collections.defaultdict(list)
+        for act, p in start.items():
+            if not act:
+                continue
+            nid = p.get("net_id")
+            if nid is not None:
+                try:
+                    net_id_to_actor[int(nid)] = act
+                except (TypeError, ValueError):
+                    pass
+            ch_raw = str(p.get("character", "") or "").strip().upper()
+            if ch_raw:
+                char_to_actors[ch_raw].append(act)
+                if "." in ch_raw:
+                    char_to_actors[ch_raw.rsplit(".", 1)[-1]].append(act)
+
+        bc_map = {}
+        for ev in events:
+            if not isinstance(ev, dict) or ev.get("ev") != "beam_candidates":
+                continue
+            cands = ev.get("candidates")
+            if not isinstance(cands, list) or len(cands) < 2:
+                continue
+            bc_turn = max(1, int(ev.get("turn", 1) or 1))
+            bc_actor = None
+            has_net_id = ("actor_net_id" in ev and ev.get("actor_net_id") is not None)
+            if has_net_id:
+                try:
+                    bc_actor = net_id_to_actor.get(int(ev.get("actor_net_id")))
+                except (TypeError, ValueError):
+                    bc_actor = None
+            else:
+                ch_key = str(ev.get("actor_char", "") or "").strip().upper()
+                if ch_key:
+                    bare = ch_key.rsplit(".", 1)[-1] if "." in ch_key else ch_key
+                    matched_actors = char_to_actors.get(ch_key) or char_to_actors.get(bare) or []
+                    unique_actors = list(dict.fromkeys(matched_actors))
+                    if len(unique_actors) == 1:
+                        bc_actor = unique_actors[0]
+            if not bc_actor:
+                continue
+            try:
+                cand_margin = float(ev.get("margin_top1_top2", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                cand_margin = 0.0
+            try:
+                cand_nodes = int(ev.get("beam_nodes", 0) or 0)
+            except (TypeError, ValueError):
+                cand_nodes = 0
+            key = (bc_turn, bc_actor)
+            prev = bc_map.get(key)
+            if prev is None:
+                bc_map[key] = ev
+            else:
+                try:
+                    prev_margin = float(prev.get("margin_top1_top2", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    prev_margin = 0.0
+                try:
+                    prev_nodes = int(prev.get("beam_nodes", 0) or 0)
+                except (TypeError, ValueError):
+                    prev_nodes = 0
+                if (cand_margin > prev_margin) or (cand_margin == prev_margin and cand_nodes > prev_nodes):
+                    bc_map[key] = ev
+
         enemies_bs = [str(e.get("id", "")).upper() for e in bs.get("enemies", []) if isinstance(e, dict)]
         rt_bs = str(bs.get("room_type", "")).lower()
         is_boss_bs = ("boss" in rt_bs or any(e in tnv.BOSS_IDS for e in enemies_bs))
@@ -316,7 +598,7 @@ def build_samples_from_battles(trace_dir: str):
                 continue
             me = next((p for p in players if p.get("actor") == actor), players[0])
 
-            q_feats = [extract_query_num_features(me, True)]
+            q_feats = [extract_query_num_features(me, True, card_types)]
             me_char = resolve_char_index(me.get("character", "")) or char_by_actor.get(me.get("actor"), 0)
             q_chars = [me_char]
 
@@ -327,7 +609,7 @@ def build_samples_from_battles(trace_dir: str):
                 if float(p.get("hp", 0) or 0) > 0:
                     alive_players += 1
                     if len(q_feats) < MAX_QUERIES:
-                        q_feats.append(extract_query_num_features(p, False))
+                        q_feats.append(extract_query_num_features(p, False, card_types))
                         pc = resolve_char_index(p.get("character", "")) or char_by_actor.get(p.get("actor"), 0)
                         q_chars.append(pc)
 
@@ -346,6 +628,7 @@ def build_samples_from_battles(trace_dir: str):
             rt = str(ev.get("room_tier", "")).lower()
             eb = 1.0 if (rt in ("elite", "boss") or is_elite_or_boss) else 0.0
             party_size = max(2, min(4, int(ev.get("party_size") or len(players) or len(start) or 2)))
+            coop_ctx = extract_coop_context_features(ev, players, me, enemies, start, card_types)
             ctx = [
                 clamp01(len(k_feats) / 5.0),
                 clamp01(alive_players / 4.0),
@@ -356,12 +639,14 @@ def build_samples_from_battles(trace_dir: str):
                 clamp01(act / 3.0),
                 eb,
                 compute_party_size_norm(party_size),
-            ]
+            ] + coop_ctx
 
             y = clamp(base * (GAMMA ** max(0, turns - turn)), -1.0, 1.0)
             control = str(ev.get("actor_control", "")).lower()
             human = control in ("human_local", "human_remote") or is_human_archive_path(path)
             w = (2.5 if human else 1.0) * recency_w
+            if is_primary:
+                w *= pmult
             if act >= 2 or eb > 0.5:
                 w *= 1.5
             if not is_val:
@@ -376,6 +661,37 @@ def build_samples_from_battles(trace_dir: str):
                         a3_w += 1
                     else:
                         a3_l += 1
+
+            has_exit = False
+            bc = bc_map.get((turn, actor))
+            cands = bc.get("candidates") if isinstance(bc, dict) else None
+            if isinstance(cands, list) and len(cands) >= 2:
+                has_exit = True
+                exit_matched_total += 1
+                margin = max(0.0, float(bc.get("margin_top1_top2", 0.0) or 0.0))
+                budget_gate = 1.0 if int(bc.get("beam_nodes", 0) or 0) >= 64 else 0.5
+                ew = max(0.0, float(exit_weight))
+                w *= (1.0 + ew * budget_gate * min(1.0, margin / 25.0))
+
+                chosen_rank = int(bc.get("chosen_rank", 0) or 0)
+                valid_cands = [c for c in cands if isinstance(c, dict)]
+                chosen = next((c for c in valid_cands if int(c.get("rank", -1)) == chosen_rank), valid_cands[0])
+                scores = [float(c.get("final_score", 0.0) or 0.0) for c in valid_cands]
+                mean_score = sum(scores) / max(1, len(scores))
+                adv = float(chosen.get("final_score", 0.0) or 0.0) - mean_score
+                kills = int(chosen.get("kills", 0) or 0)
+                self_net_loss = max(0.0, float(chosen.get("self_net_loss", 0.0) or 0.0))
+                ally_max_net_loss = max(0.0, float(chosen.get("ally_max_net_loss", 0.0) or 0.0))
+                y_exit = clamp(
+                    math.tanh(adv / 40.0) * 0.5
+                    + (0.25 if kills > 0 else 0.0)
+                    - 0.35 * min(1.0, (self_net_loss + ally_max_net_loss) / 40.0),
+                    -1.0,
+                    1.0,
+                )
+                eb_blend = clamp(float(exit_blend), 0.0, 1.0)
+                y = clamp((1.0 - eb_blend) * y + eb_blend * y_exit, -1.0, 1.0)
+
             bucket.append({
                 "q_feats": q_feats,
                 "q_chars": q_chars,
@@ -385,11 +701,65 @@ def build_samples_from_battles(trace_dir: str):
                 "party_size": party_size,
                 "y": f32(y),
                 "w": w,
+                "has_exit": has_exit,
+                "is_primary": is_primary,
+                "battle_id": battle_id,
+                "turn": turn,
+                "actor": actor,
             })
 
-    print(f"[combat_cross_attn] {format_recency_stats(recency_ws)} monster_vocab={len(monster_vocab)}")
+    print(
+        f"[combat_cross_attn] {format_recency_stats(recency_ws)} "
+        f"monster_vocab={len(monster_vocab)} exit_matched={exit_matched_total}"
+    )
     print(f"[combat_cross_attn] boss_w (train only): act2_boss W={a2_w} L={a2_l} (2.0x/1.0x), act3_boss W={a3_w} L={a3_l} (3.0x/1.0x)")
     return train_s, val_s, monster_vocab
+
+
+def load_init_weights(path: str):
+    """Load pretrained v4 (ctx=9, rho_in=57) or v5 (ctx=15, rho_in=63) weights with zero-init expansion."""
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ver = int(data.get("combat_cross_attn_version", 0) or 0)
+    vocab = list(data.get("monster_vocab") or ["<UNK>"])
+    mv = max(1, len(vocab))
+    alpha = float(data.get("alpha", DEFAULT_ALPHA))
+    scale = float(data.get("scale", SCALE))
+
+    w_rho1_src = [float(x) for x in data["w_rho1"]]
+    if len(w_rho1_src) == RHO_H1 * LEGACY_RHO_IN_DIM_V4:
+        w_rho1 = []
+        for r in range(RHO_H1):
+            off = r * LEGACY_RHO_IN_DIM_V4
+            w_rho1.extend(w_rho1_src[off:off + LEGACY_RHO_IN_DIM_V4])
+            w_rho1.extend([0.0] * (RHO_IN_DIM - LEGACY_RHO_IN_DIM_V4))
+    elif len(w_rho1_src) == RHO_H1 * RHO_IN_DIM:
+        w_rho1 = list(w_rho1_src)
+    else:
+        raise ValueError(
+            f"Unsupported w_rho1 length {len(w_rho1_src)} in {path} "
+            f"(expected {RHO_H1 * LEGACY_RHO_IN_DIM_V4} or {RHO_H1 * RHO_IN_DIM})"
+        )
+
+    net = {
+        "w_q": [float(x) for x in data["w_q"]],
+        "b_q": [float(x) for x in data["b_q"]],
+        "w_k": [float(x) for x in data["w_k"]],
+        "b_k": [float(x) for x in data["b_k"]],
+        "w_v": [float(x) for x in data["w_v"]],
+        "b_v": [float(x) for x in data["b_v"]],
+        "w_rho1": w_rho1,
+        "b_rho1": [float(x) for x in data["b_rho1"]],
+        "w_rho2": [float(x) for x in data["w_rho2"]],
+        "b_rho2": [float(x) for x in data["b_rho2"]],
+        "w_rho2_cls": [float(x) for x in data.get("w_rho2_cls", [0.0] * (CHAR_VOCAB_SIZE * RHO_H1))],
+        "b_rho2_cls": [float(x) for x in data.get("b_rho2_cls", [0.0] * CHAR_VOCAB_SIZE)],
+        "char_emb": [float(x) for x in data["char_emb"]],
+        "monster_emb": [float(x) for x in data["monster_emb"]],
+    }
+    if len(net["monster_emb"]) != mv * MONSTER_EMB_DIM:
+        raise ValueError(f"monster_emb length {len(net['monster_emb'])} != {mv * MONSTER_EMB_DIM}")
+    return net, vocab, alpha, scale, ver
 
 
 def init_net(monster_vocab_size: int = 1, seed: int = 5229):
@@ -682,6 +1052,87 @@ def eval_samples(net, samples):
     return mse / wsum, bmse / wsum, clamp(r, -1.0, 1.0)
 
 
+def compute_val_metrics(net, val_s, all_exit_matched: int = 0) -> dict:
+    val_mse, base_mse, pearson_r = eval_samples(net, val_s)
+    preds = []
+    for s in (val_s or []):
+        p, _ = forward_sample(net, s)
+        preds.append(p)
+
+    # Pairwise ranking accuracy on pairs with |y_i - y_j| >= 0.15
+    n = len(val_s or [])
+    pw_total = 0
+    pw_ok = 0
+    if n >= 2:
+        if n <= 400:
+            for i in range(n):
+                yi = val_s[i]["y"]
+                pi = preds[i]
+                for j in range(i + 1, n):
+                    dy = yi - val_s[j]["y"]
+                    if abs(dy) < 0.15:
+                        continue
+                    pw_total += 1
+                    dp = pi - preds[j]
+                    if (dp > 0.0 and dy > 0.0) or (dp < 0.0 and dy < 0.0):
+                        pw_ok += 1
+        else:
+            rng_pw = random.Random(5308)
+            for _ in range(20000):
+                i = rng_pw.randrange(n)
+                j = rng_pw.randrange(n)
+                if i == j:
+                    continue
+                dy = val_s[i]["y"] - val_s[j]["y"]
+                if abs(dy) < 0.15:
+                    continue
+                pw_total += 1
+                dp = preds[i] - preds[j]
+                if (dp > 0.0 and dy > 0.0) or (dp < 0.0 and dy < 0.0):
+                    pw_ok += 1
+    val_pairwise_acc = (pw_ok / pw_total) if pw_total > 0 else 0.0
+
+    # Top-1 vs Top-2 accuracy grouped by battle_id
+    by_battle = collections.defaultdict(list)
+    for idx, s in enumerate(val_s or []):
+        bid = s.get("battle_id") or f"b_{idx}"
+        by_battle[bid].append((s["y"], preds[idx]))
+    t12_pairs = 0
+    t12_ok = 0
+    for bid, items in by_battle.items():
+        if len(items) < 2:
+            continue
+        items_sorted = sorted(items, key=lambda t: t[0], reverse=True)
+        top1_y, top1_p = items_sorted[0]
+        second = next((it for it in items_sorted[1:] if top1_y - it[0] >= 1e-6), None)
+        if second is None:
+            continue
+        t12_pairs += 1
+        if top1_p > second[1]:
+            t12_ok += 1
+    val_top1_top2_acc = (t12_ok / t12_pairs) if t12_pairs > 0 else 0.0
+
+    # ExIt subset metrics
+    exit_val_samples = [s for s in (val_s or []) if s.get("has_exit")]
+    if exit_val_samples:
+        exit_val_mse, _, exit_val_r = eval_samples(net, exit_val_samples)
+    else:
+        exit_val_mse, exit_val_r = 0.0, 0.0
+
+    return {
+        "val_mse": val_mse,
+        "baseline_mse": base_mse,
+        "pearson_r": pearson_r,
+        "val_pairwise_acc": val_pairwise_acc,
+        "val_top1_top2_acc": val_top1_top2_acc,
+        "val_top1_top2_pairs": t12_pairs,
+        "exit_matched_samples": int(all_exit_matched),
+        "exit_val_samples": len(exit_val_samples),
+        "exit_val_mse": exit_val_mse,
+        "exit_val_pearson_r": exit_val_r,
+    }
+
+
 # ---------------- Optional NumPy Vectorized Backend ----------------
 
 
@@ -786,8 +1237,21 @@ def forward_sample_numpy(net, sample):
     return float(out[0])
 
 
-def _train_numpy(train_s, val_s, mv: int, epochs: int, batch_size: int, lr: float, l2: float, seed: int):
-    net0 = init_net(mv, seed)
+def _train_numpy(
+    train_s,
+    val_s,
+    mv: int,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    l2: float,
+    seed: int,
+    init_weights=None,
+):
+    net0 = clone_net(init_weights) if init_weights is not None else init_net(mv, seed)
+    if epochs <= 0:
+        final_mse, base_mse, pearson_r = eval_samples(net0, val_s)
+        return net0, final_mse, base_mse, pearson_r
     np_net = _net_to_numpy(net0, mv)
     st_m = {k: np.zeros_like(v) for k, v in np_net.items()}
     st_v = {k: np.zeros_like(v) for k, v in np_net.items()}
@@ -921,23 +1385,36 @@ def build_export_payload(
     base_mse=0.0,
     pearson_r=0.0,
     train_n=0,
+    extra_metrics=None,
 ):
     rounded = {k: [exp_num(x) for x in v] for k, v in net.items()}
     vocab = list(monster_vocab or ["<UNK>"])
+    val_list = list(val_samples or [])
+    # Prioritize samples with non-zero ctx[9..14] so golden_samples exercise v5 coop dims.
+    coop_first = [s for s in val_list if any(abs(float(x)) > 1e-9 for x in s.get("ctx", [])[9:15])]
+    others = [s for s in val_list if not any(abs(float(x)) > 1e-9 for x in s.get("ctx", [])[9:15])]
+    ordered_golden = (coop_first + others)[:5]
     golden = []
-    for s in (val_samples or [])[:5]:
-        out_val, _ = forward_sample(rounded, s)
+    for s in ordered_golden:
         q_tokens, k_tokens, _, _, actor_cls = resolve_sample_tokens(rounded, s)
+        q_exp = [[exp_num(x) for x in q] for q in q_tokens]
+        k_exp = [[exp_num(x) for x in k] for k in k_tokens]
+        ctx_exp = [exp_num(x) for x in s["ctx"]]
+        out_val, _ = forward_sample(
+            rounded,
+            {"queries": q_exp, "keys": k_exp, "ctx": ctx_exp, "actor_cls": actor_cls},
+        )
         golden.append({
             "actor_cls": actor_cls,
-            "queries": [[exp_num(x) for x in q] for q in q_tokens],
-            "keys": [[exp_num(x) for x in k] for k in k_tokens],
-            "ctx": [exp_num(x) for x in s["ctx"]],
+            "queries": q_exp,
+            "keys": k_exp,
+            "ctx": ctx_exp,
             "expected": exp_num(out_val),
         })
+    em = extra_metrics or {}
     payload = {
         "combat_cross_attn_version": VERSION,
-        "schema": "aiteammate_combat_cross_attn_reranker_v4",
+        "schema": SCHEMA_NAME,
         "alpha": exp_num(alpha),
         "scale": SCALE,
         "monster_vocab": vocab,
@@ -945,10 +1422,22 @@ def build_export_payload(
             "val_mse": round(val_mse, 6),
             "baseline_mse": round(base_mse, 6),
             "pearson_r": round(pearson_r, 6),
+            "val_pairwise_acc": round(float(em.get("val_pairwise_acc", 0.0)), 6),
+            "val_top1_top2_acc": round(float(em.get("val_top1_top2_acc", 0.0)), 6),
+            "val_top1_top2_pairs": int(em.get("val_top1_top2_pairs", 0)),
+            "exit_matched_samples": int(em.get("exit_matched_samples", 0)),
+            "exit_val_samples": int(em.get("exit_val_samples", 0)),
+            "exit_val_mse": round(float(em.get("exit_val_mse", 0.0)), 6),
+            "exit_val_pearson_r": round(float(em.get("exit_val_pearson_r", 0.0)), 6),
             "monster_vocab_size": len(vocab),
             "per_class_heads": CHAR_VOCAB_SIZE,
             "train_samples": train_n,
-            "val_samples": len(val_samples or []),
+            "val_samples": len(val_list),
+            "primary_files": int(em.get("primary_files", 0)),
+            "extra_files": int(em.get("extra_files", 0)),
+            "primary_samples": int(em.get("primary_samples", train_n + len(val_list))),
+            "extra_samples": int(em.get("extra_samples", 0)),
+            "primary_weight_mult": round(float(em.get("primary_weight_mult", 1.0)), 6),
         },
         "golden_samples": golden,
     }
@@ -957,10 +1446,17 @@ def build_export_payload(
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Train #5.229 v3 Combat Cross-Attention Reranker (Per-Class Heads).")
+    ap = argparse.ArgumentParser(description="Train v5 Combat Cross-Attention Reranker (Per-Class Heads + Coop + ExIt).")
     ap.add_argument("--trace-dir", default=tnv.default_trace_dir())
-    ap.add_argument("--out", default=r"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate\combat_cross_attn_weights.json")
-    ap.add_argument("--mirror", default=r"F:\dev\AiTeammate\mod\combat_cross_attn_weights.json")
+    ap.add_argument("--extra-trace-dir", action="append", default=[])
+    ap.add_argument("--extra-max-files", type=int, default=0)
+    ap.add_argument("--primary-weight-mult", type=float, default=1.0)
+    ap.add_argument("--out", default=DEFAULT_OUT_PATH)
+    ap.add_argument("--mirror", default=DEFAULT_MIRROR_PATH)
+    ap.add_argument("--allow-overwrite-frozen", action="store_true", default=False)
+    ap.add_argument("--init-from", default="")
+    ap.add_argument("--exit-weight", type=float, default=0.35)
+    ap.add_argument("--exit-blend", type=float, default=0.15)
     ap.add_argument("--epochs", type=int, default=14)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=0.002)
@@ -968,20 +1464,68 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=5229)
     args = ap.parse_args(argv)
 
-    train_s, val_s, monster_vocab = build_samples_from_battles(args.trace_dir)
-    print(f"[combat_cross_attn] v4 samples train={len(train_s)} val={len(val_s)} monster_vocab={len(monster_vocab)} numpy={HAS_NUMPY}")
-    if len(train_s) < 20 or len(val_s) < 5:
+    # Guard frozen paths before doing any work or creating directories.
+    guard_frozen_output_path(args.out, args.allow_overwrite_frozen, "combat_cross_attn")
+    guard_frozen_output_path(args.mirror, args.allow_overwrite_frozen, "combat_cross_attn")
+
+    init_weights = None
+    fixed_vocab = None
+    export_alpha = DEFAULT_ALPHA
+    if args.init_from:
+        init_weights, fixed_vocab, init_alpha, _, init_ver = load_init_weights(args.init_from)
+        export_alpha = init_alpha
+        print(
+            f"[combat_cross_attn] warm-start init_from={args.init_from} "
+            f"(v{init_ver} -> v{VERSION}, vocab={len(fixed_vocab)})"
+        )
+
+    source_stats = {}
+    train_s, val_s, monster_vocab = build_samples_from_battles(
+        args.trace_dir,
+        fixed_monster_vocab=fixed_vocab,
+        exit_weight=args.exit_weight,
+        exit_blend=args.exit_blend,
+        extra_trace_dirs=args.extra_trace_dir,
+        extra_max_files=args.extra_max_files,
+        primary_weight_mult=args.primary_weight_mult,
+        seed=args.seed,
+        stats_out=source_stats,
+    )
+    all_exit_matched = sum(1 for s in train_s if s.get("has_exit")) + sum(1 for s in val_s if s.get("has_exit"))
+    primary_files = int(source_stats.get("primary_files", 0))
+    extra_files = int(source_stats.get("extra_files", 0))
+    primary_samples = sum(1 for s in train_s if s.get("is_primary", True)) + sum(
+        1 for s in val_s if s.get("is_primary", True)
+    )
+    extra_samples = sum(1 for s in train_s if not s.get("is_primary", True)) + sum(
+        1 for s in val_s if not s.get("is_primary", True)
+    )
+    print(
+        f"[combat_cross_attn] v{VERSION} samples train={len(train_s)} val={len(val_s)} "
+        f"monster_vocab={len(monster_vocab)} exit_matched={all_exit_matched} numpy={HAS_NUMPY}"
+    )
+    print(
+        f"[combat_cross_attn] sources primary_files={primary_files} extra_files={extra_files} "
+        f"primary_samples={primary_samples} extra_samples={extra_samples} "
+        f"primary_weight_mult={args.primary_weight_mult}"
+    )
+    if args.epochs > 0 and (len(train_s) < 20 or len(val_s) < 5):
         print("[combat_cross_attn] insufficient samples")
         return 1
-    apply_party_balance_to_samples(train_s, "combat_cross_attn")
+    if train_s:
+        apply_party_balance_to_samples(train_s, "combat_cross_attn")
 
     mv = len(monster_vocab)
-    if HAS_NUMPY:
+    if args.epochs <= 0:
+        best_net = clone_net(init_weights) if init_weights is not None else init_net(mv, args.seed)
+        final_mse, base_mse, pearson_r = eval_samples(best_net, val_s)
+    elif HAS_NUMPY:
         best_net, final_mse, base_mse, pearson_r = _train_numpy(
             train_s, val_s, mv, args.epochs, args.batch, args.lr, args.l2, args.seed,
+            init_weights=init_weights,
         )
     else:
-        net = init_net(mv, args.seed)
+        net = clone_net(init_weights) if init_weights is not None else init_net(mv, args.seed)
         st = {k: (zero_grad(mv)[k], zero_grad(mv)[k]) for k in net}
         rng = random.Random(args.seed)
         best_net = clone_net(net)
@@ -1017,21 +1561,42 @@ def main(argv=None):
     if any(math.isnan(x) or math.isinf(x) for arr in best_net.values() for x in arr):
         print("[combat_cross_attn] NaN/Inf detected; falling back to zero-head baseline")
         best_net = init_net(mv, args.seed)
-    elif final_mse >= base_mse or pearson_r <= 0.0:
+    elif args.epochs > 0 and (final_mse >= base_mse or pearson_r <= 0.0):
         print("[combat_cross_attn] quality gate failed; exporting zero-head baseline (0 regression)")
         best_net = init_net(mv, args.seed)
 
+    val_metrics = compute_val_metrics(best_net, val_s, all_exit_matched=all_exit_matched)
+    val_metrics.update({
+        "primary_files": primary_files,
+        "extra_files": extra_files,
+        "primary_samples": primary_samples,
+        "extra_samples": extra_samples,
+        "primary_weight_mult": float(args.primary_weight_mult),
+    })
+    print(
+        f"[combat_cross_attn] metrics val_mse={val_metrics['val_mse']:.6f} base={val_metrics['baseline_mse']:.6f} "
+        f"pearson_r={val_metrics['pearson_r']:.4f} pairwise_acc={val_metrics['val_pairwise_acc']:.4f} "
+        f"top1_top2_acc={val_metrics['val_top1_top2_acc']:.4f} (pairs={val_metrics['val_top1_top2_pairs']}) "
+        f"exit_matched={val_metrics['exit_matched_samples']} exit_val={val_metrics['exit_val_samples']} "
+        f"exit_val_mse={val_metrics['exit_val_mse']:.6f} exit_val_r={val_metrics['exit_val_pearson_r']:.4f}"
+    )
+
     payload = build_export_payload(
-        best_net, val_s, monster_vocab=monster_vocab, alpha=DEFAULT_ALPHA,
-        val_mse=final_mse, base_mse=base_mse, pearson_r=pearson_r, train_n=len(train_s),
+        best_net, val_s, monster_vocab=monster_vocab, alpha=export_alpha,
+        val_mse=val_metrics["val_mse"], base_mse=val_metrics["baseline_mse"],
+        pearson_r=val_metrics["pearson_r"], train_n=len(train_s),
+        extra_metrics=val_metrics,
     )
     for out_path in (args.out, args.mirror):
         if not out_path:
             continue
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        guard_frozen_output_path(out_path, args.allow_overwrite_frozen, "combat_cross_attn")
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, separators=(",", ":"))
-        print(f"[combat_cross_attn] exported v4 -> {out_path}")
+        print(f"[combat_cross_attn] exported v{VERSION} -> {out_path}")
     return 0
 
 

@@ -246,6 +246,13 @@ namespace AiTeammate
 
 		public static bool HighPerformanceCombatAi = true;
 
+		public static bool HighPerformanceCombatAiExplicitlySet = false;
+
+		public static bool IsMobilePlatform()
+		{
+			return BattleTraceRecorder.IsMobilePlatform();
+		}
+
 		public static bool DecisionXrayLog = false;
 
 		public static bool IsDecisionXrayLogEffective()
@@ -289,6 +296,10 @@ namespace AiTeammate
 				}
 			}
 			catch { }
+			if (!HeadlessClimbRuntime.IsHeadlessActive && IsMobilePlatform() && !HighPerformanceCombatAiExplicitlySet)
+			{
+				return false;
+			}
 			return HighPerformanceCombatAi;
 		}
 
@@ -12020,6 +12031,18 @@ namespace AiTeammate
 
 		public static class EndTurnButtonRefreshEnabledPostfixPatch
 		{
+			private static FieldInfo _cachedStateField;
+			private static PropertyInfo _cachedStateProp;
+			private static bool _reflectionInit = false;
+
+			private static void EnsureReflectionCached(Type btnType)
+			{
+				if (_reflectionInit || btnType == null) return;
+				_reflectionInit = true;
+				_cachedStateField = AccessTools.Field(btnType, "_state");
+				_cachedStateProp = AccessTools.Property(btnType, "State");
+			}
+
 			public static void Postfix(NEndTurnButton __instance)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
@@ -12032,9 +12055,8 @@ namespace AiTeammate
 					{
 						return;
 					}
-					FieldInfo fieldInfo = AccessTools.Field(__instance.GetType(), "_state");
-					PropertyInfo propertyInfo = AccessTools.Property(__instance.GetType(), "State");
-					object obj = ((fieldInfo != null) ? fieldInfo.GetValue(__instance) : ((propertyInfo != null) ? propertyInfo.GetValue(__instance, null) : null));
+					EnsureReflectionCached(__instance.GetType());
+					object obj = ((_cachedStateField != null) ? _cachedStateField.GetValue(__instance) : ((_cachedStateProp != null) ? _cachedStateProp.GetValue(__instance, null) : null));
 					int num = -1;
 					try
 					{
@@ -13380,6 +13402,23 @@ namespace AiTeammate
 
 		public static class InCombatCardSelectPatch
 		{
+			public static int PickSafeChooseACardFallbackIndex(IReadOnlyList<CardModel> cards)
+			{
+				if (cards == null || cards.Count == 0)
+				{
+					return -1;
+				}
+				for (int i = 0; i < cards.Count; i++)
+				{
+					CardModel c = cards[i];
+					if (c != null && !LocalDuoHost.IsCurseOrStatusOrUnplayableCard(c))
+					{
+						return i;
+					}
+				}
+				return 0;
+			}
+
 			public static bool FromChooseACardScreenPrefix(object context, IReadOnlyList<CardModel> cards, Player player, bool canSkip, ref Task<CardModel> __result)
 			{
 				try
@@ -13463,13 +13502,13 @@ namespace AiTeammate
 					}
 					if ((DateTime.UtcNow - utcNow).TotalSeconds >= 3.0 || cardModel == null)
 					{
-						GD.Print("[AiTeammate][Flow] in-combat-choice-fallback-skip");
-						int fallbackIdx = (canSkip || cards == null || cards.Count == 0) ? -1 : 0;
+						BattleTraceRecorder.SafePrint("[AiTeammate][Flow] in-combat-choice-fallback-skip");
+						int fallbackIdx = (canSkip || cards == null || cards.Count == 0) ? -1 : PickSafeChooseACardFallbackIndex(cards);
 						if (HybridCardSelectBridge.TryPassThrough(
 							player,
 							delegate { return PlayerChoiceResult.FromIndex((int?)fallbackIdx).ToNetData(); },
 							"FromChooseACardScreen",
-							fallbackIdx >= 0 ? "fallback-0" : "skip"))
+							fallbackIdx >= 0 ? ("fallback-" + fallbackIdx) : "skip"))
 						{
 							return true;
 						}
@@ -13479,7 +13518,7 @@ namespace AiTeammate
 						}
 						else
 						{
-							__result = Task.FromResult((cards != null && cards.Count > 0) ? cards[0] : null);
+							__result = Task.FromResult((cards != null && fallbackIdx >= 0 && fallbackIdx < cards.Count) ? cards[fallbackIdx] : ((cards != null && cards.Count > 0) ? cards[0] : null));
 						}
 						return false;
 					}
@@ -13979,6 +14018,11 @@ namespace AiTeammate
 				{
 					return "FromChooseACardScreen";
 				}
+				if (string.Equals(source, "FromCombatPile", StringComparison.Ordinal)
+					|| source.StartsWith("FromCombatPile:", StringComparison.Ordinal))
+				{
+					return "FromCombatPile";
+				}
 				return source;
 			}
 
@@ -14440,6 +14484,26 @@ namespace AiTeammate
 				}
 			}
 
+			public static bool ResolveGenericDeckSelectIsPositive(string promptLower)
+			{
+				string text = string.IsNullOrEmpty(promptLower) ? "" : promptLower.ToLowerInvariant();
+				if (text.Contains("upgrade") || text.Contains("duplicate") || text.Contains("copy") ||
+					text.Contains("enchant") || text.Contains("create") || text.Contains("clone") ||
+					text.Contains("obtain") || text.Contains("升级") || text.Contains("复制") ||
+					text.Contains("附魔") || text.Contains("生成") || text.Contains("创生"))
+				{
+					return true;
+				}
+				if (text.Contains("remove") || text.Contains("purge") || text.Contains("transform") ||
+					text.Contains("discard") || text.Contains("exhaust") || text.Contains("移除") ||
+					text.Contains("删除") || text.Contains("变化") || text.Contains("弃") ||
+					text.Contains("消耗"))
+				{
+					return false;
+				}
+				return true;
+			}
+
 			public static bool Prefix(Player player, object prefs, Func<CardModel, bool> filter, ref Task<IEnumerable<CardModel>> __result)
 			{
 				if (ObserverMode.IsObserverOnlyActive())
@@ -14459,30 +14523,8 @@ namespace AiTeammate
 						return true;
 					}
 					int num = ResolveRequestedSelectCount(prefs, 1);
-					string text = "";
-					try
-					{
-						if (prefs != null)
-						{
-							PropertyInfo propertyInfo2 = AccessTools.Property(prefs.GetType(), "Prompt");
-							if (propertyInfo2 != null)
-							{
-								object value = propertyInfo2.GetValue(prefs, null);
-								if (value != null)
-								{
-									text = value.ToString().ToLowerInvariant();
-								}
-							}
-						}
-					}
-					catch
-					{
-					}
-					bool flag = false;
-					if (text.Contains("upgrade") || text.Contains("duplicate") || text.Contains("copy") || text.Contains("enchant") || text.Contains("升级") || text.Contains("复制") || text.Contains("附魔"))
-					{
-						flag = true;
-					}
+					string text = LocalDuoHost.ExtractPrefsPromptText(prefs);
+					bool flag = ResolveGenericDeckSelectIsPositive(text);
 					string fingerprint = "generic:p" + player.NetId + ":" + ((player.Deck != null && player.Deck.Cards != null) ? player.Deck.Cards.Count : 0) + ":n=" + num + ":" + (flag ? "high" : "low");
 					if (!AutopilotFuse.TryBeginOffer("generic", fingerprint))
 					{
@@ -17341,11 +17383,38 @@ namespace AiTeammate
 				{
 					num = prefs.MaxSelect;
 				}
-				for (int i = 0; i < num && i < candidates.Count; i++)
+				bool isNegativeIntent = false;
+				if (methodTag == "FromHandForDiscard")
 				{
-					if (candidates[i] != null)
+					isNegativeIntent = true;
+				}
+				else if (methodTag != "FromHandForUpgrade")
+				{
+					string promptLower = LocalDuoHost.ExtractPrefsPromptText(prefs);
+					if (promptLower.Contains("discard") || promptLower.Contains("exhaust") ||
+						promptLower.Contains("transform") || promptLower.Contains("弃") ||
+						promptLower.Contains("消耗") || promptLower.Contains("变化"))
 					{
-						list.Add(candidates[i]);
+						isNegativeIntent = true;
+					}
+				}
+				if (!isNegativeIntent)
+				{
+					for (int i = 0; i < candidates.Count && list.Count < num; i++)
+					{
+						CardModel c = candidates[i];
+						if (c != null && !LocalDuoHost.IsCurseOrStatusOrUnplayableCard(c))
+						{
+							list.Add(c);
+						}
+					}
+				}
+				for (int i = 0; i < candidates.Count && list.Count < num; i++)
+				{
+					CardModel c = candidates[i];
+					if (c != null && !list.Contains(c))
+					{
+						list.Add(c);
 					}
 				}
 				return list;
@@ -17946,11 +18015,15 @@ namespace AiTeammate
 					Player player3 = FlowCoordinator.GetPlayer2();
 					bool flag = false;
 					PlayCardAction playCardAction = currentExecutingActionInstance as PlayCardAction;
-					if (TurnCoordinator.IsP2Target(num2) || (playCardAction != null && TurnCoordinator.IsPlayer2(playCardAction.Player)))
+					if (player != null && LocalSquadManager5_209.IsAiBot(player))
 					{
 						flag = true;
 					}
-					else if (cardModel != null && (TurnCoordinator.IsP2Target(num) || TurnCoordinator.IsPlayer2(cardModel.Owner)))
+					else if (TurnCoordinator.IsManagedBotNetId(num2) || TurnCoordinator.IsP2Target(num2) || (playCardAction != null && (LocalSquadManager5_209.IsAiBot(playCardAction.Player) || TurnCoordinator.IsPlayer2(playCardAction.Player))))
+					{
+						flag = true;
+					}
+					else if (cardModel != null && (TurnCoordinator.IsManagedBotNetId(num) || TurnCoordinator.IsP2Target(num) || LocalSquadManager5_209.IsAiBot(cardModel.Owner) || TurnCoordinator.IsPlayer2(cardModel.Owner)))
 					{
 						flag = true;
 					}
@@ -17960,22 +18033,36 @@ namespace AiTeammate
 					}
 					if (flag)
 					{
-						player = player3 ?? FlowCoordinator.GetPlayer2() ?? player;
-						ulong num3 = ((player != null) ? player.NetId : player2NetId);
+						if (player == null || !LocalSquadManager5_209.IsAiBot(player))
+						{
+							if (playCardAction != null && playCardAction.Player != null && LocalSquadManager5_209.IsAiBot(playCardAction.Player))
+							{
+								player = playCardAction.Player;
+							}
+							else if (cardModel != null && cardModel.Owner != null && LocalSquadManager5_209.IsAiBot(cardModel.Owner))
+							{
+								player = cardModel.Owner;
+							}
+							else
+							{
+								player = player3 ?? FlowCoordinator.GetPlayer2() ?? player;
+							}
+						}
+						ulong targetBotNetId = ((player != null) ? player.NetId : player2NetId);
 						CardPile pile = ((player != null) ? PileType.Hand.GetPile(player) : ((player3 != null) ? PileType.Hand.GetPile(player3) : null));
 						List<CardModel> list = InCombatHandDecide(context, player, default(CardSelectorPrefs), null, source, null, "FromHandForUpgrade");
 						CardModel cardModel2 = ((list != null && list.Count > 0) ? list[0] : null);
-						ulong num4 = ((cardModel2 != null && cardModel2.Owner != null) ? cardModel2.Owner.NetId : ((cardModel2 != null) ? player2NetId : 0));
-						GD.Print(string.Format("[AiTeammate][Coord] p2-upgrade-owner-check actionOwner={0} choicePlayer={1} selectedOwner={2}", num2, num3, num4));
+						ulong num4 = ((cardModel2 != null && cardModel2.Owner != null) ? cardModel2.Owner.NetId : ((cardModel2 != null) ? targetBotNetId : 0));
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-upgrade-owner-check actionOwner={0} choicePlayer={1} selectedOwner={2}", num2, targetBotNetId, num4));
 						if (cardModel2 != null)
 						{
 							bool flag2 = PileContainsCard(pile, cardModel2);
-							bool flag3 = cardModel2.Owner == null || cardModel2.Owner.NetId == player2NetId || TurnCoordinator.IsPlayer2(cardModel2.Owner);
-							bool flag4 = num2 == 0 || num2 == player2NetId || TurnCoordinator.IsP2Target(num2);
-							bool flag5 = num3 == player2NetId || TurnCoordinator.IsP2Target(num3);
+							bool flag3 = cardModel2.Owner == null || cardModel2.Owner.NetId == targetBotNetId || TurnCoordinator.IsManagedBotNetId(cardModel2.Owner.NetId) || TurnCoordinator.IsPlayer2(cardModel2.Owner);
+							bool flag4 = num2 == 0 || num2 == targetBotNetId || TurnCoordinator.IsManagedBotNetId(num2) || TurnCoordinator.IsP2Target(num2);
+							bool flag5 = targetBotNetId == player2NetId || TurnCoordinator.IsManagedBotNetId(targetBotNetId) || TurnCoordinator.IsP2Target(targetBotNetId);
 							if (!flag3 || !flag2 || !flag4 || !flag5)
 							{
-								GD.PrintErr(string.Format("[AiTeammate][Coord] p2-upgrade-owner-mismatch-blocked actionOwner={0} choicePlayer={1} selectedOwner={2} inHand={3} reason=owner-inconsistent fail-closed", num2, num3, num4, flag2));
+								BattleTraceRecorder.SafePrintErr(string.Format("[AiTeammate][Coord] p2-upgrade-owner-mismatch-blocked actionOwner={0} choicePlayer={1} selectedOwner={2} inHand={3} reason=owner-inconsistent fail-closed", num2, targetBotNetId, num4, flag2));
 								ActionQueueOwnerPatch.TryCancelAction(currentExecutingActionInstance);
 								if (HybridCardSelectBridge.TryPassThrough(
 									player,

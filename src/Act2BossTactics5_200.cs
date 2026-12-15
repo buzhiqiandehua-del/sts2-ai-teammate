@@ -260,29 +260,115 @@ namespace AiTeammate
             int killCount,
             bool boardCleared)
         {
+            return EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, null);
+        }
+
+        public static double EvaluateLiveTerminalAdjustment(
+            CombatState cs,
+            Player actor,
+            double simDamage,
+            int killCount,
+            bool boardCleared,
+            LearnedValueStore.SimCombatOverlay sim)
+        {
             if (cs == null || cs.Enemies == null) return 0.0;
             bool kd = false, ins = false, dec = false;
             int aliveSegs = 0, revSegs = 0;
+
+            int initReattachAlive = 0;
+            int postReattachAlive = 0;
+            int isolatedReattachKills = 0;
+            double isolatedReattachPenaltySum = 0.0;
+            int initMaxReattachHp = 0;
+            int maxPostReattachHp = 0;
+            int minAlivePostReattachHp = int.MaxValue;
+
             for (int i = 0; i < cs.Enemies.Count; i++)
             {
                 Creature e = cs.Enemies[i];
                 if (e == null) continue;
                 if (IsKnowledgeDemon(e)) kd = true;
                 if (IsTheInsatiable(e)) ins = true;
-                if (IsDecimillipedeSegment(e))
+                bool isDecSeg = IsDecimillipedeSegment(e);
+                bool hasReattach = LearnedValueStore.HasPowerExact(e, "REATTACH_POWER", "ReattachPower");
+                if (isDecSeg)
                 {
                     dec = true;
                     if (IsDecimillipedeReviving(e) || !e.IsAlive || e.CurrentHp <= 0) revSegs++;
                     else aliveSegs++;
                 }
+                if ((hasReattach || isDecSeg) && e.IsAlive && e.CurrentHp > 0 && !IsDecimillipedeReviving(e))
+                {
+                    initReattachAlive++;
+                    int addedSimBlk = (sim != null && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
+                    int skittishBlk = (sim != null) ? LearnedValueStore.GetSimSkittishBlock(e, sim) : 0;
+                    int rawHp = e.CurrentHp + Math.Max(0, e.Block + addedSimBlk) + skittishBlk;
+                    int extra = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                    int postHp = Math.Max(0, rawHp - extra);
+                    if (rawHp > initMaxReattachHp) initMaxReattachHp = rawHp;
+
+                    int td = (sim != null) ? LearnedValueStore.GetCreatureTotalDoom(e, sim) : 0;
+                    int tp = (sim != null) ? LearnedValueStore.EstimatePoisonDamageNextTurn(e, sim) : 0;
+                    bool postDead = (postHp <= 0) || (td + tp > 0 && postHp <= (td + tp));
+                    if (postDead)
+                    {
+                        isolatedReattachKills++;
+                        int rAmt = LearnedValueStore.GetPowerAmountExact(e, "REATTACH_POWER", "ReattachPower");
+                        if (rAmt <= 0) rAmt = 60;
+                        isolatedReattachPenaltySum += (35.0 + Math.Min(60.0, (double)rAmt) * 0.45);
+                    }
+                    else
+                    {
+                        postReattachAlive++;
+                        if (postHp > maxPostReattachHp) maxPostReattachHp = postHp;
+                        if (postHp < minAlivePostReattachHp) minAlivePostReattachHp = postHp;
+                    }
+                }
             }
-            if (!kd && !ins && !dec) return 0.0;
+            if (!kd && !ins && !dec && initReattachAlive < 2) return 0.0;
 
             int sandpit = LearnedValueStore.GetSandpitRemaining(cs, null, actor != null ? actor.Creature : null);
             int disint = (actor != null && actor.Creature != null)
                 ? LearnedValueStore.GetPowerAmountExact(actor.Creature, "DISINTEGRATION_POWER", "DisintegrationPower")
                 : 0;
-            return EvaluateAct2BossTerminalPure(kd, ins, dec, simDamage, killCount, sandpit, disint, aliveSegs, revSegs, dec && boardCleared);
+
+            bool useSimReattachBalance = (sim != null && initReattachAlive >= 2);
+            double adj = EvaluateAct2BossTerminalPure(
+                kd, ins, useSimReattachBalance ? false : dec,
+                simDamage, killCount, sandpit, disint, aliveSegs, revSegs,
+                !useSimReattachBalance && dec && boardCleared);
+
+            if (useSimReattachBalance)
+            {
+                if (postReattachAlive == 0)
+                {
+                    adj += 120.0;
+                }
+                else
+                {
+                    if (isolatedReattachKills > 0)
+                    {
+                        bool actorFacingFatal = false;
+                        try
+                        {
+                            if (actor != null && actor.Creature != null && actor.Creature.CurrentHp > 0)
+                            {
+                                int inc = LearnedValueStore.EstimateUnblockedIncoming(cs, actor);
+                                int simBlkGain = Math.Max(0, sim.SimActorBlock - Math.Max(0, actor.Creature.Block));
+                                if (inc - simBlkGain >= actor.Creature.CurrentHp) actorFacingFatal = true;
+                            }
+                        }
+                        catch { }
+                        adj -= actorFacingFatal ? (isolatedReattachPenaltySum * 0.5) : isolatedReattachPenaltySum;
+                    }
+                    adj += Math.Max(0, initMaxReattachHp - maxPostReattachHp) * 0.45;
+                    if (postReattachAlive >= 2 && minAlivePostReattachHp < int.MaxValue)
+                    {
+                        adj -= Math.Max(0, maxPostReattachHp - minAlivePostReattachHp) * 0.25;
+                    }
+                }
+            }
+            return adj;
         }
 
         public static double ScoreCardPlayAdjustment(CombatState cs, Player actor, CardModel card, Creature target)

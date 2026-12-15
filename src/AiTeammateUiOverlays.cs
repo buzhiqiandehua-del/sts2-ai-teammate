@@ -913,8 +913,9 @@ namespace AiTeammate
 		public static void ToggleHighPerformanceCombatAi(string source)
 		{
 			FlowCoordinator.HighPerformanceCombatAi = !FlowCoordinator.HighPerformanceCombatAi;
+			FlowCoordinator.HighPerformanceCombatAiExplicitlySet = true;
 			FlowCoordinator.SaveSettings(source);
-			GD.Print(string.Format("[AiTeammate][UI] perf-mode={0} source={1}", FlowCoordinator.HighPerformanceCombatAi ? "high" : "smooth", source));
+			BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] perf-mode={0} source={1}", FlowCoordinator.HighPerformanceCombatAi ? "high" : "smooth", source));
 			UpdateButtons();
 		}
 
@@ -1631,29 +1632,11 @@ namespace AiTeammate
 			}
 		}
 
+		private double _uiStatePollAccumSec = 0.25;
+
 		public override void _Process(double delta)
 		{
 			base.Visible = true;
-			try
-			{
-				SimWorkerServer.ProcessMainThreadQueue();
-			}
-			catch
-			{
-			}
-			if (!_hasUserDragged && _root != null && _panel != null)
-			{
-				Vector2 size = _root.GetViewportRect().Size;
-				if (size.X > 400f && size.Y > 300f)
-				{
-					float num = size.X - _panel.Size.X - 20f;
-					float num2 = 60f;
-					if (Math.Abs(_panel.Position.X - num) > 20f || Math.Abs(_panel.Position.Y - num2) > 20f)
-					{
-						_panel.Position = new Vector2(num, num2);
-					}
-				}
-			}
 			if (IsSearchTreeDebugEnabled() && Input.IsActionJustPressed("aiteammate_toggle_search_tree_f6"))
 			{
 				ToggleSearchTreeUi("hotkey-F6");
@@ -1682,6 +1665,25 @@ namespace AiTeammate
 					_bugReportToastRemainingSec = 0.0;
 					_btnExportBugReport.Text = "打包排障日志 [F11]";
 					_btnExportBugReport.RemoveThemeColorOverride("font_color");
+				}
+			}
+			_uiStatePollAccumSec += delta;
+			if (_uiStatePollAccumSec < 0.20)
+			{
+				return;
+			}
+			_uiStatePollAccumSec = 0.0;
+			if (!_hasUserDragged && _root != null && _panel != null)
+			{
+				Vector2 size = _root.GetViewportRect().Size;
+				if (size.X > 400f && size.Y > 300f)
+				{
+					float num = size.X - _panel.Size.X - 20f;
+					float num2 = 60f;
+					if (Math.Abs(_panel.Position.X - num) > 20f || Math.Abs(_panel.Position.Y - num2) > 20f)
+					{
+						_panel.Position = new Vector2(num, num2);
+					}
 				}
 			}
 			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
@@ -1813,10 +1815,30 @@ namespace AiTeammate
 			}
 		}
 
+		private static FieldInfo _cachedOverlayStackField;
+		private static bool _overlayStackFieldInit = false;
+		private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, MemberInfo> _memberReflectionCache =
+			new System.Collections.Concurrent.ConcurrentDictionary<string, MemberInfo>(StringComparer.Ordinal);
+		private DateTime _lastHoverCheckUtc = DateTime.MinValue;
+		private bool _lastHoverResult = false;
+
+		public static bool ShouldSkipOverlayOnCurrentPlatform()
+		{
+			return FlowCoordinator.IsMobilePlatform();
+		}
+
 		public override void _Process(double delta)
 		{
 			try
 			{
+				if (ShouldSkipOverlayOnCurrentPlatform())
+				{
+					if (_shown)
+					{
+						HidePreview("mobile-disabled");
+					}
+					return;
+				}
 				if (_panel == null)
 				{
 					return;
@@ -1830,7 +1852,7 @@ namespace AiTeammate
 					return;
 				}
 				bool flag = CanShow();
-				if (flag && IsMouseOverP2Character())
+				if (flag && IsMouseOverP2CharacterThrottled())
 				{
 					if (!_shown)
 					{
@@ -1943,8 +1965,12 @@ namespace AiTeammate
 				{
 					return false;
 				}
-				FieldInfo fieldInfo = AccessTools.Field(typeof(NOverlayStack), "_overlays");
-				IList list = ((fieldInfo != null) ? (fieldInfo.GetValue(instance) as IList) : null);
+				if (!_overlayStackFieldInit)
+				{
+					_cachedOverlayStackField = AccessTools.Field(typeof(NOverlayStack), "_overlays");
+					_overlayStackFieldInit = true;
+				}
+				IList list = ((_cachedOverlayStackField != null) ? (_cachedOverlayStackField.GetValue(instance) as IList) : null);
 				if (list == null)
 				{
 					return false;
@@ -2353,14 +2379,22 @@ namespace AiTeammate
 
 		private static object Member(object obj, string name)
 		{
-			if (obj == null)
+			if (obj == null || string.IsNullOrEmpty(name))
 			{
 				return null;
 			}
 			try
 			{
 				Type type = obj.GetType();
-				PropertyInfo property = type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				string cacheKey = (type.FullName ?? type.Name) + "|" + name;
+				MemberInfo cached;
+				if (!_memberReflectionCache.TryGetValue(cacheKey, out cached))
+				{
+					cached = (MemberInfo)type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+						?? (MemberInfo)type.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+					_memberReflectionCache[cacheKey] = cached;
+				}
+				PropertyInfo property = cached as PropertyInfo;
 				if (property != null)
 				{
 					try
@@ -2371,7 +2405,7 @@ namespace AiTeammate
 					{
 					}
 				}
-				FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+				FieldInfo field = cached as FieldInfo;
 				if (field != null)
 				{
 					try
@@ -2387,6 +2421,18 @@ namespace AiTeammate
 			{
 			}
 			return null;
+		}
+
+		private bool IsMouseOverP2CharacterThrottled()
+		{
+			DateTime utcNow = DateTime.UtcNow;
+			if ((utcNow - _lastHoverCheckUtc).TotalMilliseconds < 100.0)
+			{
+				return _lastHoverResult;
+			}
+			_lastHoverCheckUtc = utcNow;
+			_lastHoverResult = IsMouseOverP2Character();
+			return _lastHoverResult;
 		}
 
 		private bool IsMouseOverP2Character()

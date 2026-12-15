@@ -43,14 +43,46 @@ from train_from_traces import (
     is_human_archive_path,
 )
 
-VERSION = 1
-INPUT_DIM = 48
+VERSION = 2
+INPUT_DIM = 56
+LEGACY_INPUT_DIM_V1 = 48
 HIDDEN1 = 64
 HIDDEN2 = 32
-WEIGHT_COUNT = 5249
+WEIGHT_COUNT = 5761
 ALPHA = 15.0
 SCALE = 1.0
 GAMMA = 0.92
+SCHEMA_NAME = "aiteammate_nnue_value_v2"
+DEFAULT_OUT_PATH = r"F:\dev\AiTeammate\scratch\exp_v13\nnue_value_weights_v2.json"
+DEFAULT_MIRROR_PATH = ""
+_REPO_ROOT = os.path.normcase(os.path.normpath(os.path.abspath(os.path.join(_THIS_DIR, "..", ".."))))
+
+
+def is_frozen_output_path(path: str) -> bool:
+    if not path:
+        return False
+    norm = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    norm_bs = norm.replace("/", "\\").lower()
+    for root in (_REPO_ROOT, os.path.normcase(os.path.normpath(r"F:\dev\AiTeammate"))):
+        for sub in ("mod", "dist"):
+            sub_dir = os.path.normcase(os.path.normpath(os.path.join(root, sub)))
+            if norm == sub_dir or norm.startswith(sub_dir + os.sep):
+                return True
+    if "\\mods\\aiteammate" in norm_bs:
+        return True
+    return False
+
+
+def guard_frozen_output_path(path: str, allow_overwrite_frozen: bool, tag: str = "nnue") -> None:
+    if not path or allow_overwrite_frozen:
+        return
+    if is_frozen_output_path(path):
+        print(
+            f"[{tag}] ERROR: refusing to write frozen path '{path}' without --allow-overwrite-frozen",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
 
 FEATURE_NAMES = [
     "self_hp_ratio", "self_max_hp_norm", "self_block_norm", "self_energy_norm",
@@ -65,6 +97,8 @@ FEATURE_NAMES = [
     "enemy_slippery_norm", "enemy_hive_norm", "enemy_burrowed_block_norm", "enemy_skittish_any",
     "enemy_illusion_any", "enemy_asleep_any", "enemy_hard_to_kill_any",
     "turn_norm", "act_norm", "room_is_elite", "room_is_boss", "potions_held_norm", "sim_cards_played_norm",
+    "ally_max_net_incoming_norm", "ally_lethal_threat_any", "unended_allies_norm", "ally_mean_hp_ratio",
+    "ally_mean_block_norm", "shared_debuff_synergy", "team_block_synergy_active", "ally_osty_and_special_norm",
 ]
 assert len(FEATURE_NAMES) == INPUT_DIM
 
@@ -189,6 +223,174 @@ def power_amount(powers, kind: str) -> float:
     return total
 
 
+_CARD_SCORES_CACHE = None
+
+# Known STS2 / character attack card IDs (verified from SpecialCardSemantics & BattleTraces play_card)
+# used when hand[] entries contain only bare card IDs (e.g. "CARD.STRIKE_REGENT+0") without type tags.
+_KNOWN_ATTACK_CARD_IDS = frozenset({
+    "ALL_FOR_ONE", "ANGER", "ANGUISH", "ARROW_STAB", "ASHEN_STRIKE", "ASSASSINATE",
+    "ASTRAL_PULSE", "BACKSTAB", "BALL_LIGHTNING", "BARRAGE", "BASH", "BEAM_CELL",
+    "BEAT_INTO_SHAPE", "BLIGHT_STRIKE", "BLOSSOM_SHOT", "BLUDGEON", "BODY_SLAM", "BOLAS",
+    "BOMBARDMENT", "BONE_SHARDS", "BOW_SMACK", "BREAK", "BREAKTHROUGH", "BULLY", "BURY",
+    "BYRD_SWOOP", "CELESTIAL_MIGHT", "CINDER", "CLASH", "CLAW", "CLEAVE", "COLD_SNAP",
+    "COLLISION_COURSE", "COMET", "COMPILE_DRIVER", "CONFLAGRATION", "CRASH_LANDING",
+    "CRESCENT_SPEAR", "CRUSH_UNDER", "DAGGER_SPRAY", "DAGGER_THROW", "DASH", "DEATH_KNELL",
+    "DEATH_MARCH", "DEBILITATE", "DEFILE", "DEVASTATE", "DINGY_DAGGER", "DISLIKE_YOU",
+    "DISMANTLE", "DIVINE_SHOT", "DRAIN_POWER", "DRAMATIC_ENTRANCE", "DYING_STAR",
+    "ECHOING_SLASH", "EPIC_RETRIEVAL", "ERADICATE", "EXTERMINATE", "FALLING_STAR",
+    "FEAR", "FEED", "FETCH", "FIEND_FIRE", "FIGHT_ME", "FINISHER", "FISTICUFFS",
+    "FLAK_CANNON", "FLASH_OF_STEEL", "FLATTEN", "FLICK_FLACK", "FOCUSED_STRIKE",
+    "FOOLISH_SHOT", "FTL", "GAMMA_BLAST", "GANG_UP", "GIANT_ROCK", "GO_FOR_THE_EYES",
+    "GOLD_AXE", "GRAVEBLAST", "GUIDING_STAR", "GUNK_UP", "HAND_OF_GREED", "HANG",
+    "HEADBUTT", "HEAVENLY_DRILL", "HEAVY_SHOT", "HEGEMONY", "HEIRLOOM_HAMMER",
+    "HELIX_DRILL", "HEMOKINESIS", "HIGH_FIVE", "HOBBLING_SHOT", "HOWL_FROM_BEYOND",
+    "HYPERBEAM", "ICE_LANCE", "IMPERIAL_STRIKE", "IRON_WAVE", "JACKPOT", "JUSTICE",
+    "KINGLY_KICK", "KINGLY_PUNCH", "KI_HOP", "KI_WHIP", "KNOCKDOWN", "LEADING_STRIKE",
+    "LUNAR_BLAST", "MAKE_IT_SO", "MANGLE", "MAUL", "MEMENTO_MORI", "METEOR_SHOWER",
+    "METEOR_STRIKE", "MIDNIGHT", "MIGHTY_WEAPON", "MIND_BLAST", "MINION_DIVE_BOMB",
+    "MINION_STRIKE", "MISERY", "MOLTEN_FIST", "MOMENTUM_STRIKE", "MOURNING_BLOW",
+    "MURDER", "MY_SHINIES", "NEOWS_FURY", "NEUTRALIZE", "NULL", "OMNISLICE", "OUTRAGE",
+    "PACTS_END", "PECK", "PERFECTED_STRIKE", "PHOTON_CUT", "PILLAGE", "PINPOINT",
+    "POISONED_STAB", "POKE", "POMMEL_STRIKE", "POUNCE", "PRECISE_CUT", "PREDATOR",
+    "PROTECTOR", "PULL_FROM_BELOW", "PUNCH_OF_JOY", "QUICK_SHOT", "RADIATE", "RAIN_SHOT",
+    "RAMPAGE", "RATTLE", "REAP", "REAVE", "REBOUND", "REFRACT", "REND", "REPEAT_SHOT",
+    "RHYTHM_STRIKE", "RICOCHET", "RIGHT_HAND_HAND", "RIP_AND_TEAR", "ROCKET_PUNCH",
+    "SALVO", "SCEPTER_BEAM", "SCRAPE", "SCULPTING_STRIKE", "SEEKER_STRIKE",
+    "SETUP_STRIKE", "SEVEN_STARS", "SEVERANCE", "SHATTER", "SHINING_STRIKE", "SHIV",
+    "SIC_EM", "SKEWER", "SKY_SHOT", "SLICE", "SNAP", "SOLAR_STRIKE", "SORROWFUL_STRIKE",
+    "SOUL_STORM", "SOVEREIGN_BLADE", "SOW", "SPITE", "SQUASH", "SQUEEZE", "STARDUST",
+    "STEADY_CADENCE", "STOMP", "STRANGLE", "STRIKE", "STRIKE_DEFECT", "STRIKE_FOOL",
+    "STRIKE_IRONCLAD", "STRIKE_NECROBINDER", "STRIKE_REGENT", "STRIKE_SILENT",
+    "SUCKER_PUNCH", "SUNDER", "SUPERMASSIVE", "SUPPRESS", "SWEEPING_BEAM",
+    "SWEEPING_GAZE", "SWORD_BOOMERANG", "SYNTHESIS", "TAG_TEAM", "TEAR_ASUNDER",
+    "TESLA_COIL", "THE_BALL", "THE_CHARIOT", "THE_HUNT", "THE_SCYTHE", "THE_SHOT",
+    "THE_TOWER", "THRASH", "THRUMMING_HATCHET", "THUNDERCLAP", "TIMES_UP", "TRICK_SHOT",
+    "TWIN_SHOT", "TWIN_STRIKE", "ULTIMATE_STRIKE", "UNLEASH", "UNRELENTING",
+    "UPPERCUT", "UPROAR", "VEILPIERCER", "VOLLEY", "WAH_BLAST", "WAH_CHO",
+    "WAH_CHO_KI", "WAH_HAMMER", "WAH_KI", "WAH_SWEEP", "WAH_SYMPHONY", "WAH_TOUCH",
+    "WHIRLWIND", "WHISTLE", "WROUGHT_IN_WAR",
+})
+
+_NON_TYPE_MARKERS = (
+    "(SKILL", "(POWER", "(STATUS", "(CURSE",
+    ",SKILL", ",POWER", ",STATUS", ",CURSE",
+    "TYPE=SKILL", "TYPE=POWER", "TYPE=STATUS", "TYPE=CURSE",
+)
+
+
+def normalize_card_id_token(raw_card) -> str:
+    """Normalize a serialized card entry (e.g. 'CARD.BASH+1' or 'BASH(Attack,Dmg=8)') to 'BASH'."""
+    if not raw_card:
+        return ""
+    if isinstance(raw_card, dict):
+        s = str(raw_card.get("id") or raw_card.get("card") or raw_card.get("name") or "")
+    else:
+        s = str(raw_card)
+    s = s.strip()
+    if "(" in s:
+        s = s.split("(", 1)[0]
+    if "+" in s:
+        s = s.split("+", 1)[0]
+    u = s.strip().upper()
+    if u.startswith("CARD."):
+        u = u[5:]
+    return u
+
+
+def _get_card_scores_type_sets():
+    """Read-only load of mod/card_scores.json to classify pure attack vs non-attack card IDs."""
+    global _CARD_SCORES_CACHE
+    if _CARD_SCORES_CACHE is not None:
+        return _CARD_SCORES_CACHE
+    atk_ids = set()
+    non_atk_ids = set()
+    candidates = [
+        os.path.join(_REPO_ROOT, "mod", "card_scores.json"),
+        r"F:\dev\AiTeammate\mod\card_scores.json",
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            cards = data.get("cards") if isinstance(data, dict) else None
+            if isinstance(cards, dict):
+                for raw_key, entry in cards.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    nid = normalize_card_id_token(entry.get("id") or raw_key)
+                    if not nid:
+                        continue
+                    tags = {str(t).strip().lower() for t in (entry.get("tags") or []) if t}
+                    non_atk_tags = tags & {"skill", "power", "status", "curse"}
+                    if "attack" in tags and not non_atk_tags:
+                        atk_ids.add(nid)
+                    elif non_atk_tags:
+                        non_atk_ids.add(nid)
+            break
+        except Exception:
+            continue
+    _CARD_SCORES_CACHE = (frozenset(atk_ids), frozenset(non_atk_ids))
+    return _CARD_SCORES_CACHE
+
+
+def extract_battle_card_types(events) -> dict:
+    """Collect per-battle ground-truth card_type mapping from play_card trace events."""
+    types = {}
+    for ev in (events or []):
+        if not isinstance(ev, dict) or ev.get("ev") != "play_card":
+            continue
+        ct = str(ev.get("card_type") or "").strip().upper()
+        if not ct:
+            continue
+        nid = normalize_card_id_token(ev.get("card"))
+        if nid:
+            types[nid] = ct
+    return types
+
+
+def is_attack_card(card_entry, battle_card_types=None) -> bool:
+    """Determine if a serialized hand card entry is an Attack card.
+
+    Supports dict entries with type/card_type, annotated strings ('BASH(Attack,Dmg=8)'),
+    per-battle play_card types, read-only mod/card_scores.json lookup, and STS2 ID fallback.
+    """
+    if not card_entry:
+        return False
+    if isinstance(card_entry, dict):
+        ct = card_entry.get("type") or card_entry.get("card_type")
+        if ct:
+            return "ATTACK" in str(ct).upper()
+        card_str = str(card_entry.get("id") or card_entry.get("card") or card_entry.get("name") or "")
+    else:
+        card_str = str(card_entry)
+
+    u = card_str.upper()
+    if "(ATTACK" in u or ",ATTACK" in u or "TYPE=ATTACK" in u:
+        return True
+    if any(tok in u for tok in _NON_TYPE_MARKERS):
+        return False
+    if "ATTACK" in u:
+        return True
+
+    nid = normalize_card_id_token(card_str)
+    if not nid:
+        return False
+    if battle_card_types and nid in battle_card_types:
+        return battle_card_types[nid] == "ATTACK"
+    cs_atk, cs_non_atk = _get_card_scores_type_sets()
+    if nid in cs_atk:
+        return True
+    if nid in cs_non_atk:
+        return False
+    if nid in _KNOWN_ATTACK_CARD_IDS:
+        return True
+    if nid == "STRIKE" or nid.startswith("STRIKE_") or nid.endswith("_STRIKE") or nid.endswith("_SHOT"):
+        return True
+    return False
+
+
 def default_trace_dir() -> str:
     return os.environ.get(
         "AITEAMMATE_BATTLE_TRACE_DIR",
@@ -197,21 +399,47 @@ def default_trace_dir() -> str:
 
 
 def default_out() -> str:
-    return os.environ.get(
-        "AITEAMMATE_NNUE_OUT",
-        r"F:\SteamLibrary\steamapps\common\Slay the Spire 2\mods\AiTeammate\nnue_value_weights.json",
-    )
+    return os.environ.get("AITEAMMATE_NNUE_OUT", DEFAULT_OUT_PATH)
 
 
 def default_mirror() -> str:
-    return os.environ.get("AITEAMMATE_NNUE_MIRROR", r"F:\dev\AiTeammate\mod\nnue_value_weights.json")
+    return os.environ.get("AITEAMMATE_NNUE_MIRROR", DEFAULT_MIRROR_PATH)
+
+
+def _list_dir_battle_files(directory: str) -> list:
+    if not directory or not os.path.isdir(directory):
+        return []
+    files = sorted(glob.glob(os.path.join(directory, "battle-*.jsonl")))
+    if not files:
+        files = sorted(
+            p for p in glob.glob(os.path.join(directory, "*.jsonl"))
+            if not os.path.basename(p).lower().startswith("macro-")
+        )
+    return files
+
+
+def _deterministic_stratified_sample(pool: list, k: int, seed: int) -> list:
+    """Select k items deterministically across sorted pool for uniform time coverage."""
+    if k <= 0 or not pool:
+        return []
+    n = len(pool)
+    if n <= k:
+        return list(pool)
+    rng = random.Random(seed)
+    picked = []
+    for i in range(k):
+        lo = (i * n) // k
+        hi = ((i + 1) * n) // k
+        if hi <= lo:
+            hi = lo + 1
+        idx = rng.randrange(lo, min(hi, n))
+        picked.append(pool[idx])
+    return picked
 
 
 def collect_dedup_battle_files(trace_dir: str) -> list:
     archive_dir = os.path.join(trace_dir, "HumanArchive")
-    candidates = sorted(glob.glob(os.path.join(archive_dir, "battle-*.jsonl"))) + sorted(
-        glob.glob(os.path.join(trace_dir, "battle-*.jsonl"))
-    )
+    candidates = _list_dir_battle_files(archive_dir) + _list_dir_battle_files(trace_dir)
     seen = set()
     result = []
     for path in candidates:
@@ -238,12 +466,90 @@ def collect_dedup_battle_files(trace_dir: str) -> list:
     return result
 
 
-def load_battles(trace_dir: str):
+def select_multi_dir_battle_files(
+    primary_dir: str,
+    extra_dirs=None,
+    extra_max_files: int = 0,
+    seed: int = 5193,
+) -> list:
+    """Return [(path, is_primary), ...] with primary-first cross-dir dedup and fast extra sampling."""
+    primary_files = collect_dedup_battle_files(primary_dir)
+    seen_normpaths = set()
+    seen_basenames = set()
+    records = []
+    for path in primary_files:
+        seen_normpaths.add(os.path.normcase(os.path.normpath(os.path.abspath(path))))
+        seen_basenames.add(os.path.normcase(os.path.basename(path)))
+        records.append((path, True))
+
+    quota = max(0, int(extra_max_files or 0))
+    for dir_idx, edir in enumerate(extra_dirs or []):
+        if not edir or not os.path.isdir(edir):
+            continue
+        ha_raw = _list_dir_battle_files(os.path.join(edir, "HumanArchive"))
+        root_raw = _list_dir_battle_files(edir)
+
+        local_basenames = set()
+        ha_cands = []
+        for p in ha_raw:
+            np_ = os.path.normcase(os.path.normpath(os.path.abspath(p)))
+            bn_ = os.path.normcase(os.path.basename(p))
+            if np_ in seen_normpaths or bn_ in seen_basenames or bn_ in local_basenames:
+                continue
+            local_basenames.add(bn_)
+            ha_cands.append(p)
+
+        root_cands = []
+        for p in root_raw:
+            np_ = os.path.normcase(os.path.normpath(os.path.abspath(p)))
+            bn_ = os.path.normcase(os.path.basename(p))
+            if np_ in seen_normpaths or bn_ in seen_basenames or bn_ in local_basenames:
+                continue
+            local_basenames.add(bn_)
+            root_cands.append(p)
+
+        if quota > 0:
+            ha_cap = min(len(ha_cands), int(quota * 0.30))
+            picked_ha = _deterministic_stratified_sample(ha_cands, ha_cap, int(seed) + dir_idx * 101 + 17)
+            root_cap = min(len(root_cands), quota - len(picked_ha))
+            picked_root = _deterministic_stratified_sample(root_cands, root_cap, int(seed) + dir_idx * 101 + 31)
+            picked = picked_ha + picked_root
+            if len(picked) < quota and len(picked_ha) < len(ha_cands):
+                picked_set = set(picked)
+                rem_ha = [p for p in ha_cands if p not in picked_set]
+                picked.extend(
+                    _deterministic_stratified_sample(rem_ha, quota - len(picked), int(seed) + dir_idx * 101 + 53)
+                )
+        else:
+            picked = ha_cands + root_cands
+
+        for p in picked:
+            seen_normpaths.add(os.path.normcase(os.path.normpath(os.path.abspath(p))))
+            seen_basenames.add(os.path.normcase(os.path.basename(p)))
+            records.append((p, False))
+    return records
+
+
+def load_battles(
+    trace_dir: str,
+    extra_trace_dirs=None,
+    extra_max_files: int = 0,
+    seed: int = 5193,
+    stats_out: dict = None,
+):
     battles = []
-    files = collect_dedup_battle_files(trace_dir)
+    file_records = select_multi_dir_battle_files(
+        trace_dir,
+        extra_dirs=extra_trace_dirs,
+        extra_max_files=extra_max_files,
+        seed=seed,
+    )
     now_ts = time.time()
     recency_weights = []
-    for path in files:
+    seen_battle_ids = set()
+    primary_files = 0
+    extra_files = 0
+    for path, is_primary in file_records:
         events = []
         try:
             with open(path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -261,6 +567,15 @@ def load_battles(trace_dir: str):
         be = next((e for e in events if e.get("ev") == "battle_end"), None)
         if not bs or not be:
             continue
+        bid = str(bs.get("battle_id") or "")
+        if bid:
+            if bid in seen_battle_ids:
+                continue
+            seen_battle_ids.add(bid)
+        if is_primary:
+            primary_files += 1
+        else:
+            extra_files += 1
         result = str(be.get("result", "")).lower()
         start = {p.get("actor"): p for p in bs.get("players", []) if isinstance(p, dict)}
         final = {p.get("actor"): p for p in be.get("final_players", []) if isinstance(p, dict)}
@@ -293,6 +608,8 @@ def load_battles(trace_dir: str):
             "path": path,
             "events": events,
             "start": start,
+            "card_types": extract_battle_card_types(events),
+            "is_primary": is_primary,
             "result": result,
             "start_hp": start_hp,
             "start_max": start_max,
@@ -305,6 +622,9 @@ def load_battles(trace_dir: str):
             "turns": turns,
             "recency_w": recency_w,
         })
+    if isinstance(stats_out, dict):
+        stats_out["primary_files"] = primary_files
+        stats_out["extra_files"] = extra_files
     print(f"[nnue] {format_recency_stats(recency_weights)}")
     return battles
 
@@ -402,10 +722,11 @@ def extract_features(ev: dict, battle: dict) -> list:
         asleep = max(asleep, 1.0 if float(emech.get("asleep", 0) or 0) > 0 else 0.0)
         hard = max(hard, 1.0 if float(emech.get("hard_to_kill", 0) or 0) > 0 else 0.0)
 
+    battle_card_types = battle.get("card_types") if isinstance(battle, dict) else None
     if "is_lethal_available" in ev:
         lethal_available = 1.0 if float(ev.get("is_lethal_available", 0) or 0) > 0 else 0.0
     else:
-        has_attack = any("STRIKE" in str(c).upper() or "ATTACK" in str(c).upper() for c in hand)
+        has_attack = any(is_attack_card(c, battle_card_types) for c in hand)
         lethal_available = 1.0 if has_attack and min_enemy > 0 and min_enemy <= 14.0 else 0.0
 
     if "is_lethal_incoming" in ev:
@@ -481,16 +802,161 @@ def extract_features(ev: dict, battle: dict) -> list:
     f[45] = is_boss
     f[46] = potions_n / 5.0
     f[47] = cards_played / 12.0
+
+    # v2 [48..55]: multiplayer coop features matching CombatNnueEvaluator5_193.cs L542-549
+    alive_allies = [
+        p for p in players
+        if (p is not me and p.get("actor") != actor) and float(p.get("hp", 0) or 0) > 0.0
+    ]
+    board_cleared = (len(enemies) == 0)
+
+    if "unended_allies" in ev and ev.get("unended_allies") is not None:
+        try:
+            unended_allies = max(0, int(float(ev.get("unended_allies"))))
+        except (TypeError, ValueError):
+            unended_allies = 0
+    else:
+        unended_allies = sum(1 for p in alive_allies if p.get("ended_turn") is False)
+
+    if board_cleared or not alive_allies:
+        ally_max_net_inc = 0.0
+        ally_lethal = 0.0
+    else:
+        if "ally_max_net_incoming_dmg" in ev and ev.get("ally_max_net_incoming_dmg") is not None:
+            try:
+                ally_max_net_inc = max(0.0, float(ev.get("ally_max_net_incoming_dmg")))
+            except (TypeError, ValueError):
+                ally_max_net_inc = 0.0
+        else:
+            ally_max_net_inc = max(
+                (max(0.0, float(p.get("net_incoming_dmg", 0) or 0)) for p in alive_allies),
+                default=0.0,
+            )
+        if "ally_lethal_threat_any" in ev and ev.get("ally_lethal_threat_any") is not None:
+            lv = ev.get("ally_lethal_threat_any")
+            ally_lethal = 1.0 if (bool(lv) if isinstance(lv, bool) else float(lv or 0) > 0.0) else 0.0
+        else:
+            ally_lethal = 1.0 if any(
+                float(p.get("net_incoming_dmg", 0) or 0) >= float(p.get("hp", 0) or 0) > 0.0
+                for p in alive_allies
+            ) else 0.0
+
+    if not alive_allies:
+        ally_mean_hp_ratio = 0.0
+        ally_mean_block = 0.0
+        ally_special_norm = 0.0
+    else:
+        if "ally_mean_hp_ratio" in ev and ev.get("ally_mean_hp_ratio") is not None:
+            try:
+                ally_mean_hp_ratio = clamp(float(ev.get("ally_mean_hp_ratio")), 0.0, 1.0)
+            except (TypeError, ValueError):
+                ally_mean_hp_ratio = 0.0
+        else:
+            ally_mean_hp_ratio = clamp(
+                sum(float(p.get("hp", 0) or 0) / max(1.0, float(p.get("max_hp", 1) or 1)) for p in alive_allies)
+                / len(alive_allies),
+                0.0,
+                1.0,
+            )
+        if "ally_mean_block" in ev and ev.get("ally_mean_block") is not None:
+            try:
+                ally_mean_block = max(0.0, float(ev.get("ally_mean_block")))
+            except (TypeError, ValueError):
+                ally_mean_block = 0.0
+        else:
+            ally_mean_block = sum(max(0.0, float(p.get("block", 0) or 0)) for p in alive_allies) / len(alive_allies)
+
+        special_sum = 0.0
+        for p in alive_allies:
+            p_osty = max(0.0, float(p.get("osty_hp", 0) or 0))
+            p_stars = max(0.0, float(p.get("stars", 0) or 0))
+            p_orbs = max(0.0, float(p.get("orb_count", 0) or 0))
+            special_sum += (p_osty / 60.0) + (p_stars / 6.0) + (p_orbs / 6.0)
+        ally_special_norm = clamp(special_sum, 0.0, 1.0)
+
+    any_shared_debuff = (not board_cleared) and (vuln > 0.0 or weak > 0.0 or doom > 0.0)
+    if not any_shared_debuff and not board_cleared:
+        for e in enemies:
+            for pw in (e.get("powers") or []):
+                if not isinstance(pw, dict):
+                    continue
+                pid = str(pw.get("id", "")).upper()
+                try:
+                    amt = float(pw.get("amount", 0) or 0)
+                except (TypeError, ValueError):
+                    amt = 0.0
+                if amt > 0.0 and ("VULNERABLE" in pid or "WEAK" in pid or "DOOM" in pid):
+                    any_shared_debuff = True
+                    break
+            if any_shared_debuff:
+                break
+
+    if any_shared_debuff and unended_allies > 0:
+        unended_ally_atk_cards = 0
+        for p in alive_allies:
+            if p.get("ended_turn") is False:
+                for c in (p.get("hand") or []):
+                    if is_attack_card(c, battle_card_types):
+                        unended_ally_atk_cards += 1
+        shared_debuff_synergy = clamp(0.20 * unended_ally_atk_cards + 0.10 * unended_allies, 0.0, 1.0)
+    else:
+        shared_debuff_synergy = 0.0
+
+    if "team_block_synergy_active" in ev and ev.get("team_block_synergy_active") is not None:
+        tbv = ev.get("team_block_synergy_active")
+        team_block_synergy = 1.0 if (bool(tbv) if isinstance(tbv, bool) else float(tbv or 0) > 0.0) else 0.0
+    else:
+        team_block_synergy = 0.0
+        bs_start = battle.get("start") or {}
+        for p in players:
+            if float(p.get("hp", 0) or 0) <= 0.0:
+                continue
+            for pw in (p.get("powers") or []):
+                if not isinstance(pw, dict):
+                    continue
+                pid = str(pw.get("id", "")).upper()
+                if "BEACON_OF_HOPE" in pid or "BEACONOFHOPE" in pid:
+                    try:
+                        amt = float(pw.get("amount", 1) if pw.get("amount") is not None else 1)
+                    except (TypeError, ValueError):
+                        amt = 1.0
+                    if amt > 0.0:
+                        team_block_synergy = 1.0
+                        break
+            if team_block_synergy > 0.0:
+                break
+            bs_p = bs_start.get(p.get("actor")) or {}
+            for rel_src in (p.get("relics") or [], bs_p.get("relics") or []):
+                for rel in rel_src:
+                    ru = str(rel).upper()
+                    if "BEACON_OF_HOPE" in ru or "BEACONOFHOPE" in ru:
+                        team_block_synergy = 1.0
+                        break
+                if team_block_synergy > 0.0:
+                    break
+            if team_block_synergy > 0.0:
+                break
+
+    f[48] = max(0.0, ally_max_net_inc / 60.0)
+    f[49] = ally_lethal
+    f[50] = unended_allies / 3.0
+    f[51] = ally_mean_hp_ratio
+    f[52] = ally_mean_block / 60.0
+    f[53] = shared_debuff_synergy
+    f[54] = team_block_synergy
+    f[55] = ally_special_norm
     return [f32(x) for x in f]
 
 
-def build_samples(battles):
+def build_samples(battles, primary_weight_mult: float = 1.0):
     samples = []
+    pmult = max(0.0, float(primary_weight_mult))
     for b in battles:
         if b["result"] == "win":
             base = max(0.15, 1.0 - 0.85 * b["loss_ratio"])
         else:
             base = -1.0
+        is_primary = bool(b.get("is_primary", True))
         has_turn_end = any(ev.get("ev") == "turn_end_state" for ev in b["events"])
         target_ev = "turn_end_state" if has_turn_end else "turn_start"
         for ev in b["events"]:
@@ -504,6 +970,8 @@ def build_samples(battles):
             if b["act"] >= 2 or b["is_boss"]:
                 weight *= 1.5
             weight *= b.get("recency_w", 1.0)
+            if is_primary:
+                weight *= pmult
             players = [p for p in (ev.get("players") or []) if isinstance(p, dict)]
             ps = int(ev.get("party_size") or len(players) or len(b.get("start") or {}) or 2)
             samples.append({
@@ -514,6 +982,7 @@ def build_samples(battles):
                 "boss_act": b.get("boss_act", 0),
                 "party_size": max(2, min(4, ps)),
                 "human": human,
+                "is_primary": is_primary,
                 "result": b["result"],
                 "battle": b["path"],
             })
@@ -700,8 +1169,8 @@ def forward_numpy_batch(net, Z):
     return out, h1, h2
 
 
-def _train_numpy(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2: float):
-    net = init_net(seed)
+def _train_numpy(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2: float, init_weights=None):
+    net = clone_net(init_weights) if init_weights is not None else init_net(seed)
     W1 = np.asarray(net["w1"], dtype=np.float64)
     B1 = np.asarray(net["b1"], dtype=np.float64)
     W2 = np.asarray(net["w2"], dtype=np.float64)
@@ -733,12 +1202,14 @@ def _train_numpy(train_set, val_set, seed: int, epochs: int, batch: int, lr: flo
             "w3": W3.tolist(), "b3": [float(B3)],
         }
 
+    best = snap()
+    best_mse = eval_np()
+    if epochs <= 0:
+        return best, best_mse
+
     m = {k: np.zeros_like(v) for k, v in (("W1", W1), ("B1", B1), ("W2", W2), ("B2", B2), ("W3", W3))}
     v = {k: np.zeros_like(val) for k, val in (("W1", W1), ("B1", B1), ("W2", W2), ("B2", B2), ("W3", W3))}
     m_B3, v_B3 = 0.0, 0.0
-
-    best = snap()
-    best_mse = eval_np()
     patience = 0
     rng = np.random.default_rng(seed + 1)
     bs = max(batch, 256)
@@ -822,11 +1293,14 @@ def _apply_train_boss_weights(train_set):
     return out
 
 
-def train(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2: float):
+def train(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2: float, init_weights=None):
     train_set = _apply_train_boss_weights(train_set)
+    if epochs <= 0:
+        net = clone_net(init_weights) if init_weights is not None else init_net(seed)
+        return net, weighted_mse(net, val_set)
     if HAS_NUMPY and train_set and val_set:
-        return _train_numpy(train_set, val_set, seed, epochs, batch, lr, l2)
-    net = init_net(seed)
+        return _train_numpy(train_set, val_set, seed, epochs, batch, lr, l2, init_weights=init_weights)
+    net = clone_net(init_weights) if init_weights is not None else init_net(seed)
     state = adam_state(net)
     best = clone_net(net)
     best_mse = weighted_mse(net, val_set)
@@ -908,11 +1382,58 @@ def net_from_flat(flat):
     }
 
 
+def load_init_weights(path: str):
+    """Load pretrained v1 (48-dim) or v2 (56-dim) NNUE weights with zero-init expansion for w1[:, 48:56]."""
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ver = int(data.get("nnue_version", 1) or 1)
+    mean_src = [float(x) for x in data["mean"]]
+    std_src = [float(x) for x in data["std"]]
+    if len(mean_src) == LEGACY_INPUT_DIM_V1 and len(std_src) == LEGACY_INPUT_DIM_V1:
+        src_dim = LEGACY_INPUT_DIM_V1
+    elif len(mean_src) == INPUT_DIM and len(std_src) == INPUT_DIM:
+        src_dim = INPUT_DIM
+    else:
+        raise ValueError(
+            f"Unsupported mean/std length ({len(mean_src)}, {len(std_src)}) in {path} "
+            f"(expected {LEGACY_INPUT_DIM_V1} or {INPUT_DIM})"
+        )
+
+    w1_src = [float(x) for x in data["w1"]]
+    if len(w1_src) != HIDDEN1 * src_dim:
+        raise ValueError(f"w1 length {len(w1_src)} != {HIDDEN1 * src_dim}")
+    w1 = []
+    pad_len = INPUT_DIM - src_dim
+    for o in range(HIDDEN1):
+        row = list(w1_src[o * src_dim:(o + 1) * src_dim])
+        if pad_len > 0:
+            row.extend([0.0] * pad_len)
+        w1.append(row)
+
+    w2_src = [float(x) for x in data["w2"]]
+    net = {
+        "w1": w1,
+        "b1": [float(x) for x in data["b1"]],
+        "w2": [w2_src[o * HIDDEN1:(o + 1) * HIDDEN1] for o in range(HIDDEN2)],
+        "b2": [float(x) for x in data["b2"]],
+        "w3": [float(x) for x in data["w3"]],
+        "b3": [float(x) for x in data["b3"]],
+    }
+    alpha = float(data.get("alpha", ALPHA))
+    scale = float(data.get("scale", SCALE))
+    return net, mean_src, std_src, alpha, scale, ver, src_dim
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Train the #5.193 NNUE-style terminal residual.")
+    ap = argparse.ArgumentParser(description="Train the v2 (56-dim) NNUE-style terminal residual.")
     ap.add_argument("--trace-dir", default=default_trace_dir())
+    ap.add_argument("--extra-trace-dir", action="append", default=[])
+    ap.add_argument("--extra-max-files", type=int, default=0)
+    ap.add_argument("--primary-weight-mult", type=float, default=1.0)
     ap.add_argument("--out", default=default_out())
     ap.add_argument("--mirror", default=default_mirror())
+    ap.add_argument("--allow-overwrite-frozen", action="store_true", default=False)
+    ap.add_argument("--init-from", default="")
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=0.008)
@@ -920,33 +1441,91 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=5193)
     args = ap.parse_args(argv)
 
-    battles = load_battles(args.trace_dir)
-    if len(battles) < 4:
+    # Guard frozen paths before doing any work or creating directories.
+    guard_frozen_output_path(args.out, args.allow_overwrite_frozen, "nnue")
+    guard_frozen_output_path(args.mirror, args.allow_overwrite_frozen, "nnue")
+
+    init_weights = None
+    init_mean = None
+    init_std = None
+    init_src_dim = 0
+    export_alpha = ALPHA
+    export_scale = SCALE
+    if args.init_from:
+        init_weights, init_mean, init_std, export_alpha, export_scale, init_ver, init_src_dim = load_init_weights(
+            args.init_from
+        )
+        print(
+            f"[nnue] warm-start init_from={args.init_from} "
+            f"(v{init_ver} dim={init_src_dim} -> v{VERSION} dim={INPUT_DIM})"
+        )
+
+    source_stats = {}
+    battles = load_battles(
+        args.trace_dir,
+        extra_trace_dirs=args.extra_trace_dir,
+        extra_max_files=args.extra_max_files,
+        seed=args.seed,
+        stats_out=source_stats,
+    )
+    if len(battles) < 4 and not (args.epochs <= 0 and init_weights is not None and len(battles) >= 2):
         raise SystemExit(f"[nnue] not enough battles: {len(battles)} in {args.trace_dir}")
     rnd = random.Random(args.seed)
     rnd.shuffle(battles)
     cut = max(1, int(len(battles) * 0.8))
+    if cut >= len(battles):
+        cut = max(1, len(battles) - 1)
     train_b, val_b = battles[:cut], battles[cut:]
-    train_raw = build_samples(train_b)
-    val_raw = build_samples(val_b)
+    train_raw = build_samples(train_b, primary_weight_mult=args.primary_weight_mult)
+    val_raw = build_samples(val_b, primary_weight_mult=args.primary_weight_mult)
     if not train_raw or not val_raw:
         raise SystemExit("[nnue] empty train/validation sample set")
+    primary_files = int(source_stats.get("primary_files", sum(1 for b in battles if b.get("is_primary", True))))
+    extra_files = int(source_stats.get("extra_files", sum(1 for b in battles if not b.get("is_primary", True))))
+    primary_samples = sum(1 for s in train_raw if s.get("is_primary", True)) + sum(
+        1 for s in val_raw if s.get("is_primary", True)
+    )
+    extra_samples = sum(1 for s in train_raw if not s.get("is_primary", True)) + sum(
+        1 for s in val_raw if not s.get("is_primary", True)
+    )
+    print(
+        f"[nnue] sources primary_files={primary_files} extra_files={extra_files} "
+        f"primary_samples={primary_samples} extra_samples={extra_samples} "
+        f"primary_weight_mult={args.primary_weight_mult}"
+    )
     apply_party_balance_to_samples(train_raw, "nnue")
 
-    mean = [0.0] * INPUT_DIM
-    for s in train_raw:
+    if init_weights is not None and init_src_dim == LEGACY_INPUT_DIM_V1:
+        # Preserve pretrained v1 mean/std on [0..47] to prevent activation drift.
+        mean = [exp_num(v) for v in init_mean] + [0.0] * (INPUT_DIM - LEGACY_INPUT_DIM_V1)
+        std = [exp_num(v if v > 1e-4 else 1.0) for v in init_std] + [1.0] * (INPUT_DIM - LEGACY_INPUT_DIM_V1)
+        if args.epochs > 0:
+            for i in range(LEGACY_INPUT_DIM_V1, INPUT_DIM):
+                mi = sum(s["x"][i] for s in train_raw) / len(train_raw)
+                mean[i] = exp_num(mi)
+                var = sum((s["x"][i] - mean[i]) ** 2 for s in train_raw) / len(train_raw)
+                std[i] = exp_num(max(0.05, math.sqrt(var)))
+    elif init_weights is not None and init_src_dim == INPUT_DIM:
+        mean = [exp_num(v) for v in init_mean]
+        std = [exp_num(v if v > 1e-4 else 1.0) for v in init_std]
+    else:
+        mean = [0.0] * INPUT_DIM
+        for s in train_raw:
+            for i in range(INPUT_DIM):
+                mean[i] += s["x"][i]
+        mean = [exp_num(v / len(train_raw)) for v in mean]
+        std = []
         for i in range(INPUT_DIM):
-            mean[i] += s["x"][i]
-    mean = [exp_num(v / len(train_raw)) for v in mean]
-    std = []
-    for i in range(INPUT_DIM):
-        var = sum((s["x"][i] - mean[i]) ** 2 for s in train_raw) / len(train_raw)
-        std.append(exp_num(max(0.05, math.sqrt(var))))
+            var = sum((s["x"][i] - mean[i]) ** 2 for s in train_raw) / len(train_raw)
+            std.append(exp_num(max(0.05, math.sqrt(var))))
+
     normalize(train_raw, mean, std)
     normalize(val_raw, mean, std)
 
-    net, val_mse = train(train_raw, val_raw, args.seed, args.epochs,
-                         args.batch_size, args.lr, args.l2)
+    net, val_mse = train(
+        train_raw, val_raw, args.seed, args.epochs,
+        args.batch_size, args.lr, args.l2, init_weights=init_weights,
+    )
     flat = flatten(net)
     check_net = net_from_flat(flat)
 
@@ -974,25 +1553,29 @@ def main(argv=None):
           f"dead_features={len(dead)} finite={finite}")
     if not finite:
         raise SystemExit("[nnue] quality gate failed: non-finite parameters")
-    if val_mse >= baseline:
-        raise SystemExit("[nnue] quality gate failed: val_mse >= constant-mean baseline")
-    if corr <= 0.0:
-        raise SystemExit("[nnue] quality gate failed: non-positive Pearson r")
-    if sep <= 0.0:
-        raise SystemExit("[nnue] quality gate failed: human wins are not separated from losses")
+    if args.epochs > 0:
+        if val_mse >= baseline:
+            raise SystemExit("[nnue] quality gate failed: val_mse >= constant-mean baseline")
+        if corr <= 0.0:
+            raise SystemExit("[nnue] quality gate failed: non-positive Pearson r")
+        if human_win and losses and sep <= 0.0:
+            raise SystemExit("[nnue] quality gate failed: human wins are not separated from losses")
 
+    coop_first = [s for s in val_raw if any(abs(float(x)) > 1e-9 for x in s["x"][48:56])]
+    others = [s for s in val_raw if not any(abs(float(x)) > 1e-9 for x in s["x"][48:56])]
+    ordered_golden = (coop_first + others)[:5]
     golden = []
-    for idx in range(min(5, len(val_raw))):
-        s = val_raw[idx]
-        out, _, _, _, _ = forward(check_net, s["z"])
-        golden.append({"input": [exp_num(v) for v in s["z"]], "output": exp_num(out)})
+    for s in ordered_golden:
+        z_exp = [exp_num(v) for v in s["z"]]
+        out, _, _, _, _ = forward(check_net, z_exp)
+        golden.append({"input": z_exp, "output": exp_num(out)})
 
     payload = {
         # NOTE: the game's mod loader treats any top-level JSON with a numeric
         # "version" field as a manifest attempt. Use nnue_version instead so the
         # weight file is skipped cleanly like learned_values.json (zero new errors).
         "nnue_version": VERSION,
-        "schema": "aiteammate_nnue_value",
+        "schema": SCHEMA_NAME,
         "feature_names": FEATURE_NAMES,
         "mean": mean,
         "std": std,
@@ -1002,8 +1585,8 @@ def main(argv=None):
         "b2": flat["b2"],
         "w3": flat["w3"],
         "b3": flat["b3"],
-        "alpha": ALPHA,
-        "scale": SCALE,
+        "alpha": exp_num(export_alpha),
+        "scale": exp_num(export_scale),
         "golden_samples": golden,
         "metrics": {
             "val_mse": round(val_mse, 8),
@@ -1018,17 +1601,25 @@ def main(argv=None):
             "val_battles": len(val_b),
             "train_samples": len(train_raw),
             "val_samples": len(val_raw),
+            "primary_files": primary_files,
+            "extra_files": extra_files,
+            "primary_samples": primary_samples,
+            "extra_samples": extra_samples,
+            "primary_weight_mult": round(float(args.primary_weight_mult), 6),
         },
     }
     assert len(flat["w1"]) + len(flat["b1"]) + len(flat["w2"]) + len(flat["b2"]) + \
            len(flat["w3"]) + len(flat["b3"]) == WEIGHT_COUNT
     for path in (args.out, args.mirror):
-        d = os.path.dirname(path)
+        if not path:
+            continue
+        guard_frozen_output_path(path, args.allow_overwrite_frozen, "nnue")
+        d = os.path.dirname(os.path.abspath(path))
         if d:
             os.makedirs(d, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, separators=(",", ":"), allow_nan=False)
-        print(f"[nnue] exported {path}")
+        print(f"[nnue] exported v{VERSION} -> {path}")
     return 0
 
 

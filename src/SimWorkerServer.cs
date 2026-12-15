@@ -34,6 +34,7 @@ namespace AiTeammate
         }
 
         public static bool Enabled = true;
+        public static bool ExplicitlyEnabledByConfigOrEnv = false;
         public static int Port = 18765;
 
         /// <summary>
@@ -69,11 +70,44 @@ namespace AiTeammate
             }
         }
 
-        public static void StartIfConfigured()
+        public static bool ShouldStartOnCurrentPlatform()
         {
             if (!Enabled)
             {
-                Log("[AiTeammate][SimWorker] disabled by settings (simWorkerEnabled=false).");
+                return false;
+            }
+            if (HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                return true;
+            }
+            if (BattleTraceRecorder.IsMobilePlatform())
+            {
+                if (ExplicitlyEnabledByConfigOrEnv)
+                {
+                    return true;
+                }
+                try
+                {
+                    string envEnable = System.Environment.GetEnvironmentVariable("AITEAMMATE_ENABLE_SIM_WORKER");
+                    if (!string.IsNullOrEmpty(envEnable) &&
+                        (envEnable == "1" || string.Equals(envEnable, "true", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return true;
+                    }
+                }
+                catch { }
+                return false;
+            }
+            return true;
+        }
+
+        public static void StartIfConfigured()
+        {
+            if (!ShouldStartOnCurrentPlatform())
+            {
+                Log(BattleTraceRecorder.IsMobilePlatform()
+                    ? "[AiTeammate][SimWorker] disabled by default on mobile platform."
+                    : "[AiTeammate][SimWorker] disabled by settings (simWorkerEnabled=false).");
                 return;
             }
             Start(Port);

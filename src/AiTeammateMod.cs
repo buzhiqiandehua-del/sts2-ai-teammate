@@ -311,7 +311,10 @@ namespace AiTeammate
 
         public static string GetDefaultSettingsJson()
         {
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": true,\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": true,\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false\n}";
+            bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
+            string simWorkerVal = isMobileNonHeadless ? "false" : "true";
+            string hiPerfVal = isMobileNonHeadless ? "false" : "true";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false\n}";
         }
 
         public static void LoadSettings()
@@ -423,6 +426,14 @@ namespace AiTeammate
 
 
 
+                 bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
+                 bool defaultHighPerf = !isMobileNonHeadless;
+                 bool defaultSimWorker = !isMobileNonHeadless;
+                 FlowCoordinator.HighPerformanceCombatAi = defaultHighPerf;
+                 FlowCoordinator.HighPerformanceCombatAiExplicitlySet = false;
+                 SimWorkerServer.Enabled = defaultSimWorker;
+                 SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
+
                 if (settingsPath != null && System.IO.File.Exists(settingsPath))
 
                 {
@@ -456,7 +467,9 @@ namespace AiTeammate
                      FlowCoordinator.ShowCombatSolverUi = ParseBoolSetting(content, "showCombatSolverUi", false);
                      FlowCoordinator.ShowLocalMultiControlUi = ParseBoolSetting(content, "showLocalMultiControlUi", false);
                      FlowCoordinator.ShowSearchTreeUi = AiTeammateUiToggleOverlay.IsSearchTreeDebugEnabled() && ParseBoolSetting(content, "showSearchTreeUi", false);
-                     FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", true);
+                     bool hasExplicitHighPerf = content != null && content.IndexOf("\"highPerformanceCombatAi\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                     FlowCoordinator.HighPerformanceCombatAiExplicitlySet = hasExplicitHighPerf;
+                     FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", defaultHighPerf);
                      FlowCoordinator.DecisionXrayLog = ParseBoolSetting(content, "decisionXrayLog", false);
                      FlowCoordinator.WaitForHumanFirst = ParseBoolSetting(content, "waitForHumanFirst", false);
                      FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
@@ -470,7 +483,9 @@ namespace AiTeammate
                      {
                          FlowCoordinator.CombatReviewPauseEnabled = ParseBoolSetting(content, "combatReviewPauseEnabled", false);
                      }
-                     SimWorkerServer.Enabled = ParseBoolSetting(content, "simWorkerEnabled", true);
+                     bool hasExplicitSimWorker = content != null && content.IndexOf("\"simWorkerEnabled\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                     SimWorkerServer.Enabled = ParseBoolSetting(content, "simWorkerEnabled", defaultSimWorker);
+                     SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = hasExplicitSimWorker && SimWorkerServer.Enabled;
                      TurnCoordinator.UseNativeCombatEngine = ParseBoolSetting(content, "useNativeCombatEngine", true);
                      int parsedWorkerPort = ParseIntSetting(content, "simWorkerPort", 18765);
                      if (parsedWorkerPort >= 1024 && parsedWorkerPort <= 65535) SimWorkerServer.Port = parsedWorkerPort;
@@ -1779,7 +1794,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.2.4 — 2026-12-14 Hybrid Bot Character Sync + Local Multi Character Select & Load Cache Fixes");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.2.5 — 2026-12-15 Mobile Smooth Perf & Drag Guard + Reattach Balance + Curse Copy Guard + Hybrid CombatPile Fix");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -6723,6 +6738,89 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
 
 
 
+        public static string ResolveSuppressedHandSelectPurpose(CardSelectorPrefs prefs, AbstractModel source)
+        {
+            string promptLower = LocalDuoHost.ExtractPrefsPromptText(prefs);
+            string srcUpper = "";
+            try
+            {
+                if (source != null && source.Id != null)
+                {
+                    srcUpper = source.Id.ToString().ToUpperInvariant();
+                }
+            }
+            catch { }
+
+            if (promptLower.Contains("upgrade") || promptLower.Contains("升级"))
+            {
+                return "upgrade";
+            }
+            if (promptLower.Contains("exhaust") || promptLower.Contains("消耗") ||
+                srcUpper.Contains("EXHAUST") || srcUpper.Contains("BURNING_PACT") ||
+                srcUpper.Contains("TRUE_GRIT") || srcUpper.Contains("FIEND_FIRE") ||
+                srcUpper.Contains("SEVER_SOUL") || srcUpper.Contains("PURGE") ||
+                srcUpper.Contains("RECYCLE") || srcUpper.Contains("PURITY"))
+            {
+                return "exhaust";
+            }
+            if (promptLower.Contains("discard") || promptLower.Contains("弃") ||
+                promptLower.Contains("transform") || promptLower.Contains("变化") ||
+                srcUpper.Contains("DISCARD") || srcUpper.Contains("SURVIVOR") ||
+                srcUpper.Contains("PREPARED") || srcUpper.Contains("TRANSFORM") ||
+                srcUpper.Contains("BEGONE"))
+            {
+                return "discard";
+            }
+            return "add_to_hand";
+        }
+
+        public static CardModel SelectBestSuppressedHandCard(CombatState state, Player owner, List<CardModel> candidates, string purpose)
+        {
+            if (candidates == null || candidates.Count == 0) return null;
+            string p = string.IsNullOrEmpty(purpose) ? "add_to_hand" : purpose;
+            bool isNegative = (p == "discard" || p == "exhaust" || p == "transform");
+
+            if (state != null && owner != null)
+            {
+                try
+                {
+                    int remEnergy = (owner.PlayerCombatState != null) ? owner.PlayerCombatState.Energy : 0;
+                    CardModel best = null;
+                    double bestScore = double.MinValue;
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        CardModel c = candidates[i];
+                        if (c == null) continue;
+                        double sc = LearnedValueStore.ScoreInCombatCardChoice(state, owner, c, p, remEnergy);
+                        if (!isNegative && LocalDuoHost.IsCurseOrStatusOrUnplayableCard(c))
+                        {
+                            sc -= 500.0;
+                        }
+                        if (best == null || sc > bestScore)
+                        {
+                            best = c;
+                            bestScore = sc;
+                        }
+                    }
+                    if (best != null) return best;
+                }
+                catch { }
+            }
+
+            if (!isNegative)
+            {
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    CardModel c = candidates[i];
+                    if (c != null && !LocalDuoHost.IsCurseOrStatusOrUnplayableCard(c))
+                    {
+                        return c;
+                    }
+                }
+            }
+            return candidates[0];
+        }
+
         public static bool PlayerHandSelectCardsPrefix(
 
             CardSelectorPrefs prefs,
@@ -6816,7 +6914,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
 
 
 
-                    List<CardModel> selected = new List<CardModel>();
+                    List<CardModel> candidates = new List<CardModel>();
 
                     if (owner != null)
 
@@ -6836,9 +6934,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
 
                                 {
 
-                                    selected.Add(c);
-
-                                    break;
+                                    candidates.Add(c);
 
                                 }
 
@@ -6848,11 +6944,31 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
 
                     }
 
+                    List<CardModel> selected = new List<CardModel>();
+
+                    if (candidates.Count > 0)
+
+                    {
+
+                        string purpose = ResolveSuppressedHandSelectPurpose(prefs, source);
+
+                        CardModel bestCard = SelectBestSuppressedHandCard(state, owner, candidates, purpose);
+
+                        if (bestCard != null)
+
+                        {
+
+                            selected.Add(bestCard);
+
+                        }
+
+                    }
+
 
 
                     string cardName = selected.Count > 0 ? (selected[0].Title ?? selected[0].Id.ToString()) : "none";
 
-                    GD.Print("[AiTeammate][Coord] Suppressed NPlayerHand.SelectCards UI for P2, returned candidate: " + cardName);
+                    BattleTraceRecorder.SafePrint("[AiTeammate][Coord] Suppressed NPlayerHand.SelectCards UI for P2, returned candidate: " + cardName);
 
                     var tcs = new TaskCompletionSource<IEnumerable<CardModel>>();
 

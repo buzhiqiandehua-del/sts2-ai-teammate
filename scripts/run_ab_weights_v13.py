@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import types
@@ -43,22 +45,68 @@ def parse_seeds(seeds_str: Optional[str], seed_base: int, runs: int) -> Tuple[Li
             base = int(parts[0])
             return [base + i for i in range(max(1, runs))], True
         if len(parts) > 1:
-            return [int(p) for p in parts], False
+            parsed = [int(p) for p in parts]
+            is_contig = all(parsed[i] == parsed[0] + i for i in range(len(parsed)))
+            return parsed, is_contig
     return [int(seed_base) + i for i in range(max(1, runs))], True
 
 
-def parse_arm_metrics(summary_path: str) -> Dict[str, float]:
+def resolve_max_wall_sec(
+    party_size: int,
+    runs: int = 1,
+    workers: int = 1,
+    explicit_max_wall_sec: Optional[float] = None,
+) -> float:
+    """Resolve a non-None per-batch wall-clock limit consistent with headless_climb_runner.py."""
+    if explicit_max_wall_sec is not None:
+        return float(explicit_max_wall_sec)
+    clamped_w = max(1, hcr.clamp_workers(workers) if hasattr(hcr, "clamp_workers") else int(workers))
+    per_worker_runs = math.ceil(max(1, int(runs)) / float(clamped_w))
+    if int(party_size) == 4:
+        return float(max(1200.0, per_worker_runs * 600.0))
+    return float(max(900.0, per_worker_runs * 420.0))
+
+
+def _read_jsonl_records(path: str) -> List[dict]:
     records: List[dict] = []
-    if os.path.isfile(summary_path):
-        with open(summary_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    records.append(json.loads(line))
-                except Exception:
-                    continue
+    if not path or not os.path.isfile(path):
+        return records
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except Exception:
+                continue
+    return records
+
+
+def collect_arm_records(summary_path: str, arm_dir: Optional[str] = None) -> List[dict]:
+    """Load summary records from headless_runs.jsonl and any remaining worker headless_runs*.jsonl files."""
+    records = _read_jsonl_records(summary_path)
+    if not arm_dir or not os.path.isdir(arm_dir):
+        return records
+
+    seen = {
+        (r.get("ts"), r.get("worker_id"), r.get("seed"), r.get("run_idx"), r.get("floor"), r.get("result"))
+        for r in records
+    }
+    summary_abs = os.path.abspath(summary_path) if summary_path else ""
+    for extra_path in sorted(glob.glob(os.path.join(arm_dir, "headless_runs*.jsonl"))):
+        if os.path.abspath(extra_path) == summary_abs:
+            continue
+        for rec in _read_jsonl_records(extra_path):
+            key = (rec.get("ts"), rec.get("worker_id"), rec.get("seed"), rec.get("run_idx"), rec.get("floor"), rec.get("result"))
+            if key not in seen:
+                seen.add(key)
+                records.append(rec)
+    return records
+
+
+def parse_arm_metrics(summary_path: str, arm_dir: Optional[str] = None) -> Dict[str, float]:
+    records = collect_arm_records(summary_path, arm_dir=arm_dir)
     n = len(records)
     if n == 0:
         return {
@@ -167,20 +215,33 @@ def describe_arm_commands(
     cmds: List[str] = []
     py_exe = sys.executable or "python"
     runner_path = os.path.join(SCRIPT_DIR, "headless_climb_runner.py")
+    requested_workers = hcr.clamp_workers(getattr(args, "workers", 4))
+    effective_workers = requested_workers if contiguous else 1
+    max_wall_sec = resolve_max_wall_sec(
+        args.party_size,
+        len(seeds) if contiguous else 1,
+        effective_workers,
+        getattr(args, "max_wall_sec", None),
+    )
     if contiguous:
         cmds.append(
-            f'{py_exe} "{runner_path}" --runs {len(seeds)} --party-size {args.party_size} '
-            f'--timescale {args.timescale} --seed-base {seeds[0]}'
+            f'{py_exe} "{runner_path}" --runs {len(seeds)} --workers {effective_workers} '
+            f'--party-size {args.party_size} --timescale {args.timescale} '
+            f'--max-wall-sec {max_wall_sec:.1f} --seed-base {seeds[0]}'
         )
     else:
         for s in seeds:
             cmds.append(
-                f'{py_exe} "{runner_path}" --runs 1 --party-size {args.party_size} '
-                f'--timescale {args.timescale} --seed-base {s}'
+                f'{py_exe} "{runner_path}" --runs 1 --workers {effective_workers} '
+                f'--party-size {args.party_size} --timescale {args.timescale} '
+                f'--max-wall-sec {max_wall_sec:.1f} --seed-base {s}'
             )
     print(f"\n[v1.3 A/B] {arm_label}")
     for k, v in arm_env.items():
         print(f"  ENV {k} = {v if v is not None else '<default>'}")
+    print(f"  CONFIG workers={effective_workers} max_wall_sec={max_wall_sec:.1f}")
+    if not contiguous and requested_workers > 1:
+        print(f"  NOTICE non-contiguous --seeds provided; falling back from workers={requested_workers} to workers=1 per seed")
     print(f"  SEEDS ({len(seeds)}): {seeds}")
     for c in cmds:
         print(f"  CMD {c}")
@@ -197,20 +258,36 @@ def run_arm(
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     os.makedirs(arm_dir, exist_ok=True)
     summary_path = os.path.join(arm_dir, "headless_runs.jsonl")
+    requested_workers = hcr.clamp_workers(getattr(args, "workers", 4))
+    effective_workers = requested_workers if contiguous else 1
+    if not contiguous and requested_workers > 1:
+        print(
+            f"[v1.3 A/B] Notice: {arm_label} received non-contiguous --seeds ({len(seeds)} seeds); "
+            f"running sequentially with workers=1 per seed (requested workers={requested_workers})."
+        )
     prev_env = apply_env_overrides(arm_env)
     try:
         batches = [(seeds[0], len(seeds))] if contiguous else [(s, 1) for s in seeds]
         for idx, (s_base, s_runs) in enumerate(batches):
-            print(f"\n[v1.3 A/B] Executing {arm_label} batch={idx + 1}/{len(batches)} seed_base={s_base} runs={s_runs}")
+            effective_max_wall_sec = resolve_max_wall_sec(
+                args.party_size,
+                s_runs,
+                effective_workers,
+                getattr(args, "max_wall_sec", None),
+            )
+            print(
+                f"\n[v1.3 A/B] Executing {arm_label} batch={idx + 1}/{len(batches)} "
+                f"seed_base={s_base} runs={s_runs} workers={effective_workers} max_wall_sec={effective_max_wall_sec:.1f}"
+            )
             arm_args = types.SimpleNamespace(
                 runs=s_runs,
-                workers=1,
+                workers=effective_workers,
                 timescale=args.timescale,
                 p1=args.p1,
                 p2=args.p2,
                 party_size=args.party_size,
                 stall_timeout=args.stall_timeout,
-                max_wall_sec=args.max_wall_sec,
+                max_wall_sec=effective_max_wall_sec,
                 max_floors=args.max_floors,
                 summary_path=summary_path,
                 sts2_root=args.sts2_root,
@@ -232,8 +309,8 @@ def run_arm(
     finally:
         restore_env(prev_env)
 
-    metrics = parse_arm_metrics(summary_path)
-    attempt_logs = sorted(glob.glob(os.path.join(arm_dir, "headless_batch_attempt*.log")))
+    metrics = parse_arm_metrics(summary_path, arm_dir=arm_dir)
+    attempt_logs = sorted(glob.glob(os.path.join(arm_dir, "headless_batch*attempt*.log")))
     if not attempt_logs:
         appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
         glog = os.path.join(appdata, "SlayTheSpire2", "logs", "godot.log")
@@ -295,6 +372,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--seeds", default=None, help="comma-separated seeds (e.g. 101,102) or single starting seed")
     ap.add_argument("--seed-base", type=int, default=1000, help="default starting seed when --seeds is omitted (default 1000)")
     ap.add_argument("--runs", type=int, default=10, help="runs per arm when using a starting seed (default 10)")
+    ap.add_argument("--workers", type=int, default=4, help="parallel headless worker processes per arm (default 4, clamped [1, 8])")
     ap.add_argument("--party-size", type=int, choices=[2, 3, 4], default=2, help="local squad size: 2, 3, or 4 (default 2)")
     ap.add_argument("--baseline-ca", default=None, help="Arm A CrossAttn weights JSON path (optional)")
     ap.add_argument("--cand-ca", default=None, help="Arm B CrossAttn weights JSON path (optional)")
@@ -309,8 +387,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--sts2-root", default=None)
     ap.add_argument("--dry-run", action="store_true", help="print dual-arm commands and env vars without launching the game")
     args = ap.parse_args(argv)
+    args.workers = hcr.clamp_workers(args.workers)
 
     seeds, contiguous = parse_seeds(args.seeds, args.seed_base, args.runs)
+    args.max_wall_sec = resolve_max_wall_sec(
+        args.party_size,
+        len(seeds) if contiguous else 1,
+        args.workers if contiguous else 1,
+        args.max_wall_sec,
+    )
     env_a = build_arm_env(args.baseline_ca, args.baseline_nnue)
     env_b = build_arm_env(args.cand_ca, args.cand_nnue)
 
@@ -323,10 +408,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         print_ab_report(zero_m, zero_d, zero_m, zero_d)
         return 0
 
-    with tempfile.TemporaryDirectory(prefix="ab_weights_v13_") as tmp:
+    tmp = tempfile.mkdtemp(prefix="ab_weights_v13_")
+    try:
         m_a, d_a = run_arm("Arm A (Baseline)", env_a, seeds, contiguous, args, os.path.join(tmp, "arm_a"))
         m_b, d_b = run_arm("Arm B (Candidate)", env_b, seeds, contiguous, args, os.path.join(tmp, "arm_b"))
         print_ab_report(m_a, d_a, m_b, d_b)
+    finally:
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception as exc:
+            print(f"[v1.3 A/B] warning: failed to remove temp dir {tmp}: {exc}")
     return 0
 
 

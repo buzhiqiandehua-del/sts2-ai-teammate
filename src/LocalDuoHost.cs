@@ -975,6 +975,7 @@ namespace AiTeammate
         private static NSubmenuButton _localDuoButton;
         private static readonly Dictionary<ulong, Button> _botCharCycleButtons = new Dictionary<ulong, Button>();
         private static readonly HashSet<int> _resolvedChoiceIds = new HashSet<int>();
+        private static readonly HashSet<string> _resolvedChoiceKeys = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<int> _handledRewardsSetIds = new HashSet<int>();
         private static Func<Task> _cachedEnemyTurnAction;
         private static int _cachedEnemyTurnRound = -1;
@@ -1402,7 +1403,10 @@ namespace AiTeammate
         {
             ResetPerFrameSearchQuota();
             try { ReloadGenerationWatchdog5_262.TickObserveLive(); } catch { }
-            try { SimWorkerServer.ProcessMainThreadQueue(); } catch { }
+            if (SimWorkerServer.IsRunning)
+            {
+                try { SimWorkerServer.ProcessMainThreadQueue(); } catch { }
+            }
             // #5.187: headless batch supervisor (stall watchdog + run budget + clean exit).
             // No-op unless HeadlessClimbRuntime.IsHeadlessActive, so rendered play is untouched.
             try { HeadlessClimbRuntime.Tick(HeadlessClimbRuntime.NowSeconds()); } catch { }
@@ -2795,9 +2799,116 @@ namespace AiTeammate
                    u.Contains("OFFERING") || u.Contains("ADRENALINE");
         }
 
+        public static bool IsCurseOrStatusOrUnplayableCard(CardModel card)
+        {
+            if (card == null) return true;
+            try
+            {
+                if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Curse ||
+                    card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Status)
+                {
+                    return true;
+                }
+            }
+            catch { }
+            try
+            {
+                if (card.Id != null)
+                {
+                    string u = card.Id.ToString().ToUpperInvariant();
+                    if (u.Contains("ASCENDERS_BANE") ||
+                        u.Contains("CURSE_OF_THE_BELL") ||
+                        u.Contains("NECRONOMICURSE"))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                if (LearnedValueStore.CardHasUnplayable(card))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static string ExtractPrefsPromptText(object prefs)
+        {
+            if (prefs == null) return "";
+            string combined = "";
+            try
+            {
+                PropertyInfo pPrompt = AccessTools.Property(prefs.GetType(), "Prompt");
+                object loc = pPrompt != null ? pPrompt.GetValue(prefs, null) : null;
+                if (loc != null)
+                {
+                    try
+                    {
+                        PropertyInfo pKey = AccessTools.Property(loc.GetType(), "LocEntryKey");
+                        if (pKey != null)
+                        {
+                            object k = pKey.GetValue(loc, null);
+                            if (k != null) combined += " " + k.ToString();
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        MethodInfo mFormatted = AccessTools.Method(loc.GetType(), "GetFormattedText");
+                        if (mFormatted != null)
+                        {
+                            object txt = mFormatted.Invoke(loc, null);
+                            if (txt != null) combined += " " + txt.ToString();
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        MethodInfo mRaw = AccessTools.Method(loc.GetType(), "GetRawText");
+                        if (mRaw != null)
+                        {
+                            object txt = mRaw.Invoke(loc, null);
+                            if (txt != null) combined += " " + txt.ToString();
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        string s = loc.ToString();
+                        if (!string.IsNullOrEmpty(s)) combined += " " + s;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return combined.Trim().ToLowerInvariant();
+        }
+
+        public static string DetectHandSelectionPurposeFromText(string modeStr, string promptStr)
+        {
+            string m = string.IsNullOrEmpty(modeStr) ? "" : modeStr.ToLowerInvariant();
+            string p = string.IsNullOrEmpty(promptStr) ? "" : promptStr.ToLowerInvariant();
+
+            if (m.Contains("upgrade") || p.Contains("upgrade") || p.Contains("升级")) return "upgrade";
+            if (m.Contains("exhaust") || p.Contains("exhaust") || p.Contains("消耗")) return "exhaust";
+            if (m.Contains("discard") || p.Contains("discard") || p.Contains("弃")) return "discard";
+            if (p.Contains("add") || p.Contains("return") || p.Contains("retain") ||
+                p.Contains("copy") || p.Contains("duplicate") || p.Contains("clone") ||
+                p.Contains("create") || p.Contains("复制") || p.Contains("保留") ||
+                p.Contains("回手") || p.Contains("生成") || p.Contains("创生"))
+            {
+                return "add_to_hand";
+            }
+            return "add_to_hand";
+        }
+
         public static string DetectHandSelectionPurpose(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand handUi)
         {
-            if (handUi == null) return "discard";
+            if (handUi == null) return "add_to_hand";
             string modeStr = "";
             string promptStr = "";
             try { modeStr = handUi.CurrentMode.ToString().ToLowerInvariant(); } catch { }
@@ -2805,38 +2916,11 @@ namespace AiTeammate
             {
                 FieldInfo fPrefs = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "_prefs");
                 object prefs = fPrefs != null ? fPrefs.GetValue(handUi) : null;
-                if (prefs != null)
-                {
-                    PropertyInfo pPrompt = AccessTools.Property(prefs.GetType(), "Prompt");
-                    object loc = pPrompt != null ? pPrompt.GetValue(prefs, null) : null;
-                    if (loc != null)
-                    {
-                        MethodInfo mFormatted = AccessTools.Method(loc.GetType(), "GetFormattedText");
-                        if (mFormatted != null)
-                        {
-                            object txt = mFormatted.Invoke(loc, null);
-                            if (txt != null) promptStr = txt.ToString().ToLowerInvariant();
-                        }
-                        if (string.IsNullOrEmpty(promptStr))
-                        {
-                            MethodInfo mRaw = AccessTools.Method(loc.GetType(), "GetRawText");
-                            if (mRaw != null)
-                            {
-                                object txt = mRaw.Invoke(loc, null);
-                                if (txt != null) promptStr = txt.ToString().ToLowerInvariant();
-                            }
-                        }
-                        if (string.IsNullOrEmpty(promptStr)) promptStr = loc.ToString().ToLowerInvariant();
-                    }
-                }
+                promptStr = ExtractPrefsPromptText(prefs);
             }
             catch { }
 
-            if (modeStr.Contains("upgrade") || promptStr.Contains("upgrade") || promptStr.Contains("升级")) return "upgrade";
-            if (modeStr.Contains("exhaust") || promptStr.Contains("exhaust") || promptStr.Contains("消耗")) return "exhaust";
-            if (modeStr.Contains("discard") || promptStr.Contains("discard") || promptStr.Contains("弃")) return "discard";
-            if (promptStr.Contains("add") || promptStr.Contains("return") || promptStr.Contains("retain") || promptStr.Contains("复制")) return "add_to_hand";
-            return "discard";
+            return DetectHandSelectionPurposeFromText(modeStr, promptStr);
         }
 
         public static CardModel SelectBestHandCardForPurpose(CombatState cs, Player actor, IReadOnlyList<CardModel> cards, string purpose, int remEnergy)
@@ -6208,6 +6292,63 @@ namespace AiTeammate
             return false;
         }
 
+        private static double _p1DragDeferStartedAtSec = 0.0;
+        public const double MaxP1DragDeferSec = 4.0;
+        private static double _lastMobileSearchAtSec = -10.0;
+        public const double MobileSmoothSearchCooldownSec = 0.25;
+
+        public static bool ShouldDeferBotForP1Drag(bool isHeadlessOrAutoP1, bool p1ChoiceOrDrag, double nowSec, out double deferredSec)
+        {
+            deferredSec = 0.0;
+            if (isHeadlessOrAutoP1 || !p1ChoiceOrDrag)
+            {
+                _p1DragDeferStartedAtSec = 0.0;
+                return false;
+            }
+            if (_p1DragDeferStartedAtSec <= 0.0 || nowSec < _p1DragDeferStartedAtSec)
+            {
+                _p1DragDeferStartedAtSec = nowSec;
+            }
+            deferredSec = nowSec - _p1DragDeferStartedAtSec;
+            if (deferredSec >= MaxP1DragDeferSec)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        public static void ResetP1DragDeferState()
+        {
+            _p1DragDeferStartedAtSec = 0.0;
+        }
+
+        public static bool CanRunMobileSmoothSearch(double nowSec)
+        {
+            if (HeadlessClimbRuntime.IsHeadlessActive || IsDualAiTestEnv())
+            {
+                return true;
+            }
+            if (!FlowCoordinator.IsMobilePlatform() || FlowCoordinator.IsHighPerformanceCombatAiEffective())
+            {
+                return true;
+            }
+            if (_lastMobileSearchAtSec > 0.0 && nowSec >= _lastMobileSearchAtSec && (nowSec - _lastMobileSearchAtSec) < MobileSmoothSearchCooldownSec)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        public static void RecordMobileSmoothSearchAt(double nowSec)
+        {
+            _lastMobileSearchAtSec = nowSec;
+        }
+
+        public static void ResetMobileSmoothSearchCooldown()
+        {
+            _lastMobileSearchAtSec = -10.0;
+        }
+
         private static bool TickP2NativeCombat(double now)
         {
             if (now < _p2NativeNextActionAt) return false;
@@ -6229,6 +6370,8 @@ namespace AiTeammate
                 HumanFirstTurnGate.ResetAll("tick-not-in-combat");
                 CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
                 P1EmergencyPotionRescue.ResetAll();
+                ResetP1DragDeferState();
+                ResetMobileSmoothSearchCooldown();
                 return false;
             }
             CombatState cs = cm.DebugOnlyGetState();
@@ -6287,6 +6430,14 @@ namespace AiTeammate
                 return false;
             }
 
+            // v1.2.5 P0: Protect P1 drag/choice window from Bot enqueue preemption (with 4.0s deadlock cap).
+            bool p1ChoiceOrDrag = !isHeadlessOrAutoP1 && IsP1ChoiceOrDragActiveSafe();
+            double p1DragDeferredSec;
+            if (ShouldDeferBotForP1Drag(isHeadlessOrAutoP1, p1ChoiceOrDrag, now, out p1DragDeferredSec))
+            {
+                return false;
+            }
+
             if (TryP1EmergencyPotionRescueForBots(now, cm, cs)) return true;
 
             if (TryAutoUndoEndTurnForBots(now, cm, cs)) return true;
@@ -6303,7 +6454,6 @@ namespace AiTeammate
 
             // v1.1.0 Module 2.3: 8.0s turn stall watchdog (respects WaitForP1 and P1 choice/hand-drag).
             double botStalledSec;
-            bool p1ChoiceOrDrag = !isHeadlessOrAutoP1 && IsP1ChoiceOrDragActiveSafe();
             int curCombatGen = ReloadGenerationWatchdog5_262.CombatGen;
             if (CombatCardBlacklistAndWatchdog.ShouldForceEndTurnOnStall(
                 p2.NetId,
@@ -6383,9 +6533,11 @@ namespace AiTeammate
             }
             if (plan == null)
             {
+                if (!CanRunMobileSmoothSearch(now)) return false;
                 if (!TryConsumePerFrameSearchQuota()) return false;
                 var engine = P2DecisionEngineRegistry.GetNativeFallback();
                 plan = engine.DecideLiveDetailed(cs, p2);
+                RecordMobileSmoothSearchAt(now);
                 planStartIdx = 0;
                 if (!HeadlessClimbRuntime.IsHeadlessActive)
                 {
@@ -11512,7 +11664,7 @@ namespace AiTeammate
                 _activeService = service;
                 ObserverMode.InvalidateCache();
                 _currentSenderId = host.HostNetId;
-                _resolvedChoiceIds.Clear();
+                _resolvedChoiceIds.Clear(); _resolvedChoiceKeys.Clear();
                 _handledRewardsSetIds.Clear();
                 LocalSquadManager5_209.ResetCombatTurnPipeline();
 
@@ -12116,7 +12268,7 @@ namespace AiTeammate
                 _activeHost = host;
                 _activeService = service;
                 _currentSenderId = host.HostNetId;
-                _resolvedChoiceIds.Clear();
+                _resolvedChoiceIds.Clear(); _resolvedChoiceKeys.Clear();
                 _handledRewardsSetIds.Clear();
                 LocalSquadManager5_209.ResetCombatTurnPipeline();
 
@@ -12787,31 +12939,55 @@ namespace AiTeammate
             return isCombatCardResult && !inCombatChoice && !preferCombatCardChoice;
         }
 
+        public static bool IsCombatCardChoiceStack(string choiceStack, out bool isBundleChoice)
+        {
+            isBundleChoice = !string.IsNullOrEmpty(choiceStack)
+                && choiceStack.IndexOf("FromChooseABundleScreen", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (isBundleChoice || string.IsNullOrEmpty(choiceStack))
+            {
+                return false;
+            }
+            return choiceStack.IndexOf("FromHand", StringComparison.OrdinalIgnoreCase) >= 0
+                || choiceStack.IndexOf("FromCombatPile", StringComparison.OrdinalIgnoreCase) >= 0
+                || choiceStack.IndexOf("Survivor.OnPlay", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsExplicitIndexChoiceStack(string choiceStack)
+        {
+            if (string.IsNullOrEmpty(choiceStack)) return false;
+            return choiceStack.IndexOf("FromSimpleGrid", StringComparison.OrdinalIgnoreCase) >= 0
+                || choiceStack.IndexOf("FromChooseACardScreen", StringComparison.OrdinalIgnoreCase) >= 0
+                || choiceStack.IndexOf("FromChooseABundleScreen", StringComparison.OrdinalIgnoreCase) >= 0
+                || choiceStack.IndexOf("FromDeck", StringComparison.OrdinalIgnoreCase) >= 0
+                || choiceStack.IndexOf("CardReward", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public static bool WaitForRemoteChoicePrefix(PlayerChoiceSynchronizer __instance, Player player, uint choiceId)
-        {            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
+        {
+            if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 
             try
             {
                 if (!IsActive || __instance == null || player == null) return true;
                 if (!TurnCoordinator.IsManagedBotNetId(player.NetId)) return true;
 
-                // #5.213: identify card-select choices at the call site (the deferred resolver
-                // stack is the ticker and cannot tell us). FromHand needs a card-typed answer.
+                // #5.213 + v1.2.5: identify card-select choices at the call site (including both
+                // CardSelectCmd.FromCombatPile / CardSelectCmd.FromHand and async state-machine frames
+                // like CardSelectCmd.<FromCombatPile>d__6.MoveNext / <FromHand>d__).
                 bool preferCombatCardChoice = false;
                 bool isBundleChoice = false;
+                bool isExplicitIndexScreen = false;
                 try
                 {
                     string choiceStack = System.Environment.StackTrace ?? "";
-                    isBundleChoice = choiceStack.IndexOf("FromChooseABundleScreen", StringComparison.OrdinalIgnoreCase) >= 0;
-                    preferCombatCardChoice = !isBundleChoice && (
-                        choiceStack.IndexOf("CardSelectCmd.FromHand", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        choiceStack.IndexOf("CardSelectCmd.FromCombatPile", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        choiceStack.IndexOf("Survivor.OnPlay", StringComparison.OrdinalIgnoreCase) >= 0);
+                    preferCombatCardChoice = IsCombatCardChoiceStack(choiceStack, out isBundleChoice)
+                        || (!isBundleChoice && choiceStack.IndexOf("CardSelectCmd.FromCombatPile", StringComparison.OrdinalIgnoreCase) >= 0);
+                    isExplicitIndexScreen = IsExplicitIndexChoiceStack(choiceStack);
                 }
                 catch { }
 
-                int key = ((int)player.NetId << 20) | ((int)choiceId & 0xFFFFF);
-                if (!_resolvedChoiceIds.Add(key)) return true;
+                string choiceKey = player.NetId.ToString() + ":" + choiceId.ToString();
+                if (!_resolvedChoiceKeys.Add(choiceKey)) return true;
 
                 // Defer safe fallback resolution so Synchronizer sets up its TaskCompletionSource first!
                 Callable.From(delegate
@@ -12844,6 +13020,12 @@ namespace AiTeammate
                                     player.NetId, pending.ExpectedSource ?? pending.Source ?? "unknown"));
                                 pending = null;
                             }
+                        }
+                        if (pending == null && inCombatChoice && !isBundleChoice && !isExplicitIndexScreen && !preferCombatCardChoice)
+                        {
+                            // v1.2.5 safety net: if JIT inlining obscured FromCombatPile/FromHand in the stack trace,
+                            // still match a freshly precomputed exact CombatCard choice for this exact bot NetId.
+                            TryTakeFreshExactCombatChoice(out pending, player.NetId, 1500);
                         }
                         if (pending != null)
                         {
@@ -13468,6 +13650,34 @@ namespace AiTeammate
             return false;
         }
 
+        private static bool TryTakeFreshExactCombatChoice(out P2PendingChoice choice, ulong ownerNetId, int maxAgeMsec)
+        {
+            choice = null;
+            if (ownerNetId == 0UL) return false;
+            try
+            {
+                long now = SafeNowMsec();
+                lock (_p2PendingChoiceLock)
+                {
+                    for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)
+                    {
+                        P2PendingChoice candidate = _p2PendingChoices[i];
+                        if (candidate == null || !candidate.HasExactNetResult) continue;
+                        if (candidate.OwnerNetId != ownerNetId) continue;
+                        if (now - candidate.RegisteredAtMsec > maxAgeMsec) continue;
+                        if (candidate.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard)
+                        {
+                            choice = candidate;
+                            _p2PendingChoices.RemoveAt(i);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static FieldInfo _cardRewardCardsField = null;
         private static ConstructorInfo _cardCreationResultCtor = null;
 
@@ -13845,7 +14055,7 @@ namespace AiTeammate
             HybridMultiplayerHostBridge.ResetForCleanRunOrMenu("RunManager.CleanUp");
             if (!wasHybrid && ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
-            _resolvedChoiceIds.Clear();
+            _resolvedChoiceIds.Clear(); _resolvedChoiceKeys.Clear();
             _handledRewardsSetIds.Clear();
             _cachedEnemyTurnAction = null;
             _cachedEnemyTurnRound = -1;

@@ -2531,6 +2531,32 @@ namespace AiTeammate
         private static Creature PickBestSlyAttackTarget(CombatState cs, LearnedValueStore.SimCombatOverlay sim)
         {
             if (cs == null || cs.Enemies == null) return null;
+            int aliveReattach = 0;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                Creature e = cs.Enemies[i];
+                if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                if (LearnedValueStore.HasPowerExact(e, "REATTACH_POWER", "ReattachPower")) aliveReattach++;
+            }
+            if (aliveReattach >= 2)
+            {
+                Creature highestReattach = null;
+                int highestEffHp = -1;
+                for (int i = 0; i < cs.Enemies.Count; i++)
+                {
+                    Creature e = cs.Enemies[i];
+                    if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                    if (!LearnedValueStore.HasPowerExact(e, "REATTACH_POWER", "ReattachPower")) continue;
+                    int ex = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                    int effHp = e.CurrentHp + (e.Block > 0 ? e.Block : 0) - ex;
+                    if (effHp > highestEffHp)
+                    {
+                        highestEffHp = effHp;
+                        highestReattach = e;
+                    }
+                }
+                if (highestReattach != null) return highestReattach;
+            }
             Creature doomedFallback = null;
             Creature best = null;
             int bestEffectiveHp = int.MaxValue;
@@ -3388,9 +3414,18 @@ namespace AiTeammate
                 {
                     // Conservative expected value: hit the lowest-HP enemy that is NOT already
                     // doomed to die to Poison/Doom next turn, so the beam never counts damage that
-                    // lands on a corpse.
+                    // lands on a corpse. When >=2 ReattachPower segments are alive, prefer highest effHp.
+                    int aliveReattachSerp = 0;
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        Creature e = cs.Enemies[i];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        if (!LearnedValueStore.HasPowerExact(e, "REATTACH_POWER", "ReattachPower")) continue;
+                        int ex = next.SimExtraDamage.ContainsKey(e) ? next.SimExtraDamage[e] : 0;
+                        if (e.CurrentHp + Math.Max(0, e.Block) - ex > 0) aliveReattachSerp++;
+                    }
                     Creature serpentTgt = null;
-                    int serpentBest = int.MaxValue;
+                    int serpentBest = aliveReattachSerp >= 2 ? -1 : int.MaxValue;
                     for (int i = 0; i < cs.Enemies.Count; i++)
                     {
                         Creature e = cs.Enemies[i];
@@ -3399,7 +3434,15 @@ namespace AiTeammate
                         int ex = next.SimExtraDamage.ContainsKey(e) ? next.SimExtraDamage[e] : 0;
                         int effHp = e.CurrentHp + Math.Max(0, e.Block) - ex;
                         if (effHp <= 0) continue;
-                        if (effHp < serpentBest) { serpentBest = effHp; serpentTgt = e; }
+                        if (aliveReattachSerp >= 2)
+                        {
+                            if (!LearnedValueStore.HasPowerExact(e, "REATTACH_POWER", "ReattachPower")) continue;
+                            if (effHp > serpentBest) { serpentBest = effHp; serpentTgt = e; }
+                        }
+                        else
+                        {
+                            if (effHp < serpentBest) { serpentBest = effHp; serpentTgt = e; }
+                        }
                     }
                     if (serpentTgt != null)
                     {
@@ -4987,7 +5030,7 @@ namespace AiTeammate
                     hasConv5199, boardCleared, savedLethal5199, bossOrElite5199);
             }
 
-            double act2BossAdj5200 = Act2BossTactics5_200.EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared);
+            double act2BossAdj5200 = Act2BossTactics5_200.EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, node.Sim);
             if (!boardCleared && cs != null && cs.Enemies != null)
             {
                 bool hasKd5236 = false;
@@ -5389,7 +5432,15 @@ namespace AiTeammate
                     int poison = LearnedValueStore.EstimatePoisonDamageNextTurn(e, sim);
                     int rem = rawHp - extra;
                     bool dead = rem <= 0 || (rem > 0 && rem <= (doom + poison));
-                    if (dead) { killCount++; continue; }
+                    if (dead)
+                    {
+                        bool bdkLast = false;
+                        bool sebLast = false;
+                        double edsLast = 0.0;
+                        LearnedValueStore.EvaluatePowerDeathImpact(cs, e, sim, out bdkLast, out sebLast, out edsLast);
+                        if (!bdkLast) killCount++;
+                        continue;
+                    }
                     int addedDoom = (sim != null && sim.SimDoomAdded.ContainsKey(e)) ? sim.SimDoomAdded[e] : 0;
                     if (addedDoom > 0) debuffTerm += Math.Min(36.0, addedDoom * 1.8);
                     int addedPoison = (sim != null && sim.SimPoisonAdded.ContainsKey(e)) ? sim.SimPoisonAdded[e] : 0;
@@ -6034,6 +6085,12 @@ namespace AiTeammate
                 maxBeamWidth = 28;
                 return;
             }
+            if (FlowCoordinator.IsMobilePlatform() && !FlowCoordinator.IsHighPerformanceCombatAiEffective())
+            {
+                maxNodes = 240;
+                maxBeamWidth = 6;
+                return;
+            }
             if (FlowCoordinator.IsHighPerformanceCombatAiEffective())
             {
                 maxNodes = 1800;
@@ -6045,14 +6102,18 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// #5.262b / v1.2.1-Perf-1 / v1.2.0-M2.6: Wall-clock cap (ms) for Beam expansion.
-        /// Headless/AutoTest: 0.0 (uncapped); Hybrid MP: 60.0ms; Rendered HighPerf: 90.0ms; Rendered Smooth: 35.0ms.
+        /// #5.262b / v1.2.1-Perf-1 / v1.2.0-M2.6 / v1.2.5: Wall-clock cap (ms) for Beam expansion.
+        /// Headless/AutoTest: 0.0 (uncapped); Mobile Smooth: 12.0ms; Hybrid MP (PC): 60.0ms; Rendered HighPerf: 90.0ms; Rendered Smooth (PC): 35.0ms.
         /// </summary>
         public static double GetEffectiveBeamTimeBudgetMs()
         {
             if (HeadlessClimbRuntime.IsHeadlessActive || LocalDuoHost.IsDualAiTestEnv())
             {
                 return 0.0;
+            }
+            if (FlowCoordinator.IsMobilePlatform() && !FlowCoordinator.IsHighPerformanceCombatAiEffective())
+            {
+                return 12.0;
             }
             if (HybridRoomRoster.HasHybridRealMultiplayerBots())
             {
@@ -6921,7 +6982,7 @@ namespace AiTeammate
             var result = new List<NativePlannedAction>();
             ulong? prevLocalCtxNetId = null;
             bool switchedLocalCtx = false;
-            if (p2 != null && !ObserverMode.IsObserverOnlyActive())
+            if (p2 != null && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2))
             {
                 prevLocalCtxNetId = MegaCrit.Sts2.Core.Context.LocalContext.NetId;
                 MegaCrit.Sts2.Core.Context.LocalContext.NetId = p2.NetId;

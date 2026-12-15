@@ -666,11 +666,21 @@ namespace AiTeammate
             }
         }
 
+        public static double GetEffectiveUiScanIntervalSec()
+        {
+            if (!HeadlessClimbRuntime.IsHeadlessActive && BattleTraceRecorder.IsMobilePlatform())
+            {
+                return 1.8;
+            }
+            return UiScanIntervalSec;
+        }
+
         public static void TickObserveUi(double nowSec)
         {
+            double effectiveInterval = GetEffectiveUiScanIntervalSec();
             lock (_sync)
             {
-                if ((nowSec - _lastUiScanAtSec) < UiScanIntervalSec) return;
+                if ((nowSec - _lastUiScanAtSec) < effectiveInterval) return;
                 _lastUiScanAtSec = nowSec;
             }
 

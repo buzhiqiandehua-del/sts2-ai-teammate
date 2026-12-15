@@ -121,6 +121,76 @@ namespace AiTeammate
             get { lock (_lock) { return _eventCount; } }
         }
 
+        private static int _cachedGodotMobile = -1;
+
+        public static bool IsMobilePlatform()
+        {
+            try
+            {
+                string forced = System.Environment.GetEnvironmentVariable("AITEAMMATE_FORCE_MOBILE");
+                if (!string.IsNullOrEmpty(forced))
+                {
+                    if (forced == "1" || string.Equals(forced, "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    if (forced == "0" || string.Equals(forced, "false", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch { }
+
+            int cached = _cachedGodotMobile;
+            if (cached >= 0)
+            {
+                return cached == 1;
+            }
+            bool isMobile = false;
+            try
+            {
+                if (IsGodotInitialized())
+                {
+                    string osName = Godot.OS.GetName();
+                    if (!string.IsNullOrEmpty(osName))
+                    {
+                        isMobile = string.Equals(osName, "Android", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(osName, "iOS", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            catch
+            {
+                isMobile = false;
+            }
+            _cachedGodotMobile = isMobile ? 1 : 0;
+            return isMobile;
+        }
+
+        public static bool ShouldRecordTraces()
+        {
+            if (HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                return true;
+            }
+            if (!IsMobilePlatform())
+            {
+                return true;
+            }
+            try
+            {
+                string enableEnv = System.Environment.GetEnvironmentVariable("AITEAMMATE_ENABLE_TRACES");
+                if (!string.IsNullOrEmpty(enableEnv) &&
+                    (enableEnv == "1" || string.Equals(enableEnv, "true", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static readonly FieldInfo _godotInitializedField = typeof(Godot.NativeInterop.NativeFuncs).GetField("initialized", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
 
         public static bool IsGodotInitialized()
@@ -351,6 +421,15 @@ namespace AiTeammate
 
                     BattleTraceCardPlayPatch.ClearPending();
                     BattleTracePotionPatch.ClearPending();
+
+                    if (!ShouldRecordTraces())
+                    {
+                        _isRecording = false;
+                        _disabledThisBattle = true;
+                        _buffer.Length = 0;
+                        _eventCount = 0;
+                        return;
+                    }
 
                     if (state == null && CombatManager.Instance != null)
                     {
@@ -1366,6 +1445,12 @@ namespace AiTeammate
 
         private static void WriteBufferToDisk()
         {
+            if (!ShouldRecordTraces())
+            {
+                _buffer.Length = 0;
+                _eventCount = 0;
+                return;
+            }
             try
             {
                 string dir = WorkerIsolation5_231.ResolveBattleTraceDir();
@@ -2122,6 +2207,10 @@ namespace AiTeammate
             string source,
             string extraFieldsJson = null)
         {
+            if (!BattleTraceRecorder.ShouldRecordTraces())
+            {
+                return;
+            }
             try
             {
                 int floor = 0;
@@ -11737,6 +11826,34 @@ namespace AiTeammate
                 hasLethalOnTarget = false;
                 killEndsFight = false;
             }
+            int aliveReattachCount = 0;
+            int survivingOtherReattach = 0;
+            if (cs != null && cs.Enemies != null)
+            {
+                for (int ri = 0; ri < cs.Enemies.Count; ri++)
+                {
+                    Creature re = cs.Enemies[ri];
+                    if (re == null || !re.IsAlive || re.CurrentHp <= 0) continue;
+                    if (!HasPowerExact(re, "REATTACH_POWER", "ReattachPower")) continue;
+                    int reExtra = (sim != null && sim.SimExtraDamage.ContainsKey(re)) ? sim.SimExtraDamage[re] : 0;
+                    int reRem = re.CurrentHp + Math.Max(0, re.Block) - reExtra;
+                    if (reRem <= 0) continue;
+                    aliveReattachCount++;
+                    if (re != target)
+                    {
+                        bool aoeKillsOther = !singleTargetAttack && effDamage >= reRem;
+                        if (!aoeKillsOther) survivingOtherReattach++;
+                    }
+                }
+            }
+            bool targetHasReattach = target != null && HasPowerExact(target, "REATTACH_POWER", "ReattachPower");
+            if (targetHasReattach && aliveReattachCount >= 2 && survivingOtherReattach > 0)
+            {
+                cardLethalOnTgt = false;
+                hasLethalOnTarget = false;
+                teamLethalOnTarget = false;
+                killEndsFight = false;
+            }
             int slipperyEnemyCount = CountSlipperyEnemies(cs, sim);
             int strangleOnBoard = SumStrangleOnEnemies(cs);
 
@@ -13824,7 +13941,10 @@ namespace AiTeammate
             // must earn exactly the same "finish the weakest enemy" credit a singled-out target does.
             if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && (targetIsLowest || aoeHitsLowest))
             {
-                score += (aliveEnemyCount >= 2 ? 24.0 : 8.0);
+                if (!(aliveReattachCount >= 2 && singleTargetAttack && !aoeHitsLowest))
+                {
+                    score += (aliveEnemyCount >= 2 ? 24.0 : 8.0);
+                }
             }
             bool targetHasScalingThreat = target != null && HasScalingThreatPower(target);
             if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
