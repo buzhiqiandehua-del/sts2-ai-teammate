@@ -556,8 +556,8 @@ class RunClock(object):
     """
 
     def __init__(self, max_wall_sec, startup_patience):
-        self.max_wall_sec = float(max_wall_sec)
-        self.startup_patience = float(startup_patience)
+        self.max_wall_sec = float(resolve_max_wall_sec(2, None) if max_wall_sec is None else max_wall_sec)
+        self.startup_patience = float(startup_patience if startup_patience is not None else 120.0)
         self.run_started_at = None
         self.idle_since = None
         self.runs_started = 0
@@ -801,13 +801,23 @@ def build_env(args, max_runs, summary_path):
     env["AITEAMMATE_TIMESCALE"] = "{0}".format(args.timescale)
     env["AITEAMMATE_STALL_TIMEOUT_SEC"] = "{0}".format(args.stall_timeout)
     env["AITEAMMATE_SUMMARY_PATH"] = summary_path
-    if args.max_floors and args.max_floors > 0:
+    if getattr(args, "max_floors", 0) and args.max_floors > 0:
         env["AITEAMMATE_MAX_FLOORS"] = str(args.max_floors)
     else:
         env.pop("AITEAMMATE_MAX_FLOORS", None)
-    for key, val in (("AITEAMMATE_P1_CHAR", args.p1), ("AITEAMMATE_P2_CHAR", args.p2)):
-        if val and val.upper() != "RANDOM":
-            env[key] = val
+    max_battles = int(getattr(args, "max_battles", 0) or 0)
+    if max_battles > 0:
+        env["AITEAMMATE_MAX_BATTLES"] = str(max_battles)
+    else:
+        env.pop("AITEAMMATE_MAX_BATTLES", None)
+    for key, val in (
+        ("AITEAMMATE_P1_CHAR", getattr(args, "p1", None)),
+        ("AITEAMMATE_P2_CHAR", getattr(args, "p2", None)),
+        ("AITEAMMATE_P3_CHAR", getattr(args, "p3", None)),
+        ("AITEAMMATE_P4_CHAR", getattr(args, "p4", None)),
+    ):
+        if val and str(val).upper() != "RANDOM":
+            env[key] = str(val)
         else:
             env.pop(key, None)
     party_size = getattr(args, "party_size", None)
@@ -854,6 +864,19 @@ def build_env(args, max_runs, summary_path):
         env["AITEAMMATE_SEED_BASE"] = str(int(seed_base))
     else:
         env.pop("AITEAMMATE_SEED_BASE", None)
+    pinned_snap = getattr(args, "pinned_snapshot_dir", None)
+    if pinned_snap:
+        env["AITEAMMATE_PINNED_SNAPSHOT_DIR"] = str(pinned_snap)
+        snap_id = getattr(args, "snapshot_id", None) or os.path.basename(str(pinned_snap).rstrip("/\\"))
+        env["AITEAMMATE_SNAPSHOT_ID"] = str(snap_id)
+    else:
+        env.pop("AITEAMMATE_PINNED_SNAPSHOT_DIR", None)
+        env.pop("AITEAMMATE_SNAPSHOT_ID", None)
+    snap_salt = getattr(args, "snapshot_salt", None)
+    if snap_salt is not None:
+        env["AITEAMMATE_SNAPSHOT_SEED"] = str(int(snap_salt))
+    else:
+        env.pop("AITEAMMATE_SNAPSHOT_SEED", None)
     return env
 
 
@@ -880,7 +903,8 @@ def build_worker_env(args, max_runs, summary_path, worker_id=None, real_appdata=
     else:
         env.pop("AITEAMMATE_WORKER_SAVES_DIR", None)
     seed_base = getattr(args, "seed_base", None)
-    if seed_base is not None and worker_id and worker_id.startswith("w") and worker_id[1:].isdigit():
+    has_pinned_task = bool(getattr(args, "pinned_snapshot_dir", None)) or bool(getattr(args, "snapshot_tasks", None))
+    if not has_pinned_task and seed_base is not None and worker_id and worker_id.startswith("w") and worker_id[1:].isdigit():
         slot_idx = max(0, int(worker_id[1:]) - 1)
         per_worker_stride = max(1, (int(getattr(args, "runs", 1)) + clamp_workers(getattr(args, "workers", 1)) - 1) // clamp_workers(getattr(args, "workers", 1)))
         env["AITEAMMATE_SEED_BASE"] = str(int(seed_base) + slot_idx * per_worker_stride)
@@ -913,17 +937,65 @@ def kill_process(proc, label):
 # --------------------------------------------------------------------------- main
 
 
-def _spawn_worker_slot(slot, exe, sts2_root, args, max_runs_budget, curriculum, curriculum_label, snap_list, real_appdata):
+def _build_task_args(base_args, task):
+    if not task:
+        return base_args
+    task_args = argparse.Namespace(**vars(base_args))
+    snap_dir = task.get("snapshot_dir")
+    if snap_dir:
+        task_args.pinned_snapshot_dir = snap_dir
+        task_args.snapshot_id = task.get("snapshot_id") or os.path.basename(str(snap_dir).rstrip("/\\"))
+    if task.get("seed") is not None:
+        task_args.seed_base = int(task["seed"])
+        task_args.snapshot_salt = int(task["seed"])
+    lineup = task.get("lineup")
+    if isinstance(lineup, (list, tuple)):
+        if len(lineup) >= 1 and lineup[0]:
+            task_args.p1 = lineup[0]
+        if len(lineup) >= 2 and lineup[1]:
+            task_args.p2 = lineup[1]
+        if len(lineup) >= 3 and lineup[2]:
+            task_args.p3 = lineup[2]
+        if len(lineup) >= 4 and lineup[3]:
+            task_args.p4 = lineup[3]
+    return task_args
+
+
+def _apply_task_metadata(rec, task, wall_sec=None, contaminated=False, contam_reason=None):
+    if task:
+        if "pair_idx" in task:
+            rec["pair_idx"] = task["pair_idx"]
+        if task.get("snapshot_id") and not rec.get("snapshot_id"):
+            rec["snapshot_id"] = task["snapshot_id"]
+        if task.get("seed") is not None:
+            rec["seed"] = int(task["seed"])
+        if task.get("lineup"):
+            rec["lineup"] = list(task["lineup"])
+    if wall_sec is not None:
+        rec["wall_sec"] = round(float(wall_sec), 3)
+    if contaminated:
+        rec["contaminated"] = True
+        if contam_reason:
+            rec["contamination_reason"] = contam_reason
+    elif "contaminated" not in rec:
+        rec["contaminated"] = False
+
+
+def _spawn_worker_slot(slot, exe, sts2_root, args, max_runs_budget, curriculum, curriculum_label, snap_list, real_appdata, task=None):
     slot["attempt"] += 1
     attempt = slot["attempt"]
     wid = slot["worker_id"]
+    slot["current_task"] = task
+    effective_args = _build_task_args(args, task)
     if curriculum and slot["saves_dir"]:
-        chosen_snap = random.choice(snap_list)
-        inject_snapshot(chosen_snap, slot["saves_dir"], worker_id=wid)
-        print("[runner][{0}] {1}: injected {2}".format(wid, curriculum_label, os.path.basename(chosen_snap)))
+        chosen_snap = task["snapshot_dir"] if (task and task.get("snapshot_dir")) else random.choice(snap_list)
+        salt = task.get("seed") if (task and task.get("seed") is not None) else getattr(effective_args, "snapshot_salt", None)
+        inject_snapshot(chosen_snap, slot["saves_dir"], salt=salt, worker_id=wid)
+        print("[runner][{0}] {1}: injected {2} (salt={3})".format(
+            wid, curriculum_label, os.path.basename(chosen_snap), salt if salt is not None else "time"))
 
     env = build_worker_env(
-        args,
+        effective_args,
         max_runs_budget,
         slot["summary_path"],
         worker_id=wid,
@@ -946,7 +1018,7 @@ def _spawn_worker_slot(slot, exe, sts2_root, args, max_runs_budget, curriculum, 
         stdin=subprocess.DEVNULL,
     )
     now = time.time()
-    clock = RunClock(args.max_wall_sec, max(120.0, args.stall_timeout + 60.0))
+    clock = RunClock(effective_args.max_wall_sec, max(120.0, effective_args.stall_timeout + 60.0))
     clock.arm_idle(now)
     slot["proc"] = proc
     slot["log_fh"] = log_fh
@@ -954,6 +1026,7 @@ def _spawn_worker_slot(slot, exe, sts2_root, args, max_runs_budget, curriculum, 
     slot["out_tailer"] = TextTailer(log_path)
     slot["clock"] = clock
     slot["attempt_start"] = now
+    slot["attempt_mono_start"] = time.monotonic()
     slot["last_activity"] = now
     slot["saw_run"] = False
 
@@ -1013,21 +1086,37 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
             "saw_run": False,
         })
 
+    snapshot_tasks = list(getattr(args, "snapshot_tasks", None) or [])
+    task_cursor = 0
+    total_target = len(snapshot_tasks) if snapshot_tasks else args.runs
     print("[runner] worker pool : {0} concurrent workers (isolated APPDATA={1})".format(workers, workers_root))
     last_log = time.time()
+    prev_wall = time.time()
+    prev_mono = time.monotonic()
 
     try:
         for idx_slot, slot in enumerate(slots):
-            if len(records) >= args.runs:
+            if len(records) >= total_target:
                 break
-            rem = args.runs - len(records)
+            rem = total_target - len(records)
             if idx_slot >= rem:
                 continue
-            budget = max(1, (rem + workers - 1) // workers)
-            _spawn_worker_slot(slot, exe, sts2_root, args, budget, curriculum, curriculum_label, snap_list, real_appdata)
+            if snapshot_tasks:
+                if task_cursor >= len(snapshot_tasks):
+                    break
+                t = snapshot_tasks[task_cursor]
+                task_cursor += 1
+                _spawn_worker_slot(slot, exe, sts2_root, args, 1, curriculum, curriculum_label, snap_list, real_appdata, task=t)
+            else:
+                budget = max(1, (rem + workers - 1) // workers)
+                _spawn_worker_slot(slot, exe, sts2_root, args, budget, curriculum, curriculum_label, snap_list, real_appdata)
 
-        while len(records) < args.runs:
+        while len(records) < total_target:
             now = time.time()
+            now_mono = time.monotonic()
+            clock_jump = abs((now - prev_wall) - (now_mono - prev_mono))
+            prev_wall = now
+            prev_mono = now_mono
             for slot in slots:
                 if slot["out_tailer"] is not None:
                     for line in slot["out_tailer"].poll():
@@ -1046,15 +1135,27 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                     rec = dict(rec)
                     rec["worker_id"] = slot["worker_id"]
                     rec["run_idx"] = len(records) + 1
+                    wall_sec = max(0.0, time.monotonic() - slot.get("attempt_mono_start", time.monotonic()))
+                    jump_delta = abs((time.time() - slot.get("attempt_start", time.time())) - wall_sec)
+                    contam = jump_delta > 30.0
+                    _apply_task_metadata(
+                        rec,
+                        slot.get("current_task"),
+                        wall_sec=wall_sec,
+                        contaminated=contam,
+                        contam_reason=("wall_clock_jump" if contam else None),
+                    )
+                    if snapshot_tasks:
+                        slot["current_task"] = None
                     records.append(rec)
                     append_jsonl_record(summary_path, rec)
                     print("  [{0}] {1}".format(slot["worker_id"], format_run_line(rec)))
                     s = summarize(records, time.time() - batch_start)
                     print("    progress: {0}/{1} runs  win={2:.0f}%  floors/min={3:.2f}  stall={4}".format(
-                        len(records), args.runs, s["win_rate"], s["floors_per_min"], s["stalls"]))
-                    if len(records) >= args.runs:
+                        len(records), total_target, s["win_rate"], s["floors_per_min"], s["stalls"]))
+                    if len(records) >= total_target:
                         break
-                if len(records) >= args.runs:
+                if len(records) >= total_target:
                     break
 
                 proc = slot["proc"]
@@ -1102,27 +1203,44 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                         "duration_sec": round(now - slot["attempt_start"], 1),
                         "reason": "launcher_wall_clock",
                     }
+                    _apply_task_metadata(
+                        stall_rec,
+                        slot.get("current_task"),
+                        wall_sec=max(0.0, now_mono - slot.get("attempt_mono_start", now_mono)),
+                        contaminated=True,
+                        contam_reason="launcher_wall_clock",
+                    )
+                    if snapshot_tasks:
+                        slot["current_task"] = None
                     records.append(stall_rec)
                     append_jsonl_record(summary_path, stall_rec)
                     print("  [{0}] {1}".format(slot["worker_id"], format_run_line(stall_rec)))
                     need_restart = True
 
-                if need_restart and len(records) < args.runs:
+                if need_restart and len(records) < total_target:
                     if consecutive_empty_exits >= max(3, workers * 2) and args.fail_fast:
                         print("[runner] aborting: {0} consecutive worker attempts produced no run".format(consecutive_empty_exits))
                         return records, batch_start, killed_runs
-                    rem = args.runs - len(records)
-                    active_others = sum(1 for s2 in slots if s2["proc"] is not None)
-                    budget = max(1, (rem + active_others) // (active_others + 1))
-                    _spawn_worker_slot(slot, exe, sts2_root, args, budget, curriculum, curriculum_label, snap_list, real_appdata)
+                    if snapshot_tasks:
+                        next_t = slot.get("current_task")
+                        if next_t is None and task_cursor < len(snapshot_tasks):
+                            next_t = snapshot_tasks[task_cursor]
+                            task_cursor += 1
+                        if next_t is not None:
+                            _spawn_worker_slot(slot, exe, sts2_root, args, 1, curriculum, curriculum_label, snap_list, real_appdata, task=next_t)
+                    else:
+                        rem = total_target - len(records)
+                        active_others = sum(1 for s2 in slots if s2["proc"] is not None)
+                        budget = max(1, (rem + active_others) // (active_others + 1))
+                        _spawn_worker_slot(slot, exe, sts2_root, args, budget, curriculum, curriculum_label, snap_list, real_appdata)
 
-            if len(records) >= args.runs:
+            if len(records) >= total_target:
                 break
             if now - last_log >= 15.0:
                 last_log = now
                 alive = sum(1 for sl in slots if sl["proc"] is not None and sl["proc"].poll() is None)
                 print("[runner]   ... heartbeat: {0}/{1} runs, active_workers={2}/{3}".format(
-                    len(records), args.runs, alive, workers))
+                    len(records), total_target, alive, workers))
             if consecutive_empty_exits >= max(3, workers * 2) and args.fail_fast:
                 print("[runner] aborting: {0} consecutive worker attempts produced no run".format(consecutive_empty_exits))
                 break
@@ -1152,6 +1270,8 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
 
 def run_batch(args):
     args.workers = clamp_workers(getattr(args, "workers", 1))
+    if getattr(args, "max_wall_sec", None) is None:
+        args.max_wall_sec = resolve_max_wall_sec(getattr(args, "party_size", 2), None)
     sts2_root = resolve_sts2_root(args.sts2_root)
     exe = os.path.join(sts2_root, "SlayTheSpire2.exe")
     if not os.path.exists(exe):
@@ -1191,10 +1311,12 @@ def run_batch(args):
     curriculum = bool(enabled_curricula)
     curriculum_label = enabled_curricula[0].lstrip("-") if curriculum else ""
     snap_list = []
+    snapshot_tasks = list(getattr(args, "snapshot_tasks", None) or [])
+    target_runs = len(snapshot_tasks) if snapshot_tasks else args.runs
     if curriculum:
         if curriculum_act2:
             snap_dir = resolve_snapshot_dir(getattr(args, "snapshot_dir", None))
-            snap_list = list_act2_snapshots(snap_dir, party_size=args.party_size)
+            snap_list = [t["snapshot_dir"] for t in snapshot_tasks if t.get("snapshot_dir")] if snapshot_tasks else list_act2_snapshots(snap_dir, party_size=args.party_size)
             if not snap_list:
                 print("[runner] ERROR: --act2-curriculum requires at least 1 Act 2 snapshot in {0}. Run normal mode first to collect snapshots.".format(snap_dir))
                 return 2
@@ -1229,7 +1351,7 @@ def run_batch(args):
         if args.auto_train:
             run_auto_train()
         run_macro_health_check(summary_path)
-        ok = len(records) >= args.runs and summary["runs"] > 0
+        ok = len(records) >= target_runs and summary["runs"] > 0
         return 0 if ok else 1
 
     tailer = JsonlTailer(summary_path, skip_lines=pre_existing)
@@ -1252,14 +1374,18 @@ def run_batch(args):
             curriculum_label, len(snap_list), snap_dir, len(backed)))
 
     try:
-        while len(records) < args.runs:
-            remaining = args.runs - len(records)
+        while len(records) < target_runs:
+            cur_task = snapshot_tasks[len(records)] if (snapshot_tasks and len(records) < len(snapshot_tasks)) else None
+            effective_args = _build_task_args(args, cur_task)
+            remaining = 1 if snapshot_tasks else (args.runs - len(records))
             attempt += 1
             if curriculum:
-                chosen_snap = random.choice(snap_list)
-                inject_snapshot(chosen_snap, saves_dir)
-                print("[runner] {0}: injected {1}".format(curriculum_label, os.path.basename(chosen_snap)))
-            env = build_env(args, remaining, summary_path)
+                chosen_snap = cur_task["snapshot_dir"] if (cur_task and cur_task.get("snapshot_dir")) else random.choice(snap_list)
+                salt = cur_task.get("seed") if (cur_task and cur_task.get("seed") is not None) else getattr(effective_args, "snapshot_salt", None)
+                inject_snapshot(chosen_snap, saves_dir, salt=salt)
+                print("[runner] {0}: injected {1} (salt={2})".format(
+                    curriculum_label, os.path.basename(chosen_snap), salt if salt is not None else "time"))
+            env = build_env(effective_args, remaining, summary_path)
             print("")
             print("[runner] attempt #{0}: launching headless process for {1} run(s)".format(attempt, remaining))
             # Stdout goes to a file, NOT a pipe: the game is extremely chatty and a pipe would
@@ -1279,12 +1405,13 @@ def run_batch(args):
             )
             out_tailer = TextTailer(log_path)
             attempt_start = time.time()
+            attempt_mono_start = time.monotonic()
             last_activity = attempt_start
             last_log = time.time()
             # "Started" is detected from the mod's own run_start log line, NOT from a completed run
             # record: a legitimate full run produces no record for many minutes, so keying startup
             # patience off records would kill every healthy run.
-            clock = RunClock(args.max_wall_sec, max(120.0, args.stall_timeout + 60.0))
+            clock = RunClock(effective_args.max_wall_sec, max(120.0, effective_args.stall_timeout + 60.0))
             clock.arm_idle(attempt_start)
             saw_run = False
 
@@ -1305,6 +1432,16 @@ def run_batch(args):
                     # must not inherit the previous run's wall clock.
                     clock.on_run_record(last_activity)
                     consecutive_failures = 0
+                    rec = dict(rec)
+                    wall_sec = max(0.0, time.monotonic() - attempt_mono_start)
+                    contam = abs((time.time() - attempt_start) - wall_sec) > 30.0
+                    _apply_task_metadata(
+                        rec,
+                        cur_task,
+                        wall_sec=wall_sec,
+                        contaminated=contam,
+                        contam_reason=("wall_clock_jump" if contam else None),
+                    )
                     records.append(rec)
                     print("  " + format_run_line(rec))
                     s = summarize(records, time.time() - batch_start)
@@ -1337,16 +1474,16 @@ def run_batch(args):
                 run_elapsed = clock.run_elapsed(now)
                 if clock.wall_exceeded(now):
                     print("[runner] per-run wall clock exceeded ({0:.0f}s since run start, limit {1:.0f}s) -> killing".format(
-                        run_elapsed, args.max_wall_sec))
+                        run_elapsed, effective_args.max_wall_sec))
                     kill_process(proc, "wall-clock")
                     killed_runs += 1
                     # The run that was in flight never produced a record: count it as a stall so the
                     # batch still terminates and the summary stays honest.
-                    records.append({
+                    stall_rec = {
                         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         "run_idx": len(records) + 1,
-                        "p1_char": args.p1,
-                        "p2_char": args.p2,
+                        "p1_char": effective_args.p1,
+                        "p2_char": effective_args.p2,
                         "result": STALL,
                         "act": 0,
                         "floor": 0,
@@ -1354,7 +1491,15 @@ def run_batch(args):
                         "avg_hp_loss": 0.0,
                         "duration_sec": round(now - attempt_start, 1),
                         "reason": "launcher_wall_clock",
-                    })
+                    }
+                    _apply_task_metadata(
+                        stall_rec,
+                        cur_task,
+                        wall_sec=max(0.0, time.monotonic() - attempt_mono_start),
+                        contaminated=True,
+                        contam_reason="launcher_wall_clock",
+                    )
+                    records.append(stall_rec)
                     print("  " + format_run_line(records[-1]))
                     break
 
@@ -1475,10 +1620,13 @@ def parse_args(argv):
     p.add_argument("--timescale", type=float, default=8.0, help="Engine.TimeScale (default 8.0, clamped [1,20])")
     p.add_argument("--p1", default="RANDOM", help="P1 character id or RANDOM")
     p.add_argument("--p2", default="RANDOM", help="P2 character id or RANDOM")
+    p.add_argument("--p3", default="RANDOM", help="P3 character id or RANDOM")
+    p.add_argument("--p4", default="RANDOM", help="P4 character id or RANDOM")
     p.add_argument("--party-size", type=int, choices=[2, 3, 4], default=2, help="Local squad size: 2, 3, or 4")
     p.add_argument("--stall-timeout", type=float, default=90.0, help="in-process stall timeout seconds (default 90)")
     p.add_argument("--max-wall-sec", type=float, default=None, help="hard per-run wall clock seconds (default 600 for 2P/3P, 900 for 4P)")
     p.add_argument("--max-floors", type=int, default=0, help="optional floor cap for fast smoke tests")
+    p.add_argument("--max-battles", type=int, default=0, help="optional combat count cap (e.g. 1 for single-battle curriculum)")
     p.add_argument("--summary-path", default=None, help="override headless_runs.jsonl path")
     p.add_argument("--sts2-root", default=None, help="Slay the Spire 2 install directory")
     p.add_argument("--auto-train", action="store_true", help="run train_from_traces.py after the batch")

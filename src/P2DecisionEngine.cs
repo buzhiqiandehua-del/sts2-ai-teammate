@@ -4005,6 +4005,13 @@ namespace AiTeammate
             return cands;
         }
 
+        public static bool IsMobileSmoothCombatAiActive()
+        {
+            return !HeadlessClimbRuntime.IsHeadlessActive
+                && FlowCoordinator.IsMobilePlatform()
+                && !FlowCoordinator.IsHighPerformanceCombatAiEffective();
+        }
+
         public static double EvaluateTerminalBeamScore(CombatState cs, Player actor, int startEnergy, BeamNode node)
         {
             if (node == null) return -9999.0;
@@ -5143,6 +5150,10 @@ namespace AiTeammate
             // #5.193 Task 1: bounded NNUE-style residual on top of the handcrafted terminal score.
             // The evaluator itself returns 0.0 for hard-veto scores (<= -900) and lethal incoming
             // lines, so this term can never rescue a losing/hard-rejected sequence.
+            if (IsMobileSmoothCombatAiActive())
+            {
+                return finalScore5193;
+            }
             double nnueResidual5193 = CombatNnueEvaluator5_193.TerminalResidual(
                 cs, actor, node.Sim, node.Energy,
                 netHpLoss + selfLoss,
@@ -7098,6 +7109,18 @@ namespace AiTeammate
                             }
                         }
                     }
+                    if (hitExact && !HeadlessClimbRuntime.IsHeadlessActive && !isReadOnlyPreview && !FlowCoordinator.ShowSearchTreeUi
+                        && cached.PlannedActions != null && cached.ConsumedSteps < cached.PlannedActions.Count)
+                    {
+                        for (int ci = cached.ConsumedSteps; ci < cached.PlannedActions.Count; ci++)
+                        {
+                            result.Add(cached.PlannedActions[ci]);
+                        }
+                        if (result.Count > 0)
+                        {
+                            return result;
+                        }
+                    }
                     if (hitExact || hitStep)
                     {
                         if (hitStep && !isReadOnlyPreview)
@@ -7197,17 +7220,19 @@ namespace AiTeammate
                 int maxBeamNodes, maxBeamWidth;
                 GetEffectiveBeamBudget(cs, out maxBeamNodes, out maxBeamWidth);
                 double smoothTimeBudgetMs = GetEffectiveBeamTimeBudgetMs();
+                bool enforceLegacyWallCap = !HeadlessClimbRuntime.IsHeadlessActive;
+                bool isMobileSmooth = IsMobileSmoothCombatAiActive();
                 bool beamTimeBudgetHit = false;
                 int maxDepth = Math.Min(10, p2.PlayerCombatState.Hand.Cards.Count + (p2.PotionSlots != null ? p2.PotionSlots.Count : 0));
                 for (int depth = 0; depth < maxDepth; depth++)
                 {
-                    if (depth > 0 && (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
+                    if (depth > 0 && ((enforceLegacyWallCap && sw.ElapsedMilliseconds >= 350) || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
                     if (depth > 0 && smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs) break;
                     var nextBeam = new List<BeamNode>();
                     for (int bi = 0; bi < beam.Count; bi++)
                     {
                         BeamNode node = beam[bi];
-                        if (depth > 0 && (sw.ElapsedMilliseconds >= 350 || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
+                        if (depth > 0 && ((enforceLegacyWallCap && sw.ElapsedMilliseconds >= 350) || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
                         if (depth > 0 && smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
                         {
                             beamTimeBudgetHit = true;
@@ -7367,13 +7392,16 @@ namespace AiTeammate
                                 }
                             }
                             scored.Add(new KeyValuePair<double, NativePlannedAction>(s + orderBonus, cand));
-                            if (depth > 0 && smoothTimeBudgetMs > 0.0 && ((ci + 1) & 15) == 0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                            bool stopScoringByBudget = smoothTimeBudgetMs > 0.0
+                                && ((depth > 0 && ((ci + 1) & 15) == 0) || (isMobileSmooth && depth == 0 && ci >= 7 && ((ci + 1) & 3) == 0))
+                                && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs;
+                            if (stopScoringByBudget)
                             {
                                 beamTimeBudgetHit = true;
                                 break;
                             }
                         }
-                        if (beamTimeBudgetHit) break;
+                        if (beamTimeBudgetHit && (depth > 0 || scored.Count == 0)) break;
                         scored.Sort(delegate(KeyValuePair<double, NativePlannedAction> a, KeyValuePair<double, NativePlannedAction> b)
                         {
                             return b.Key.CompareTo(a.Key);
@@ -7424,7 +7452,10 @@ namespace AiTeammate
                                 bestCompleteTerminal = termChild;
                                 bestComplete = child;
                             }
-                            if (depth > 0 && smoothTimeBudgetMs > 0.0 && (nodesEvaluated & 15) == 0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                            bool stopExpandByBudget = smoothTimeBudgetMs > 0.0
+                                && ((depth > 0 && (nodesEvaluated & 15) == 0) || (isMobileSmooth && depth == 0 && ti >= 0))
+                                && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs;
+                            if (stopExpandByBudget)
                             {
                                 beamTimeBudgetHit = true;
                                 break;
@@ -7623,11 +7654,14 @@ namespace AiTeammate
                 PerfDiagTracker.RecordBeamSearch(sw.Elapsed.TotalMilliseconds, nodesEvaluated);
                 // #5.152 Capture SearchTreeDebugSnapshot for live Godot inspector UI
                 SearchTreeDebugSnapshot capturedSnap = null;
-                try
+                if (FlowCoordinator.ShowSearchTreeUi || HeadlessClimbRuntime.IsHeadlessActive)
                 {
-                    capturedSnap = CaptureSearchTreeSnapshot(cs, p2, startEnergy, bestComplete, allCandidateNodes, nodesEvaluated, sw.ElapsedMilliseconds);
+                    try
+                    {
+                        capturedSnap = CaptureSearchTreeSnapshot(cs, p2, startEnergy, bestComplete, allCandidateNodes, nodesEvaluated, sw.ElapsedMilliseconds);
+                    }
+                    catch { }
                 }
-                catch { }
 
                 if (TestPlayableOverride == null)
                 {

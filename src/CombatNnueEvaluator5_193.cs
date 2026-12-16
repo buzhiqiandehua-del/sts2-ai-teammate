@@ -6,8 +6,10 @@
 // file disables the evaluator (returns 0.0) with ONE warning. No external ML runtime is used.
 
 using System;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -25,6 +27,9 @@ namespace AiTeammate
         public const int WeightCount = 5249;
         public const int WeightCountV2 = 5761;
         public const double MaxResidual = 15.0;
+        public const string EnvResidualMult = "AITEAMMATE_NNUE_RESIDUAL_MULT";
+        public const double MinResidualMult = 0.0;
+        public const double MaxResidualMult = 5.0;
 
         public static readonly string[] FeatureNames = new string[]
         {
@@ -52,6 +57,7 @@ namespace AiTeammate
         static string _loadedPath = "";
         static string _lastLoggedEnvOverridePath = "";
         static string _lastWarnedMissingEnvPath = "";
+        static double _lastLoggedResidualMult = 1.0;
         static long _lastProbeTick;
         static object _loadLock = new object();
         static long _lastWriteUtc;
@@ -96,6 +102,45 @@ namespace AiTeammate
         public static int LoadedVersion { get { return _loadedVersion; } }
         public static string LoadedPath { get { return _loadedPath; } }
         public static double LoadedAlpha { get { return _alpha; } }
+
+        public static double ParseResidualMult(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return 1.0;
+            double v;
+            if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v)
+                || double.IsNaN(v) || double.IsInfinity(v))
+            {
+                return 1.0;
+            }
+            if (v < MinResidualMult) return MinResidualMult;
+            if (v > MaxResidualMult) return MaxResidualMult;
+            return v;
+        }
+
+        public static double GetResidualMult()
+        {
+            double m = 1.0;
+            try
+            {
+                string raw = Environment.GetEnvironmentVariable(EnvResidualMult);
+                m = ParseResidualMult(raw);
+                if (Math.Abs(m - 1.0) > 1e-12 && Math.Abs(_lastLoggedResidualMult - m) > 1e-12)
+                {
+                    _lastLoggedResidualMult = m;
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "[AiTeammate][NNUE] override=env {0}={1:0.###}",
+                        EnvResidualMult, m));
+                }
+            }
+            catch { }
+            return m;
+        }
+
+        public static void ResetOverrideLogForTest()
+        {
+            _lastLoggedResidualMult = 1.0;
+        }
 
         /// <summary>Candidate paths: experimental env override -> legacy env -> assembly dllDir -> STS2_ROOT -> game root/mods/AiTeammate.</summary>
         public static string ResolveDefaultPath(string dllDirOverride, string baseDirOverride)
@@ -235,8 +280,10 @@ namespace AiTeammate
                     _loadedPath = path;
                     _lastWriteUtc = write;
                     int pCount = (version >= Version) ? WeightCountV2 : WeightCount;
+                    double resMult = GetResidualMult();
                     try { BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] loaded " + path
-                        + " version=" + version + " params=" + pCount); }
+                        + " version=" + version + " params=" + pCount
+                        + (Math.Abs(resMult - 1.0) > 1e-12 ? string.Format(CultureInfo.InvariantCulture, " residual_mult={0:0.###}", resMult) : "")); }
                     catch { }
                     return true;
                 }
@@ -550,14 +597,76 @@ namespace AiTeammate
             }
         }
 
+        private static readonly ConcurrentDictionary<Type, PropertyInfo> _actPropCache = new ConcurrentDictionary<Type, PropertyInfo>();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo> _currentRoomPropCache = new ConcurrentDictionary<Type, PropertyInfo>();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo> _roomTypePropCache = new ConcurrentDictionary<Type, PropertyInfo>();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo> _encounterPropCache = new ConcurrentDictionary<Type, PropertyInfo>();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo> _encRoomTypePropCache = new ConcurrentDictionary<Type, PropertyInfo>();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo> _encIdPropCache = new ConcurrentDictionary<Type, PropertyInfo>();
+
+        static PropertyInfo GetCachedProp(ConcurrentDictionary<Type, PropertyInfo> cache, Type t, string propName)
+        {
+            if (t == null) return null;
+            PropertyInfo prop;
+            if (cache.TryGetValue(t, out prop)) return prop;
+            prop = t.GetProperty(propName);
+            cache[t] = prop;
+            return prop;
+        }
+
+        internal static int ReadActFromRunState(object rs)
+        {
+            try
+            {
+                if (rs == null) return 0;
+                PropertyInfo p = GetCachedProp(_actPropCache, rs.GetType(), "Act");
+                if (p != null) return Convert.ToInt32(p.GetValue(rs, null));
+            }
+            catch { }
+            return 0;
+        }
+
+        internal static void ReadRoomFlagsFromRunState(object rs, ref float elite, ref float boss)
+        {
+            try
+            {
+                if (rs == null) return;
+                PropertyInfo rp = GetCachedProp(_currentRoomPropCache, rs.GetType(), "CurrentRoom");
+                object room = rp != null ? rp.GetValue(rs, null) : null;
+                if (room == null) return;
+                PropertyInfo tp = GetCachedProp(_roomTypePropCache, room.GetType(), "RoomType");
+                object roomTypeVal = tp != null ? tp.GetValue(room, null) : null;
+                string s = roomTypeVal != null ? roomTypeVal.ToString() : "";
+                if (s.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0) elite = 1f;
+                if (s.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0) boss = 1f;
+                if (elite < 0.5f && boss < 0.5f)
+                {
+                    PropertyInfo ep = GetCachedProp(_encounterPropCache, room.GetType(), "Encounter");
+                    object enc = ep != null ? ep.GetValue(room, null) : null;
+                    if (enc != null)
+                    {
+                        Type encType = enc.GetType();
+                        PropertyInfo etp = GetCachedProp(_encRoomTypePropCache, encType, "RoomType");
+                        object etVal = etp != null ? etp.GetValue(enc, null) : null;
+                        string ets = etVal != null ? etVal.ToString() : "";
+                        PropertyInfo eip = GetCachedProp(_encIdPropCache, encType, "Id");
+                        object eiVal = eip != null ? eip.GetValue(enc, null) : null;
+                        string eis = eiVal != null ? eiVal.ToString() : "";
+                        string comb = ets + " " + eis;
+                        if (comb.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0) boss = 1f;
+                        else if (comb.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0) elite = 1f;
+                    }
+                }
+            }
+            catch { }
+        }
+
         static int ReadAct()
         {
             try
             {
                 object rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
-                if (rs == null) return 0;
-                System.Reflection.PropertyInfo p = rs.GetType().GetProperty("Act");
-                if (p != null) return Convert.ToInt32(p.GetValue(rs, null));
+                return ReadActFromRunState(rs);
             }
             catch { }
             return 0;
@@ -568,29 +677,7 @@ namespace AiTeammate
             try
             {
                 object rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
-                if (rs == null) return;
-                System.Reflection.PropertyInfo rp = rs.GetType().GetProperty("CurrentRoom");
-                object room = rp != null ? rp.GetValue(rs, null) : null;
-                if (room == null) return;
-                System.Reflection.PropertyInfo tp = room.GetType().GetProperty("RoomType");
-                string s = tp != null && tp.GetValue(room, null) != null ? tp.GetValue(room, null).ToString() : "";
-                if (s.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0) elite = 1f;
-                if (s.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0) boss = 1f;
-                if (elite < 0.5f && boss < 0.5f)
-                {
-                    System.Reflection.PropertyInfo ep = room.GetType().GetProperty("Encounter");
-                    object enc = ep != null ? ep.GetValue(room, null) : null;
-                    if (enc != null)
-                    {
-                        System.Reflection.PropertyInfo etp = enc.GetType().GetProperty("RoomType");
-                        string ets = etp != null && etp.GetValue(enc, null) != null ? etp.GetValue(enc, null).ToString() : "";
-                        System.Reflection.PropertyInfo eip = enc.GetType().GetProperty("Id");
-                        string eis = eip != null && eip.GetValue(enc, null) != null ? eip.GetValue(enc, null).ToString() : "";
-                        string comb = ets + " " + eis;
-                        if (comb.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0) boss = 1f;
-                        else if (comb.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0) elite = 1f;
-                    }
-                }
+                ReadRoomFlagsFromRunState(rs, ref elite, ref boss);
             }
             catch { }
         }
@@ -621,7 +708,9 @@ namespace AiTeammate
             if (!ForwardRaw(_raw, out v)) return 0.0;
             double r = _alpha * _scale * v;
             if (double.IsNaN(r) || double.IsInfinity(r)) { Warn("nan-residual"); return 0.0; }
-            return Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+            double baseRes = Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+            double mult = GetResidualMult();
+            return (mult == 1.0) ? baseRes : (baseRes * mult);
         }
 
         /// <summary>
@@ -654,7 +743,9 @@ namespace AiTeammate
             rawTanh = v;
             double r = _alpha * _scale * v;
             if (double.IsNaN(r) || double.IsInfinity(r)) return false;
-            weightedResidual = Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+            double baseRes = Math.Max(-MaxResidual, Math.Min(MaxResidual, r));
+            double mult = GetResidualMult();
+            weightedResidual = (mult == 1.0) ? baseRes : (baseRes * mult);
             return true;
         }
     }

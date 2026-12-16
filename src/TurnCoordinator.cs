@@ -288,6 +288,35 @@ namespace AiTeammate
 
 		public static int P2PlanLengthThisTurn = -1;
 
+		private static bool _handVisualsDirty = false;
+
+		private static int _lastObservedP1Energy = -1;
+
+		private static int _lastObservedP1HandCount = -1;
+
+		private static bool _actionQueueSetLookupDone = false;
+
+		private static FieldInfo _fieldActionQueueSetActionQueues = null;
+
+		private static Type _cachedActionQueueEntryType = null;
+
+		private static FieldInfo _fieldActionQueueOwnerId = null;
+
+		private static FieldInfo _fieldActionQueueActions = null;
+
+		private static bool _p2QueueActionQueuesLookupDone = false;
+
+		private static FieldInfo _fieldP2QueueActionQueues = null;
+
+		private static Type _cachedP2QueueValueType = null;
+
+		private static PropertyInfo _propP2QueueValueCount = null;
+
+		public static void MarkPlayerHandVisualsDirty()
+		{
+			_handVisualsDirty = true;
+		}
+
 		public static int P2PlannedCardActionsThisTurn = 0;
 
 		public static int P2EnqueuedCardActionsThisTurn = 0;
@@ -1713,7 +1742,12 @@ namespace AiTeammate
 				if (RunManager.Instance != null && RunManager.Instance.ActionQueueSet != null)
 				{
 					ActionQueueSet actionQueueSet = RunManager.Instance.ActionQueueSet;
-					FieldInfo fieldInfo = AccessTools.Field(actionQueueSet.GetType(), "_actionQueues");
+					if (!_actionQueueSetLookupDone)
+					{
+						_fieldActionQueueSetActionQueues = AccessTools.Field(actionQueueSet.GetType(), "_actionQueues");
+						_actionQueueSetLookupDone = true;
+					}
+					FieldInfo fieldInfo = _fieldActionQueueSetActionQueues;
 					if (fieldInfo != null)
 					{
 						IList list = fieldInfo.GetValue(actionQueueSet) as IList;
@@ -1725,8 +1759,15 @@ namespace AiTeammate
 								{
 									continue;
 								}
-								FieldInfo fieldInfo2 = AccessTools.Field(item.GetType(), "ownerId");
-								FieldInfo fieldInfo3 = AccessTools.Field(item.GetType(), "actions");
+								Type itemType = item.GetType();
+								if (_cachedActionQueueEntryType != itemType)
+								{
+									_fieldActionQueueOwnerId = AccessTools.Field(itemType, "ownerId");
+									_fieldActionQueueActions = AccessTools.Field(itemType, "actions");
+									_cachedActionQueueEntryType = itemType;
+								}
+								FieldInfo fieldInfo2 = _fieldActionQueueOwnerId;
+								FieldInfo fieldInfo3 = _fieldActionQueueActions;
 								if (fieldInfo2 != null && fieldInfo3 != null)
 								{
 									ulong num = (ulong)fieldInfo2.GetValue(item);
@@ -3371,6 +3412,9 @@ namespace AiTeammate
 				IsTerminalCombatFinalized = false;
 				HasLoggedTerminalCombatFinalized = false;
 				ResetTrackedPotionOps(source);
+				_handVisualsDirty = false;
+				_lastObservedP1Energy = -1;
+				_lastObservedP1HandCount = -1;
 			}
 			if (source == "SetUpCombat" || source == "CombatStart" || flag)
 			{
@@ -3492,6 +3536,9 @@ namespace AiTeammate
 			StallRecalcTime = DateTime.MinValue;
 			StallForceEndTurnTriggered = false;
 			IsDeploying = false;
+			_handVisualsDirty = false;
+			_lastObservedP1Energy = -1;
+			_lastObservedP1HandCount = -1;
 			ResetP2PendingChoiceCount(reason ?? "combat-end");
 		}
 
@@ -5136,6 +5183,11 @@ namespace AiTeammate
 					{
 						return;
 					}
+					if (IsPlayer1HandBusy(instance2))
+					{
+						_handVisualsDirty = true;
+						return;
+					}
 					ulong player1NetId = GetPlayer1NetId();
 					IReadOnlyList<NHandCardHolder> activeHolders = instance2.ActiveHolders;
 					if (activeHolders == null)
@@ -5153,6 +5205,7 @@ namespace AiTeammate
 							}
 						}
 					}
+					_handVisualsDirty = false;
 				}
 				finally
 				{
@@ -5718,6 +5771,7 @@ namespace AiTeammate
 				int num3 = ((instance2.ActiveHolders != null) ? instance2.ActiveHolders.Count : 0);
 				GD.Print(string.Format("[AiTeammate][Coord] hand-holder-purge-rebuild purged={0} rebuilt={1} p1={2} dead={3}", count, num3, player1.NetId, flag));
 				GD.Print("[AiTeammate][Coord] Hand container successfully rebound to Player 1 (" + player1.NetId + "). alive=" + !flag + " cardCount=" + num3 + " purgedNodes=" + count);
+				MarkPlayerHandVisualsDirty();
 			}
 			catch (Exception ex)
 			{
@@ -9105,7 +9159,12 @@ namespace AiTeammate
 				{
 					return 0;
 				}
-				FieldInfo fieldInfo = AccessTools.Field(typeof(ActionQueueSet), "_actionQueues") ?? AccessTools.Field(typeof(ActionQueueSet), "actionQueues");
+				if (!_p2QueueActionQueuesLookupDone)
+				{
+					_fieldP2QueueActionQueues = AccessTools.Field(typeof(ActionQueueSet), "_actionQueues") ?? AccessTools.Field(typeof(ActionQueueSet), "actionQueues");
+					_p2QueueActionQueuesLookupDone = true;
+				}
+				FieldInfo fieldInfo = _fieldP2QueueActionQueues;
 				if (fieldInfo != null)
 				{
 					object value = fieldInfo.GetValue(actionQueueSet);
@@ -9131,7 +9190,13 @@ namespace AiTeammate
 								{
 									return 0;
 								}
-								PropertyInfo property = value2.GetType().GetProperty("Count");
+								Type valueType = value2.GetType();
+								if (_cachedP2QueueValueType != valueType)
+								{
+									_propP2QueueValueCount = valueType.GetProperty("Count");
+									_cachedP2QueueValueType = valueType;
+								}
+								PropertyInfo property = _propP2QueueValueCount;
 								return (property != null) ? ((int)property.GetValue(value2, null)) : 0;
 							}
 						}
@@ -10180,7 +10245,30 @@ namespace AiTeammate
 				CheckHandOwnershipGuard(utcNow);
 				if (!IsDeploying && LocalContext.NetId == GetPlayer1NetId())
 				{
-					RefreshPlayerHandVisuals(null);
+					ulong p1NetIdForDirty = GetPlayer1NetId();
+					if (state != null && state.Players != null)
+					{
+						for (int pi = 0; pi < state.Players.Count; pi++)
+						{
+							Player p1Candidate = state.Players[pi];
+							if (p1Candidate != null && p1Candidate.NetId == p1NetIdForDirty && p1Candidate.PlayerCombatState != null)
+							{
+								int p1Energy = p1Candidate.PlayerCombatState.Energy;
+								int p1HandCount = (p1Candidate.PlayerCombatState.Hand != null && p1Candidate.PlayerCombatState.Hand.Cards != null) ? p1Candidate.PlayerCombatState.Hand.Cards.Count : -1;
+								if (p1Energy != _lastObservedP1Energy || p1HandCount != _lastObservedP1HandCount)
+								{
+									_lastObservedP1Energy = p1Energy;
+									_lastObservedP1HandCount = p1HandCount;
+									_handVisualsDirty = true;
+								}
+								break;
+							}
+						}
+					}
+					if (_handVisualsDirty)
+					{
+						RefreshPlayerHandVisuals(state);
+					}
 				}
 				if (IsWaiting)
 				{

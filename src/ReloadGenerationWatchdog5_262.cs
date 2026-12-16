@@ -125,12 +125,21 @@ namespace AiTeammate
                     if (combatChanged) Interlocked.Increment(ref _combatGen);
                 }
 
-                // Update tracked references cleanly
-                _lastRunRef = runState != null ? new WeakReference(runState) : null;
-                _lastRoomRef = currentRoom != null ? new WeakReference(currentRoom) : null;
+                // Update tracked references cleanly without allocating redundant WeakReferences
+                if (!object.ReferenceEquals(prevRun, runState) || (runState == null && _lastRunRef != null))
+                {
+                    _lastRunRef = runState != null ? new WeakReference(runState) : null;
+                }
+                if (!object.ReferenceEquals(prevRoom, currentRoom) || (currentRoom == null && _lastRoomRef != null))
+                {
+                    _lastRoomRef = currentRoom != null ? new WeakReference(currentRoom) : null;
+                }
                 if (combatState != null)
                 {
-                    _lastCombatRef = new WeakReference(combatState);
+                    if (!object.ReferenceEquals(prevCombat, combatState))
+                    {
+                        _lastCombatRef = new WeakReference(combatState);
+                    }
                     _lastCombatRound = combatRound > 0 ? combatRound : (combatChanged ? -1 : _lastCombatRound);
                 }
                 else

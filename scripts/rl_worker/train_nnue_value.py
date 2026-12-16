@@ -56,6 +56,144 @@ SCHEMA_NAME = "aiteammate_nnue_value_v2"
 DEFAULT_OUT_PATH = r"F:\dev\AiTeammate\scratch\exp_v13\nnue_value_weights_v2.json"
 DEFAULT_MIRROR_PATH = ""
 _REPO_ROOT = os.path.normcase(os.path.normpath(os.path.abspath(os.path.join(_THIS_DIR, "..", ".."))))
+FREEZE_MODES = ("none", "backbone_except_new_cols", "input_legacy_only")
+
+
+def parse_feature_mask_args(mask_features: str = "", active_new_features: str = None) -> list:
+    """Resolve sorted unique feature indices [0..INPUT_DIM-1] to zero-mask."""
+    mask_str = str(mask_features or "").strip()
+    if active_new_features is not None:
+        if mask_str:
+            raise ValueError("--mask-features and --active-new-features are mutually exclusive")
+        raw = str(active_new_features).strip()
+        active = set()
+        if raw and raw.lower() != "none":
+            for tok in raw.split(","):
+                t = tok.strip()
+                if not t:
+                    continue
+                try:
+                    idx = int(t)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid feature index '{t}' in --active-new-features") from exc
+                if idx < LEGACY_INPUT_DIM_V1 or idx >= INPUT_DIM:
+                    raise ValueError(
+                        f"--active-new-features index {idx} out of range [{LEGACY_INPUT_DIM_V1}, {INPUT_DIM - 1}]"
+                    )
+                active.add(idx)
+        return [i for i in range(LEGACY_INPUT_DIM_V1, INPUT_DIM) if i not in active]
+
+    if not mask_str or mask_str.lower() == "none":
+        return []
+    masked = set()
+    for tok in mask_str.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        try:
+            idx = int(t)
+        except ValueError as exc:
+            raise ValueError(f"Invalid feature index '{t}' in --mask-features") from exc
+        if idx < 0 or idx >= INPUT_DIM:
+            raise ValueError(f"--mask-features index {idx} out of range [0, {INPUT_DIM - 1}]")
+        masked.add(idx)
+    return sorted(masked)
+
+
+def apply_feature_mask_to_net(net, masked_features) -> None:
+    """Zero out W1 columns corresponding to masked features in-place."""
+    if not masked_features or not net:
+        return
+    mset = set(int(i) for i in masked_features if 0 <= int(i) < INPUT_DIM)
+    if not mset:
+        return
+    for row in net["w1"]:
+        for i in mset:
+            row[i] = 0.0
+
+
+def compute_raw_new_feature_stats(samples) -> dict:
+    """Compute pre-mask non-zero rate, mean, and std for f[48..55]."""
+    stats = {}
+    n = len(samples)
+    for i in range(LEGACY_INPUT_DIM_V1, INPUT_DIM):
+        if n == 0:
+            stats[i] = {"nonzero_rate": 0.0, "mean": 0.0, "std": 0.0}
+            continue
+        vals = [float(s["x"][i]) for s in samples]
+        nz = sum(1 for v in vals if abs(v) > 1e-9) / float(n)
+        m = sum(vals) / float(n)
+        var = sum((v - m) ** 2 for v in vals) / float(n)
+        stats[i] = {"nonzero_rate": nz, "mean": m, "std": math.sqrt(var)}
+    return stats
+
+
+def compute_legacy_drift(net, ref_net) -> dict:
+    """Compute max_abs_diff and l2_diff across all 5,249 legacy v1 parameters."""
+    if net is None or ref_net is None:
+        return {"max_abs_diff": 0.0, "l2_diff": 0.0, "param_count": 0}
+    max_abs = 0.0
+    sq_sum = 0.0
+    count = 0
+    for o in range(HIDDEN1):
+        r1 = net["w1"][o]
+        r0 = ref_net["w1"][o]
+        for i in range(LEGACY_INPUT_DIM_V1):
+            d = abs(float(r1[i]) - float(r0[i]))
+            if d > max_abs:
+                max_abs = d
+            sq_sum += d * d
+            count += 1
+    for o in range(HIDDEN1):
+        d = abs(float(net["b1"][o]) - float(ref_net["b1"][o]))
+        if d > max_abs:
+            max_abs = d
+        sq_sum += d * d
+        count += 1
+    for o in range(HIDDEN2):
+        r1 = net["w2"][o]
+        r0 = ref_net["w2"][o]
+        for i in range(HIDDEN1):
+            d = abs(float(r1[i]) - float(r0[i]))
+            if d > max_abs:
+                max_abs = d
+            sq_sum += d * d
+            count += 1
+    for o in range(HIDDEN2):
+        d = abs(float(net["b2"][o]) - float(ref_net["b2"][o]))
+        if d > max_abs:
+            max_abs = d
+        sq_sum += d * d
+        count += 1
+    for i in range(HIDDEN2):
+        d = abs(float(net["w3"][i]) - float(ref_net["w3"][i]))
+        if d > max_abs:
+            max_abs = d
+        sq_sum += d * d
+        count += 1
+    d_b3 = abs(float(net["b3"][0]) - float(ref_net["b3"][0]))
+    if d_b3 > max_abs:
+        max_abs = d_b3
+    sq_sum += d_b3 * d_b3
+    count += 1
+    return {"max_abs_diff": max_abs, "l2_diff": math.sqrt(sq_sum), "param_count": count}
+
+
+def compute_source_val_metrics(net, val_samples) -> dict:
+    """Compute weighted val_mse and pearson_r split by extra (anchor) vs primary (new) traces."""
+    out = {}
+    splits = (
+        ("extra", [s for s in val_samples if not s.get("is_primary", True)]),
+        ("primary", [s for s in val_samples if s.get("is_primary", True)]),
+    )
+    for tag, sub in splits:
+        if not sub:
+            out[tag] = {"samples": 0, "val_mse": None, "pearson_r": None}
+            continue
+        mse = weighted_mse(net, sub)
+        pairs = [(s["y"], forward(net, s["z"])[0]) for s in sub]
+        out[tag] = {"samples": len(sub), "val_mse": mse, "pearson_r": pearson(pairs)}
+    return out
 
 
 def is_frozen_output_path(path: str) -> bool:
@@ -989,12 +1127,21 @@ def build_samples(battles, primary_weight_mult: float = 1.0):
     return samples
 
 
-def normalize(samples, mean, std):
+def normalize(samples, mean, std, masked_features=None):
+    mset = set(int(i) for i in (masked_features or ()) if 0 <= int(i) < INPUT_DIM)
     for s in samples:
+        if mset:
+            x = list(s["x"])
+            for i in mset:
+                x[i] = f32(0.0)
+            s["x"] = x
         z = []
         for i in range(INPUT_DIM):
-            v = (s["x"][i] - mean[i]) / std[i]
-            z.append(f32(clamp(v, -5.0, 5.0)))
+            if i in mset:
+                z.append(f32(0.0))
+            else:
+                v = (s["x"][i] - mean[i]) / std[i]
+                z.append(f32(clamp(v, -5.0, 5.0)))
         s["z"] = z
 
 
@@ -1068,33 +1215,85 @@ def zero_grad():
     }
 
 
-def adam_step(net, grad, state, lr: float, l2: float, t: int):
+def adam_step(
+    net,
+    grad,
+    state,
+    lr: float,
+    l2: float,
+    t: int,
+    freeze_mode: str = "none",
+    masked_features=None,
+    legacy_l2_anchor: float = 0.0,
+    anchor_weights=None,
+):
     b1c, b2c = 0.9, 0.999
     ac1 = 1.0 - (b1c ** t)
     ac2 = 1.0 - (b2c ** t)
-    for key in ("w1", "w2"):
-        rows = net[key]
-        grows = grad[key]
-        mrows = state["m_" + key]
-        vrows = state["v_" + key]
-        for r in range(len(rows)):
-            row = rows[r]
-            gr = grows[r]
-            mr = mrows[r]
-            vr = vrows[r]
-            for c in range(len(row)):
-                g = gr[c] + l2 * row[c]
-                mr[c] = b1c * mr[c] + (1.0 - b1c) * g
-                vr[c] = b2c * vr[c] + (1.0 - b2c) * g * g
-                mh = mr[c] / ac1
-                vh = vr[c] / ac2
-                row[c] -= lr * mh / (math.sqrt(vh) + 1e-8)
+    mset = set(int(i) for i in (masked_features or ()) if 0 <= int(i) < INPUT_DIM)
+    freeze_legacy_input = freeze_mode in ("backbone_except_new_cols", "input_legacy_only")
+    freeze_tail = freeze_mode == "backbone_except_new_cols"
+    anc = max(0.0, float(legacy_l2_anchor or 0.0))
+    use_anchor = (anc > 0.0 and anchor_weights is not None)
+
+    rows = net["w1"]
+    grows = grad["w1"]
+    mrows = state["m_w1"]
+    vrows = state["v_w1"]
+    arows_w1 = anchor_weights["w1"] if use_anchor else None
+    for r in range(len(rows)):
+        row = rows[r]
+        gr = grows[r]
+        mr = mrows[r]
+        vr = vrows[r]
+        arow = arows_w1[r] if arows_w1 is not None else None
+        for c in range(len(row)):
+            if c in mset:
+                continue
+            if freeze_legacy_input and c < LEGACY_INPUT_DIM_V1:
+                continue
+            g = gr[c] + l2 * row[c]
+            if use_anchor and c < LEGACY_INPUT_DIM_V1:
+                g += 2.0 * anc * (row[c] - arow[c])
+            mr[c] = b1c * mr[c] + (1.0 - b1c) * g
+            vr[c] = b2c * vr[c] + (1.0 - b2c) * g * g
+            mh = mr[c] / ac1
+            vh = vr[c] / ac2
+            row[c] -= lr * mh / (math.sqrt(vh) + 1e-8)
+
+    if freeze_tail:
+        return
+
+    rows = net["w2"]
+    grows = grad["w2"]
+    mrows = state["m_w2"]
+    vrows = state["v_w2"]
+    arows_w2 = anchor_weights["w2"] if use_anchor else None
+    for r in range(len(rows)):
+        row = rows[r]
+        gr = grows[r]
+        mr = mrows[r]
+        vr = vrows[r]
+        arow = arows_w2[r] if arows_w2 is not None else None
+        for c in range(len(row)):
+            g = gr[c] + l2 * row[c]
+            if use_anchor:
+                g += 2.0 * anc * (row[c] - arow[c])
+            mr[c] = b1c * mr[c] + (1.0 - b1c) * g
+            vr[c] = b2c * vr[c] + (1.0 - b2c) * g * g
+            mh = mr[c] / ac1
+            vh = vr[c] / ac2
+            row[c] -= lr * mh / (math.sqrt(vh) + 1e-8)
+
     arr = net["w3"]
     ga = grad["w3"]
     ma = state["m_w3"]
     va = state["v_w3"]
+    a_w3 = anchor_weights["w3"] if use_anchor else None
     for c in range(len(arr)):
         g = ga[c] + l2 * arr[c]
+        if use_anchor:
+            g += 2.0 * anc * (arr[c] - a_w3[c])
         ma[c] = b1c * ma[c] + (1.0 - b1c) * g
         va[c] = b2c * va[c] + (1.0 - b2c) * g * g
         mh = ma[c] / ac1
@@ -1106,8 +1305,11 @@ def adam_step(net, grad, state, lr: float, l2: float, t: int):
         ga = grad[key]
         ma = state["m_" + key]
         va = state["v_" + key]
+        a_arr = anchor_weights[key] if use_anchor else None
         for c in range(len(arr)):
             g = ga[c]
+            if use_anchor:
+                g += 2.0 * anc * (arr[c] - a_arr[c])
             ma[c] = b1c * ma[c] + (1.0 - b1c) * g
             va[c] = b2c * va[c] + (1.0 - b2c) * g * g
             mh = ma[c] / ac1
@@ -1169,14 +1371,51 @@ def forward_numpy_batch(net, Z):
     return out, h1, h2
 
 
-def _train_numpy(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2: float, init_weights=None):
+def _train_numpy(
+    train_set,
+    val_set,
+    seed: int,
+    epochs: int,
+    batch: int,
+    lr: float,
+    l2: float,
+    init_weights=None,
+    freeze_mode: str = "none",
+    masked_features=None,
+    legacy_l2_anchor: float = 0.0,
+    anchor_weights=None,
+):
     net = clone_net(init_weights) if init_weights is not None else init_net(seed)
+    apply_feature_mask_to_net(net, masked_features)
     W1 = np.asarray(net["w1"], dtype=np.float64)
     B1 = np.asarray(net["b1"], dtype=np.float64)
     W2 = np.asarray(net["w2"], dtype=np.float64)
     B2 = np.asarray(net["b2"], dtype=np.float64)
     W3 = np.asarray(net["w3"], dtype=np.float64)
     B3 = float(net["b3"][0])
+
+    mset = set(int(i) for i in (masked_features or ()) if 0 <= int(i) < INPUT_DIM)
+    trainable_w1_cols = [
+        c for c in range(INPUT_DIM)
+        if c not in mset and (freeze_mode == "none" or c >= LEGACY_INPUT_DIM_V1)
+    ]
+    train_tail = (freeze_mode != "backbone_except_new_cols")
+    anc = max(0.0, float(legacy_l2_anchor or 0.0))
+    use_anchor = (anc > 0.0 and anchor_weights is not None)
+    if use_anchor:
+        anc_W1 = np.asarray(anchor_weights["w1"], dtype=np.float64)
+        anc_B1 = np.asarray(anchor_weights["b1"], dtype=np.float64)
+        anc_W2 = np.asarray(anchor_weights["w2"], dtype=np.float64)
+        anc_B2 = np.asarray(anchor_weights["b2"], dtype=np.float64)
+        anc_W3 = np.asarray(anchor_weights["w3"], dtype=np.float64)
+        anc_B3 = float(anchor_weights["b3"][0])
+        anc_col_mask = np.asarray(
+            [1.0 if c < LEGACY_INPUT_DIM_V1 else 0.0 for c in trainable_w1_cols],
+            dtype=np.float64,
+        )
+    else:
+        anc_W1 = anc_B1 = anc_W2 = anc_B2 = anc_W3 = anc_col_mask = None
+        anc_B3 = 0.0
 
     def to_mat(ds):
         Z = np.asarray([s["z"] for s in ds], dtype=np.float64)
@@ -1242,18 +1481,31 @@ def _train_numpy(train_set, val_set, seed: int, epochs: int, batch: int, lr: flo
             t += 1
             ac1 = 1.0 - (b1 ** t)
             ac2 = 1.0 - (b2 ** t)
-            for name, arr, g, use_l2 in (
-                ("W1", W1, gW1, True), ("B1", B1, gB1, False),
-                ("W2", W2, gW2, True), ("B2", B2, gB2, False),
-                ("W3", W3, gW3, True),
-            ):
-                gi = g + (l2 * arr if use_l2 else 0.0)
-                m[name] = b1 * m[name] + (1.0 - b1) * gi
-                v[name] = b2 * v[name] + (1.0 - b2) * (gi * gi)
-                arr -= lr * (m[name] / ac1) / (np.sqrt(v[name] / ac2) + eps)
-            m_B3 = b1 * m_B3 + (1.0 - b1) * gB3
-            v_B3 = b2 * v_B3 + (1.0 - b2) * (gB3 * gB3)
-            B3 -= lr * (m_B3 / ac1) / (math.sqrt(v_B3 / ac2) + eps)
+            if trainable_w1_cols:
+                cols = trainable_w1_cols
+                gi_w1 = gW1[:, cols] + l2 * W1[:, cols]
+                if use_anchor and freeze_mode == "none":
+                    gi_w1 = gi_w1 + (2.0 * anc) * (W1[:, cols] - anc_W1[:, cols]) * anc_col_mask
+                m["W1"][:, cols] = b1 * m["W1"][:, cols] + (1.0 - b1) * gi_w1
+                v["W1"][:, cols] = b2 * v["W1"][:, cols] + (1.0 - b2) * (gi_w1 * gi_w1)
+                W1[:, cols] -= lr * (m["W1"][:, cols] / ac1) / (np.sqrt(v["W1"][:, cols] / ac2) + eps)
+            if train_tail:
+                for name, arr, g, use_l2, anc_arr in (
+                    ("B1", B1, gB1, False, anc_B1 if use_anchor else None),
+                    ("W2", W2, gW2, True, anc_W2 if use_anchor else None),
+                    ("B2", B2, gB2, False, anc_B2 if use_anchor else None),
+                    ("W3", W3, gW3, True, anc_W3 if use_anchor else None),
+                ):
+                    gi = g + (l2 * arr if use_l2 else 0.0)
+                    if anc_arr is not None:
+                        gi = gi + (2.0 * anc) * (arr - anc_arr)
+                    m[name] = b1 * m[name] + (1.0 - b1) * gi
+                    v[name] = b2 * v[name] + (1.0 - b2) * (gi * gi)
+                    arr -= lr * (m[name] / ac1) / (np.sqrt(v[name] / ac2) + eps)
+                gi_b3 = gB3 + ((2.0 * anc) * (B3 - anc_B3) if use_anchor else 0.0)
+                m_B3 = b1 * m_B3 + (1.0 - b1) * gi_b3
+                v_B3 = b2 * v_B3 + (1.0 - b2) * (gi_b3 * gi_b3)
+                B3 -= lr * (m_B3 / ac1) / (math.sqrt(v_B3 / ac2) + eps)
 
         mse = eval_np()
         print(f"[nnue][numpy] epoch={epoch} val_mse={mse:.6f} best={best_mse:.6f}")
@@ -1265,6 +1517,7 @@ def _train_numpy(train_set, val_set, seed: int, epochs: int, batch: int, lr: flo
             patience += 1
             if patience >= 3:
                 break
+    apply_feature_mask_to_net(best, mset)
     return best, best_mse
 
 
@@ -1293,14 +1546,38 @@ def _apply_train_boss_weights(train_set):
     return out
 
 
-def train(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2: float, init_weights=None):
+def train(
+    train_set,
+    val_set,
+    seed: int,
+    epochs: int,
+    batch: int,
+    lr: float,
+    l2: float,
+    init_weights=None,
+    freeze_mode: str = "none",
+    masked_features=None,
+    legacy_l2_anchor: float = 0.0,
+    anchor_weights=None,
+):
+    if freeze_mode not in FREEZE_MODES:
+        raise ValueError(f"Invalid freeze_mode '{freeze_mode}'; expected one of {FREEZE_MODES}")
     train_set = _apply_train_boss_weights(train_set)
     if epochs <= 0:
         net = clone_net(init_weights) if init_weights is not None else init_net(seed)
+        apply_feature_mask_to_net(net, masked_features)
         return net, weighted_mse(net, val_set)
     if HAS_NUMPY and train_set and val_set:
-        return _train_numpy(train_set, val_set, seed, epochs, batch, lr, l2, init_weights=init_weights)
+        return _train_numpy(
+            train_set, val_set, seed, epochs, batch, lr, l2,
+            init_weights=init_weights,
+            freeze_mode=freeze_mode,
+            masked_features=masked_features,
+            legacy_l2_anchor=legacy_l2_anchor,
+            anchor_weights=anchor_weights,
+        )
     net = clone_net(init_weights) if init_weights is not None else init_net(seed)
+    apply_feature_mask_to_net(net, masked_features)
     state = adam_state(net)
     best = clone_net(net)
     best_mse = weighted_mse(net, val_set)
@@ -1344,7 +1621,13 @@ def train(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2:
             for key in ("b1", "b2", "b3"):
                 grad[key] = [v * scale for v in grad[key]]
             t += 1
-            adam_step(net, grad, state, lr, l2, t)
+            adam_step(
+                net, grad, state, lr, l2, t,
+                freeze_mode=freeze_mode,
+                masked_features=masked_features,
+                legacy_l2_anchor=legacy_l2_anchor,
+                anchor_weights=anchor_weights,
+            )
         mse = weighted_mse(net, val_set)
         print(f"[nnue] epoch={epoch} val_mse={mse:.6f} best={best_mse:.6f}")
         if mse < best_mse - 1e-6:
@@ -1355,6 +1638,7 @@ def train(train_set, val_set, seed: int, epochs: int, batch: int, lr: float, l2:
             patience += 1
             if patience >= 3:
                 break
+    apply_feature_mask_to_net(best, masked_features)
     return best, best_mse
 
 
@@ -1438,14 +1722,47 @@ def main(argv=None):
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=0.008)
     ap.add_argument("--l2", type=float, default=1e-4)
+    ap.add_argument(
+        "--freeze-mode",
+        choices=list(FREEZE_MODES),
+        default="none",
+        help="legacy v1 parameter protection mode (default: none)",
+    )
+    ap.add_argument(
+        "--legacy-l2-anchor",
+        type=float,
+        default=0.0,
+        help="L2 regularization lambda pulling unfrozen legacy params toward init_from (default: 0.0)",
+    )
+    mask_grp = ap.add_mutually_exclusive_group()
+    mask_grp.add_argument(
+        "--mask-features",
+        default="",
+        help="comma-separated feature indices [0..55] forced to 0.0 in train/val/export",
+    )
+    mask_grp.add_argument(
+        "--active-new-features",
+        default=None,
+        help="comma-separated active indices in [48..55]; remaining [48..55] are masked to 0.0",
+    )
     ap.add_argument("--seed", type=int, default=5193)
     args = ap.parse_args(argv)
+
+    if args.legacy_l2_anchor < 0.0 or not math.isfinite(args.legacy_l2_anchor):
+        raise SystemExit(f"[nnue] ERROR: --legacy-l2-anchor must be finite and >= 0 (got {args.legacy_l2_anchor})")
+    try:
+        masked_features = parse_feature_mask_args(args.mask_features, args.active_new_features)
+    except ValueError as exc:
+        raise SystemExit(f"[nnue] ERROR: {exc}") from exc
+    masked_set = set(masked_features)
+    active_new_features = [i for i in range(LEGACY_INPUT_DIM_V1, INPUT_DIM) if i not in masked_set]
 
     # Guard frozen paths before doing any work or creating directories.
     guard_frozen_output_path(args.out, args.allow_overwrite_frozen, "nnue")
     guard_frozen_output_path(args.mirror, args.allow_overwrite_frozen, "nnue")
 
     init_weights = None
+    anchor_weights = None
     init_mean = None
     init_std = None
     init_src_dim = 0
@@ -1455,10 +1772,15 @@ def main(argv=None):
         init_weights, init_mean, init_std, export_alpha, export_scale, init_ver, init_src_dim = load_init_weights(
             args.init_from
         )
+        anchor_weights = clone_net(init_weights)
         print(
             f"[nnue] warm-start init_from={args.init_from} "
             f"(v{init_ver} dim={init_src_dim} -> v{VERSION} dim={INPUT_DIM})"
         )
+    print(
+        f"[nnue] protection freeze_mode={args.freeze_mode} legacy_l2_anchor={args.legacy_l2_anchor} "
+        f"masked_features={masked_features} active_new_features={active_new_features}"
+    )
 
     source_stats = {}
     battles = load_battles(
@@ -1495,16 +1817,28 @@ def main(argv=None):
     )
     apply_party_balance_to_samples(train_raw, "nnue")
 
+    raw_new_stats = compute_raw_new_feature_stats(train_raw + val_raw)
+
     if init_weights is not None and init_src_dim == LEGACY_INPUT_DIM_V1:
         # Preserve pretrained v1 mean/std on [0..47] to prevent activation drift.
         mean = [exp_num(v) for v in init_mean] + [0.0] * (INPUT_DIM - LEGACY_INPUT_DIM_V1)
         std = [exp_num(v if v > 1e-4 else 1.0) for v in init_std] + [1.0] * (INPUT_DIM - LEGACY_INPUT_DIM_V1)
         if args.epochs > 0:
             for i in range(LEGACY_INPUT_DIM_V1, INPUT_DIM):
-                mi = sum(s["x"][i] for s in train_raw) / len(train_raw)
-                mean[i] = exp_num(mi)
-                var = sum((s["x"][i] - mean[i]) ** 2 for s in train_raw) / len(train_raw)
-                std[i] = exp_num(max(0.05, math.sqrt(var)))
+                if i in masked_set:
+                    mean[i] = 0.0
+                    std[i] = 1.0
+                    continue
+                if args.freeze_mode == "backbone_except_new_cols":
+                    # Zero-centered so raw[48..55]==0 maps to z==0, preserving bit-exact v1 output.
+                    mean[i] = 0.0
+                    rms = math.sqrt(sum((s["x"][i]) ** 2 for s in train_raw) / len(train_raw))
+                    std[i] = exp_num(max(0.05, rms))
+                else:
+                    mi = sum(s["x"][i] for s in train_raw) / len(train_raw)
+                    mean[i] = exp_num(mi)
+                    var = sum((s["x"][i] - mean[i]) ** 2 for s in train_raw) / len(train_raw)
+                    std[i] = exp_num(max(0.05, math.sqrt(var)))
     elif init_weights is not None and init_src_dim == INPUT_DIM:
         mean = [exp_num(v) for v in init_mean]
         std = [exp_num(v if v > 1e-4 else 1.0) for v in init_std]
@@ -1519,15 +1853,30 @@ def main(argv=None):
             var = sum((s["x"][i] - mean[i]) ** 2 for s in train_raw) / len(train_raw)
             std.append(exp_num(max(0.05, math.sqrt(var))))
 
-    normalize(train_raw, mean, std)
-    normalize(val_raw, mean, std)
+    for i in masked_set:
+        mean[i] = 0.0
+        std[i] = 1.0
+
+    normalize(train_raw, mean, std, masked_features=masked_features)
+    normalize(val_raw, mean, std, masked_features=masked_features)
+
+    init_source_val = compute_source_val_metrics(anchor_weights, val_raw) if anchor_weights is not None else None
 
     net, val_mse = train(
         train_raw, val_raw, args.seed, args.epochs,
-        args.batch_size, args.lr, args.l2, init_weights=init_weights,
+        args.batch_size, args.lr, args.l2,
+        init_weights=init_weights,
+        freeze_mode=args.freeze_mode,
+        masked_features=masked_features,
+        legacy_l2_anchor=args.legacy_l2_anchor,
+        anchor_weights=anchor_weights,
     )
+    apply_feature_mask_to_net(net, masked_features)
     flat = flatten(net)
     check_net = net_from_flat(flat)
+    for i in masked_set:
+        for o in range(HIDDEN1):
+            assert check_net["w1"][o][i] == 0.0, f"masked feature {i} has non-zero exported weight"
 
     train_mean = sum(s["y"] for s in train_raw) / len(train_raw)
     baseline = sum(s["w"] * (train_mean - s["y"]) ** 2 for s in val_raw) / \
@@ -1551,6 +1900,59 @@ def main(argv=None):
     print(f"[nnue] human_win_avg={sum(human_win) / len(human_win) if human_win else 0.0:.4f} "
           f"loss_avg={sum(losses) / len(losses) if losses else 0.0:.4f} separation={sep:.4f} "
           f"dead_features={len(dead)} finite={finite}")
+
+    legacy_drift = compute_legacy_drift(check_net, anchor_weights) if anchor_weights is not None else {
+        "max_abs_diff": 0.0, "l2_diff": 0.0, "param_count": 0
+    }
+    if anchor_weights is not None:
+        print(
+            f"[nnue][legacy_drift] max_abs_diff={legacy_drift['max_abs_diff']:.8e} "
+            f"l2_diff={legacy_drift['l2_diff']:.8e} params={legacy_drift['param_count']}"
+        )
+        if args.freeze_mode == "backbone_except_new_cols" and legacy_drift["max_abs_diff"] != 0.0:
+            raise SystemExit(
+                f"[nnue] quality gate failed: backbone_except_new_cols drifted legacy params "
+                f"(max_abs_diff={legacy_drift['max_abs_diff']})"
+            )
+
+    source_val = compute_source_val_metrics(check_net, val_raw)
+    for src_tag, label in (("extra", "anchor_extra"), ("primary", "primary_v13")):
+        sv = source_val[src_tag]
+        if sv["samples"] > 0:
+            init_note = ""
+            if init_source_val is not None and init_source_val[src_tag]["samples"] > 0:
+                iv = init_source_val[src_tag]
+                init_note = (
+                    f" (init_mse={iv['val_mse']:.6f}, d_mse={sv['val_mse'] - iv['val_mse']:+.6f}; "
+                    f"init_r={iv['pearson_r']:.4f}, d_r={sv['pearson_r'] - iv['pearson_r']:+.4f})"
+                )
+            print(
+                f"[nnue][val_split:{label}] n={sv['samples']} val_mse={sv['val_mse']:.6f} "
+                f"pearson_r={sv['pearson_r']:.4f}{init_note}"
+            )
+        else:
+            print(f"[nnue][val_split:{label}] n=0")
+
+    new_feature_table = []
+    print("[nnue][f48..55_summary] idx | name                         | status | nz_rate | raw_std  | w1_col_l2")
+    for idx in range(LEGACY_INPUT_DIM_V1, INPUT_DIM):
+        is_masked = idx in masked_set
+        st = raw_new_stats[idx]
+        col_l2 = math.sqrt(sum(check_net["w1"][o][idx] ** 2 for o in range(HIDDEN1)))
+        status_str = "MASKED" if is_masked else "ACTIVE"
+        print(
+            f"[nnue][f48..55_summary] {idx:3d} | {FEATURE_NAMES[idx]:<28s} | {status_str:<6s} | "
+            f"{st['nonzero_rate']:7.4f} | {st['std']:8.5f} | {col_l2:9.6f}"
+        )
+        new_feature_table.append({
+            "index": idx,
+            "name": FEATURE_NAMES[idx],
+            "masked": is_masked,
+            "nonzero_rate": round(st["nonzero_rate"], 6),
+            "raw_std": round(st["std"], 6),
+            "w1_col_l2": round(col_l2, 6),
+        })
+
     if not finite:
         raise SystemExit("[nnue] quality gate failed: non-finite parameters")
     if args.epochs > 0:
@@ -1587,6 +1989,10 @@ def main(argv=None):
         "b3": flat["b3"],
         "alpha": exp_num(export_alpha),
         "scale": exp_num(export_scale),
+        "freeze_mode": args.freeze_mode,
+        "legacy_l2_anchor": float(args.legacy_l2_anchor),
+        "masked_features": masked_features,
+        "active_new_features": active_new_features,
         "golden_samples": golden,
         "metrics": {
             "val_mse": round(val_mse, 8),
@@ -1606,6 +2012,19 @@ def main(argv=None):
             "primary_samples": primary_samples,
             "extra_samples": extra_samples,
             "primary_weight_mult": round(float(args.primary_weight_mult), 6),
+            "freeze_mode": args.freeze_mode,
+            "legacy_l2_anchor": float(args.legacy_l2_anchor),
+            "masked_features": masked_features,
+            "active_new_features": active_new_features,
+            "legacy_max_abs_diff": legacy_drift["max_abs_diff"],
+            "legacy_l2_diff": round(legacy_drift["l2_diff"], 8),
+            "extra_val_samples": source_val["extra"]["samples"],
+            "extra_val_mse": round(source_val["extra"]["val_mse"], 8) if source_val["extra"]["val_mse"] is not None else None,
+            "extra_val_pearson_r": round(source_val["extra"]["pearson_r"], 6) if source_val["extra"]["pearson_r"] is not None else None,
+            "primary_val_samples": source_val["primary"]["samples"],
+            "primary_val_mse": round(source_val["primary"]["val_mse"], 8) if source_val["primary"]["val_mse"] is not None else None,
+            "primary_val_pearson_r": round(source_val["primary"]["pearson_r"], 6) if source_val["primary"]["pearson_r"] is not None else None,
+            "new_feature_stats": new_feature_table,
         },
     }
     assert len(flat["w1"]) + len(flat["b1"]) + len(flat["w2"]) + len(flat["b2"]) + \

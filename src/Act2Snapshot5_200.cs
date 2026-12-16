@@ -185,20 +185,56 @@ namespace AiTeammate
             injectedDir = null;
             try
             {
-                var snaps = ListCurriculumSnapshots(explicitSnapRoot);
-                if (snaps.Count == 0) return false;
+                string chosen = null;
+                try
+                {
+                    string pinnedDir = Environment.GetEnvironmentVariable(HeadlessClimbRuntime.EnvPinnedSnapshotDir);
+                    if (!string.IsNullOrEmpty(pinnedDir) && File.Exists(Path.Combine(pinnedDir.Trim(), "current_run_mp.save")))
+                    {
+                        chosen = pinnedDir.Trim();
+                    }
+                }
+                catch { }
+                if (string.IsNullOrEmpty(chosen))
+                {
+                    var snaps = ListCurriculumSnapshots(explicitSnapRoot);
+                    if (snaps.Count == 0) return false;
+                    int idx = Math.Abs(_curriculumCursor++) % snaps.Count;
+                    chosen = snaps[idx];
+                }
+                else
+                {
+                    _curriculumCursor++;
+                }
                 string savesDir = !string.IsNullOrEmpty(explicitSavesDir) ? explicitSavesDir : FindActiveSavesDir();
                 if (string.IsNullOrEmpty(savesDir)) return false;
                 Directory.CreateDirectory(savesDir);
 
-                int idx = Math.Abs(_curriculumCursor++) % snaps.Count;
-                string chosen = snaps[idx];
                 string src = Path.Combine(chosen, "current_run_mp.save");
                 if (!File.Exists(src)) return false;
                 string dst = Path.Combine(savesDir, WorkerIsolation5_231.GetMultiplayerSaveFileName());
                 File.Copy(src, dst, true);
                 NormalizeSaveForLocalDuo(dst);
                 int salt = Math.Abs(_curriculumCursor) + Environment.TickCount;
+                try
+                {
+                    int numericSeed;
+                    string seedStr = HeadlessClimbRuntime.ResolveSeedForRun(out numericSeed);
+                    if (!string.IsNullOrEmpty(seedStr))
+                    {
+                        salt = (numericSeed == 0 || numericSeed == int.MinValue) ? 1 : Math.Abs(numericSeed);
+                    }
+                    else
+                    {
+                        string snapSeedEnv = Environment.GetEnvironmentVariable("AITEAMMATE_SNAPSHOT_SEED");
+                        int snapSeed;
+                        if (!string.IsNullOrEmpty(snapSeedEnv) && int.TryParse(snapSeedEnv.Trim(), out snapSeed))
+                        {
+                            salt = (snapSeed == 0 || snapSeed == int.MinValue) ? 1 : Math.Abs(snapSeed);
+                        }
+                    }
+                }
+                catch { }
                 PerturbSaveRng(dst, salt);
 
                 string bakSrc = Path.Combine(chosen, "current_run_mp.save.backup");

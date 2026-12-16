@@ -123,6 +123,11 @@ namespace AiTeammate
 
         private static int _cachedGodotMobile = -1;
 
+        public static void ResetMobilePlatformCacheForTests()
+        {
+            _cachedGodotMobile = -1;
+        }
+
         public static bool IsMobilePlatform()
         {
             try
@@ -147,24 +152,51 @@ namespace AiTeammate
             {
                 return cached == 1;
             }
-            bool isMobile = false;
+
             try
             {
-                if (IsGodotInitialized())
+                if (OperatingSystem.IsAndroid() || OperatingSystem.IsIOS())
                 {
-                    string osName = Godot.OS.GetName();
-                    if (!string.IsNullOrEmpty(osName))
-                    {
-                        isMobile = string.Equals(osName, "Android", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(osName, "iOS", StringComparison.OrdinalIgnoreCase);
-                    }
+                    _cachedGodotMobile = 1;
+                    return true;
                 }
             }
-            catch
+            catch { }
+
+            bool isMobile = false;
+            bool godotReady = IsGodotInitialized();
+            if (godotReady)
             {
-                isMobile = false;
+                try
+                {
+                    if (Godot.OS.HasFeature("mobile") || Godot.OS.HasFeature("android") || Godot.OS.HasFeature("ios"))
+                    {
+                        isMobile = true;
+                    }
+                    else
+                    {
+                        string osName = Godot.OS.GetName();
+                        if (!string.IsNullOrEmpty(osName))
+                        {
+                            isMobile = string.Equals(osName, "Android", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(osName, "iOS", StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
+                }
+                catch
+                {
+                    isMobile = false;
+                }
             }
-            _cachedGodotMobile = isMobile ? 1 : 0;
+
+            if (isMobile)
+            {
+                _cachedGodotMobile = 1;
+            }
+            else if (godotReady)
+            {
+                _cachedGodotMobile = 0;
+            }
             return isMobile;
         }
 
@@ -1648,15 +1680,16 @@ namespace AiTeammate
             }
         }
 
+        private static readonly FieldInfo _playCardActionCardField = typeof(PlayCardAction).GetField("_card", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
         public static CardModel GetCardFromPlayCardAction(PlayCardAction pca)
         {
             if (pca == null) return null;
             try
             {
-                var f = typeof(PlayCardAction).GetField("_card", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (f != null)
+                if (_playCardActionCardField != null)
                 {
-                    var c = f.GetValue(pca) as CardModel;
+                    var c = _playCardActionCardField.GetValue(pca) as CardModel;
                     if (c != null) return c;
                 }
             }
@@ -1676,6 +1709,7 @@ namespace AiTeammate
         {
             try
             {
+                if (!BattleTraceRecorder.ShouldRecordTraces()) return;
                 if (__instance == null || !TurnCoordinator.IsInCombat()) return;
 
                 Player player = __instance.Player;
@@ -1823,6 +1857,7 @@ namespace AiTeammate
         {
             try
             {
+                if (!BattleTraceRecorder.ShouldRecordTraces()) return;
                 if (__instance == null || !TurnCoordinator.IsInCombat()) return;
 
                 if (__result != null)

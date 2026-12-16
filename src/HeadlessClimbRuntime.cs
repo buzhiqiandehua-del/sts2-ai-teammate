@@ -35,6 +35,9 @@ namespace AiTeammate
         public const string EnvStallTimeout = "AITEAMMATE_STALL_TIMEOUT_SEC";
         public const string EnvSummaryPath = "AITEAMMATE_SUMMARY_PATH";
         public const string EnvSeedBase = "AITEAMMATE_SEED_BASE";
+        public const string EnvMaxBattles = "AITEAMMATE_MAX_BATTLES";
+        public const string EnvSnapshotId = "AITEAMMATE_SNAPSHOT_ID";
+        public const string EnvPinnedSnapshotDir = "AITEAMMATE_PINNED_SNAPSHOT_DIR";
 
         // ---------------------------------------------------------------- tuning constants
         public const double DefaultHeadlessTimeScale = 8.0;
@@ -66,6 +69,7 @@ namespace AiTeammate
         private static double _lastProgressSec;
         private static string _lastProgressReason = "boot";
         private static int _battlesThisRun;
+        private static int _turnsThisRun;
         private static double _hpLossThisRun;
         private static int _combatStartTeamHp = -1;
         private static int _lastAct;
@@ -101,6 +105,7 @@ namespace AiTeammate
 
         private static int _maxRunsCache = -1;
         private static int _maxFloorsCache = -1;
+        private static int _maxBattlesCache = -1;
         private static double _stallTimeoutCache = -1.0;
 
         /// <summary>Optional live context (room / screen / floor) used by the stall log line.</summary>
@@ -192,6 +197,7 @@ namespace AiTeammate
                 _lastProgressSec = 0.0;
                 _lastProgressReason = "boot";
                 _battlesThisRun = 0;
+                _turnsThisRun = 0;
                 _hpLossThisRun = 0.0;
                 _combatStartTeamHp = -1;
                 _lastAct = 0;
@@ -206,6 +212,7 @@ namespace AiTeammate
                 _lastWrittenResult = null;
                 _maxRunsCache = -1;
                 _maxFloorsCache = -1;
+                _maxBattlesCache = -1;
                 _stallTimeoutCache = -1.0;
             }
         }
@@ -330,11 +337,33 @@ namespace AiTeammate
             string p3Char = null,
             string p4Char = null)
         {
+            return BuildRunRecordJson(ts, runIdx, p1Char, p2Char, result, act, floor, battles, avgHpLoss, durationSec, reason, partySize, p3Char, p4Char, 0, null);
+        }
+
+        public static string BuildRunRecordJson(
+            string ts,
+            int runIdx,
+            string p1Char,
+            string p2Char,
+            string result,
+            int act,
+            int floor,
+            int battles,
+            double avgHpLoss,
+            double durationSec,
+            string reason,
+            int partySize,
+            string p3Char,
+            string p4Char,
+            int turns,
+            string snapshotId)
+        {
             if (string.IsNullOrEmpty(ts)) ts = UtcStamp();
             if (string.IsNullOrEmpty(result)) result = ResultStall;
             if (string.IsNullOrEmpty(p1Char)) p1Char = "?";
             if (string.IsNullOrEmpty(p2Char)) p2Char = "?";
             if (battles < 0) battles = 0;
+            if (turns < 0) turns = 0;
             if (avgHpLoss < 0.0) avgHpLoss = 0.0;
             if (durationSec < 0.0) durationSec = 0.0;
             if (partySize < 2) partySize = 2;
@@ -351,9 +380,11 @@ namespace AiTeammate
             sb.Append(",\"act\":").Append(act.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"floor\":").Append(floor.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"battles\":").Append(battles.ToString(CultureInfo.InvariantCulture));
+            if (turns > 0) sb.Append(",\"turns\":").Append(turns.ToString(CultureInfo.InvariantCulture));
             sb.Append(",\"avg_hp_loss\":").Append(avgHpLoss.ToString("0.0", CultureInfo.InvariantCulture));
             sb.Append(",\"duration_sec\":").Append(durationSec.ToString("0.0", CultureInfo.InvariantCulture));
             sb.Append(",\"reason\":\"").Append(EscapeJson(reason)).Append("\"");
+            if (!string.IsNullOrEmpty(snapshotId)) sb.Append(",\"snapshot_id\":\"").Append(EscapeJson(snapshotId)).Append("\"");
             sb.Append("}");
             return sb.ToString();
         }
@@ -430,6 +461,31 @@ namespace AiTeammate
             }
         }
 
+        public static int MaxBattles
+        {
+            get
+            {
+                int cached = _maxBattlesCache;
+                if (cached >= 0) return cached;
+                int v = ParseIntBounded(ReadEnv(EnvMaxBattles), 0, 0, 1000000);
+                _maxBattlesCache = v;
+                return v;
+            }
+        }
+
+        public static string ResolveCurrentSnapshotId()
+        {
+            string sid = ReadEnv(EnvSnapshotId);
+            if (!string.IsNullOrEmpty(sid)) return sid.Trim();
+            string pinnedDir = ReadEnv(EnvPinnedSnapshotDir);
+            if (!string.IsNullOrEmpty(pinnedDir))
+            {
+                try { return Path.GetFileName(pinnedDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)); }
+                catch { }
+            }
+            return null;
+        }
+
         public static double StallTimeoutSec
         {
             get
@@ -482,6 +538,7 @@ namespace AiTeammate
                 _lastProgressSec = _runStartSec;
                 _lastProgressReason = "run_start";
                 _battlesThisRun = 0;
+                _turnsThisRun = 0;
                 _hpLossThisRun = 0.0;
                 _combatStartTeamHp = -1;
                 _lastAct = 0;
@@ -604,11 +661,20 @@ namespace AiTeammate
 
         public static void OnCombatEnded(int teamHp)
         {
+            OnCombatEnded(teamHp, 0, true);
+        }
+
+        public static void OnCombatEnded(int teamHp, int combatTurns, bool combatWon)
+        {
             if (!IsHeadlessActive) return;
+            bool hitBattleCap = false;
+            int actOut = 0;
+            int floorOut = 0;
             lock (_lock)
             {
                 if (!_runActive) return;
                 _battlesThisRun++;
+                if (combatTurns > 0) _turnsThisRun += combatTurns;
                 if (_combatStartTeamHp >= 0 && teamHp >= 0)
                 {
                     int loss = _combatStartTeamHp - teamHp;
@@ -618,6 +684,31 @@ namespace AiTeammate
                 _combatStartTeamHp = -1;
                 _lastProgressSec = NowSec();
                 _lastProgressReason = "combat_end";
+                int battleCap = MaxBattles;
+                if (combatWon && battleCap > 0 && _battlesThisRun >= battleCap)
+                {
+                    hitBattleCap = true;
+                    actOut = _lastAct;
+                    floorOut = _lastFloor;
+                }
+            }
+            if (hitBattleCap)
+            {
+                try
+                {
+                    if (actOut <= 0 || floorOut <= 0)
+                    {
+                        var rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+                        if (rs != null)
+                        {
+                            if (actOut <= 0) actOut = rs.CurrentActIndex;
+                            if (floorOut <= 0) floorOut = rs.TotalFloor;
+                        }
+                    }
+                }
+                catch { }
+                Log(string.Format("[AiTeammate][Headless] battle cap reached battles={0} cap={1} -> ending run as win", _battlesThisRun, MaxBattles));
+                OnRunFinished(ResultWin, "max_battles_reached", actOut, floorOut);
             }
         }
 
@@ -633,6 +724,7 @@ namespace AiTeammate
             string p1;
             string p2;
             int battles;
+            int turns;
             double avgHp;
             double duration;
             lock (_lock)
@@ -644,11 +736,25 @@ namespace AiTeammate
                 p1 = _p1Char;
                 p2 = _p2Char;
                 battles = _battlesThisRun;
+                turns = _turnsThisRun;
                 avgHp = _battlesThisRun > 0 ? (_hpLossThisRun / _battlesThisRun) : 0.0;
                 duration = NowSec() - _runStartSec;
                 if (duration < 0.0) duration = 0.0;
                 if (act <= 0 && _lastAct > 0) act = _lastAct;
                 if (floor <= 0 && _lastFloor > 0) floor = _lastFloor;
+                try
+                {
+                    if (act <= 0 || floor <= 0)
+                    {
+                        var rsPos = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+                        if (rsPos != null)
+                        {
+                            if (act <= 0) act = rsPos.CurrentActIndex;
+                            if (floor <= 0) floor = rsPos.TotalFloor;
+                        }
+                    }
+                }
+                catch { }
                 _lastWrittenResult = result;
                 int partySize = LocalSquadManager5_209.ResolveActivePartySize();
                 string p3 = null, p4 = null;
@@ -664,7 +770,8 @@ namespace AiTeammate
                     }
                 }
                 catch { }
-                line = BuildRunRecordJson(UtcStamp(), idx, p1, p2, result, act, floor, battles, avgHp, duration, reason, partySize, p3, p4);
+                string snapId = ResolveCurrentSnapshotId();
+                line = BuildRunRecordJson(UtcStamp(), idx, p1, p2, result, act, floor, battles, avgHp, duration, reason, partySize, p3, p4, turns, snapId);
                 AppendSummaryLine(line);
             }
             Log("[AiTeammate][Headless] run_end " + line);

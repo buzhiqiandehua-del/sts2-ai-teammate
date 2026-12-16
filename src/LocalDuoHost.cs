@@ -1028,6 +1028,14 @@ namespace AiTeammate
                     _endTurnPhaseOneWaitStartTicks = 0;
                     return;
                 }
+                bool inPhaseOne = cm.EndingPlayerTurnPhaseOne ||
+                    (RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null &&
+                     RunManager.Instance.ActionQueueSynchronizer.CombatState == MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.EndTurnPhaseOne);
+                if (!inPhaseOne)
+                {
+                    _endTurnPhaseOneWaitStartTicks = 0;
+                    return;
+                }
                 var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
                 bool allHumansReady = true;
                 for (int hi = 0; hi < livingHumans.Count; hi++)
@@ -1048,9 +1056,6 @@ namespace AiTeammate
                         break;
                     }
                 }
-                bool inPhaseOne = cm.EndingPlayerTurnPhaseOne ||
-                    (RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null &&
-                     RunManager.Instance.ActionQueueSynchronizer.CombatState == MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.EndTurnPhaseOne);
                 if (ShouldTriggerEndTurnPhaseOneWatchdog(inPhaseOne, allHumansReady, anyBotUnready, livingHumans.Count) && !TurnCoordinator.IsPlayer2ActionInFlight())
                 {
                     long nowTicks = (long)Time.GetTicksMsec();
@@ -2038,9 +2043,13 @@ namespace AiTeammate
             if (charScreen == null) return;
             string envP1 = System.Environment.GetEnvironmentVariable("AITEAMMATE_P1_CHAR");
             string envP2 = System.Environment.GetEnvironmentVariable("AITEAMMATE_P2_CHAR");
+            string envP3 = System.Environment.GetEnvironmentVariable("AITEAMMATE_P3_CHAR");
+            string envP4 = System.Environment.GetEnvironmentVariable("AITEAMMATE_P4_CHAR");
             bool hasEnvP1 = !string.IsNullOrWhiteSpace(envP1);
             bool hasEnvP2 = !string.IsNullOrWhiteSpace(envP2);
-            if (!hasEnvP1 && !hasEnvP2 && System.Environment.GetEnvironmentVariable("AITEAMMATE_FIXED_CHARS") == "1") return;
+            bool hasEnvP3 = !string.IsNullOrWhiteSpace(envP3);
+            bool hasEnvP4 = !string.IsNullOrWhiteSpace(envP4);
+            if (!hasEnvP1 && !hasEnvP2 && !hasEnvP3 && !hasEnvP4 && System.Environment.GetEnvironmentVariable("AITEAMMATE_FIXED_CHARS") == "1") return;
             try
             {
                 List<CharacterModel> allChars = GetAllPlayableCharacters(true);
@@ -2053,13 +2062,23 @@ namespace AiTeammate
 
                 CharacterModel p1Char = hasEnvP1 ? ResolvePinnedCharacter(allChars, envP1) : null;
                 CharacterModel p2Char = hasEnvP2 ? ResolvePinnedCharacter(allChars, envP2) : null;
+                CharacterModel p3Char = hasEnvP3 ? ResolvePinnedCharacter(allChars, envP3) : null;
+                CharacterModel p4Char = hasEnvP4 ? ResolvePinnedCharacter(allChars, envP4) : null;
                 if (hasEnvP1 && p1Char == null)
                 {
-                    LogInfo(string.Format("[AiTeammate][AutoClimb] Warning: invalid AITEAMMATE_P1_CHAR='{0}', falling back to random character.", envP1));
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][AutoClimb] Warning: invalid AITEAMMATE_P1_CHAR='{0}', falling back to random character.", envP1));
                 }
                 if (hasEnvP2 && p2Char == null)
                 {
-                    LogInfo(string.Format("[AiTeammate][AutoClimb] Warning: invalid AITEAMMATE_P2_CHAR='{0}', falling back to random character.", envP2));
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][AutoClimb] Warning: invalid AITEAMMATE_P2_CHAR='{0}', falling back to random character.", envP2));
+                }
+                if (hasEnvP3 && p3Char == null)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][AutoClimb] Warning: invalid AITEAMMATE_P3_CHAR='{0}', falling back to random character.", envP3));
+                }
+                if (hasEnvP4 && p4Char == null)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][AutoClimb] Warning: invalid AITEAMMATE_P4_CHAR='{0}', falling back to random character.", envP4));
                 }
 
                 int numericSeed;
@@ -2068,23 +2087,28 @@ namespace AiTeammate
 
                 bool p1Pinned = p1Char != null;
                 bool p2Pinned = p2Char != null;
+                bool p3Pinned = p3Char != null;
+                bool p4Pinned = p4Char != null;
                 if (!p1Pinned)
                 {
-                    p1Char = PickRandomNonDuplicateCharacter(randomPool, p2Pinned ? p2Char : null, charRng);
-                }
-                if (!p2Pinned)
-                {
-                    p2Char = PickRandomNonDuplicateCharacter(randomPool, p1Char, charRng);
+                    CharacterModel excl = p2Pinned ? p2Char : (p3Pinned ? p3Char : (p4Pinned ? p4Char : null));
+                    p1Char = PickRandomNonDuplicateCharacter(randomPool, excl, charRng);
                 }
 
-                // Set P2..P4 characters (pass already-randomized p2Char so it isn't re-picked from index 0)
+                // Set P2..P4 characters (respecting explicit P2/P3/P4 env pins and deterministic RNG)
                 int botCount = (_activeHost != null && _activeHost.BotNetIds != null) ? _activeHost.BotNetIds.Count : 1;
-                var botChars = LocalSquadManager5_209.PickDistinctCharacters(randomPool, p1Char, botCount, p2Char);
+                var pinnedBots = new List<CharacterModel>(3);
+                pinnedBots.Add(p2Char);
+                pinnedBots.Add(p3Char);
+                pinnedBots.Add(p4Char);
+                var botChars = LocalSquadManager5_209.PickDistinctCharacters(randomPool, p1Char, botCount, pinnedBots, charRng);
                 if (botChars.Count > 0)
                 {
                     p2Char = botChars[0];
                     SelectedBotCharacter = p2Char;
                 }
+                if (botChars.Count > 1) p3Char = botChars[1];
+                if (botChars.Count > 2) p4Char = botChars[2];
                 if (_activeHost != null && _activeHost.IsConnected)
                 {
                     var botIds = _activeHost.BotNetIds;
@@ -2127,14 +2151,23 @@ namespace AiTeammate
                     try { _activeLobby.SetLocalCharacter(p1Char); } catch { }
                 }
 
-                GD.Print(string.Format("[AiTeammate][AutoClimb] {0} duo characters -> P1={1}{2}, P2={3}{4}",
-                    (p1Pinned || p2Pinned) ? "Selected" : "Randomized",
+                string lineupLog = string.Format("[AiTeammate][AutoClimb] {0} squad characters -> P1={1}{2}, P2={3}{4}",
+                    (p1Pinned || p2Pinned || p3Pinned || p4Pinned) ? "Selected" : "Randomized",
                     p1Char.Id.Entry, p1Pinned ? "(pinned)" : "(random)",
-                    p2Char.Id.Entry, p2Pinned ? "(pinned)" : "(random)"));
+                    p2Char != null && p2Char.Id != null ? p2Char.Id.Entry : "?", p2Pinned ? "(pinned)" : "(random)");
+                if (botCount >= 2 && p3Char != null && p3Char.Id != null)
+                {
+                    lineupLog = lineupLog + string.Format(", P3={0}{1}", p3Char.Id.Entry, p3Pinned ? "(pinned)" : "(random)");
+                }
+                if (botCount >= 3 && p4Char != null && p4Char.Id != null)
+                {
+                    lineupLog = lineupLog + string.Format(", P4={0}{1}", p4Char.Id.Entry, p4Pinned ? "(pinned)" : "(random)");
+                }
+                BattleTraceRecorder.SafePrint(lineupLog);
             }
             catch (Exception ex)
             {
-                GD.PrintErr("[AiTeammate][AutoClimb] RandomizeDuoCharacters error: " + ex.Message);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] RandomizeDuoCharacters error: " + ex.Message);
             }
         }
 
@@ -3410,6 +3443,72 @@ namespace AiTeammate
             catch { _stuckActionsSince = 0.0; return false; }
         }
 
+        private static bool TryHandleP1HandCardSelection(double now, Player p1)
+        {
+            try
+            {
+                var crInst = MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom.Instance;
+                var handUi = (crInst != null && GodotObject.IsInstanceValid(crInst) && crInst.Ui != null) ? crInst.Ui.Hand : null;
+                if (handUi != null && GodotObject.IsInstanceValid(handUi) && handUi.IsInCardSelection)
+                {
+                    FieldInfo fConf = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "_selectModeConfirmButton");
+                    Control confBtn = fConf != null ? fConf.GetValue(handUi) as Control : null;
+                    if (confBtn != null && GodotObject.IsInstanceValid(confBtn) && confBtn.Visible)
+                    {
+                        PropertyInfo pEn = AccessTools.Property(confBtn.GetType(), "IsEnabled");
+                        bool isEn = pEn == null || (bool)pEn.GetValue(confBtn, null);
+                        if (isEn)
+                        {
+                            MethodInfo mConf = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "OnSelectModeConfirmButtonPressed", new Type[] { typeof(NButton) });
+                            if (mConf != null)
+                            {
+                                _autoTestNextActionAt = now + ActionDelay(0.65);
+                                LogInfo("[AiTeammate][AutoClimb] P1 confirming in-combat hand selection");
+                                mConf.Invoke(handUi, new object[] { null });
+                                return true;
+                            }
+                        }
+                    }
+
+                    var holders = handUi.ActiveHolders;
+                    if (holders != null && holders.Count > 0)
+                    {
+                        string handPurpose = DetectHandSelectionPurpose(handUi);
+                        CombatState csHand = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
+                        int remEnergy = (p1 != null && p1.PlayerCombatState != null) ? p1.PlayerCombatState.Energy : 0;
+                        var candCards = new List<CardModel>(holders.Count);
+                        var candHolders = new List<MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder>(holders.Count);
+                        for (int hi = 0; hi < holders.Count; hi++)
+                        {
+                            var h = holders[hi];
+                            if (h == null || !GodotObject.IsInstanceValid(h) || h.CardModel == null) continue;
+                            candCards.Add(h.CardModel);
+                            candHolders.Add(h);
+                        }
+                        CardModel chosenCard = SelectBestHandCardForPurpose(csHand, p1, candCards, handPurpose, remEnergy);
+                        MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder bestPick = null;
+                        for (int ci = 0; ci < candHolders.Count; ci++)
+                        {
+                            if (candHolders[ci].CardModel == chosenCard) { bestPick = candHolders[ci]; break; }
+                        }
+                        if (bestPick != null)
+                        {
+                            MethodInfo mPress = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "OnHolderPressed", new Type[] { typeof(MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder) });
+                            if (mPress != null)
+                            {
+                                _autoTestNextActionAt = now + ActionDelay(0.65);
+                                LogInfo("[AiTeammate][AutoClimb] P1 selected hand card for " + handPurpose + "=" + (bestPick.CardModel.Id != null ? bestPick.CardModel.Id.Entry : "unknown"));
+                                mPress.Invoke(handUi, new object[] { bestPick });
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static bool TickP1AutoCombat(double now)
         {
             CombatManager cm = CombatManager.Instance;
@@ -3553,67 +3652,10 @@ namespace AiTeammate
                 return false;
             }
 
-            try
+            if (TryHandleP1HandCardSelection(now, p1))
             {
-                var crInst = MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom.Instance;
-                var handUi = (crInst != null && GodotObject.IsInstanceValid(crInst) && crInst.Ui != null) ? crInst.Ui.Hand : null;
-                if (handUi != null && GodotObject.IsInstanceValid(handUi) && handUi.IsInCardSelection)
-                {
-                    FieldInfo fConf = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "_selectModeConfirmButton");
-                    Control confBtn = fConf != null ? fConf.GetValue(handUi) as Control : null;
-                    if (confBtn != null && GodotObject.IsInstanceValid(confBtn) && confBtn.Visible)
-                    {
-                        PropertyInfo pEn = AccessTools.Property(confBtn.GetType(), "IsEnabled");
-                        bool isEn = pEn == null || (bool)pEn.GetValue(confBtn, null);
-                        if (isEn)
-                        {
-                            MethodInfo mConf = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "OnSelectModeConfirmButtonPressed", new Type[] { typeof(NButton) });
-                            if (mConf != null)
-                            {
-                                _autoTestNextActionAt = now + ActionDelay(0.65);
-                                LogInfo("[AiTeammate][AutoClimb] P1 confirming in-combat hand selection");
-                                mConf.Invoke(handUi, new object[] { null });
-                                return true;
-                            }
-                        }
-                    }
-
-                    var holders = handUi.ActiveHolders;
-                    if (holders != null && holders.Count > 0)
-                    {
-                        string handPurpose = DetectHandSelectionPurpose(handUi);
-                        CombatState csHand = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
-                        int remEnergy = (p1 != null && p1.PlayerCombatState != null) ? p1.PlayerCombatState.Energy : 0;
-                        var candCards = new List<CardModel>(holders.Count);
-                        var candHolders = new List<MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder>(holders.Count);
-                        for (int hi = 0; hi < holders.Count; hi++)
-                        {
-                            var h = holders[hi];
-                            if (h == null || !GodotObject.IsInstanceValid(h) || h.CardModel == null) continue;
-                            candCards.Add(h.CardModel);
-                            candHolders.Add(h);
-                        }
-                        CardModel chosenCard = SelectBestHandCardForPurpose(csHand, p1, candCards, handPurpose, remEnergy);
-                        MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder bestPick = null;
-                        for (int ci = 0; ci < candHolders.Count; ci++)
-                        {
-                            if (candHolders[ci].CardModel == chosenCard) { bestPick = candHolders[ci]; break; }
-                        }
-                        if (bestPick != null)
-                        {
-                            MethodInfo mPress = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Combat.NPlayerHand), "OnHolderPressed", new Type[] { typeof(MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder) });
-                            if (mPress != null)
-                            {
-                                _autoTestNextActionAt = now + ActionDelay(0.65);
-                                LogInfo("[AiTeammate][AutoClimb] P1 selected hand card for " + handPurpose + "=" + (bestPick.CardModel.Id != null ? bestPick.CardModel.Id.Entry : "unknown"));
-                                mPress.Invoke(handUi, new object[] { bestPick });
-                                return true;
-                            }
-                        }
-                    }
-                }
+                return true;
             }
-            catch { }
 
             if (RunManager.Instance == null || RunManager.Instance.ActionQueueSet == null || !RunManager.Instance.ActionQueueSet.IsEmpty) return false;
 
@@ -5449,13 +5491,18 @@ namespace AiTeammate
         {
             chosenIdx = -1;
             if (plan == null || cs == null || p2 == null) return null;
+            bool skipWallCooldowns = HeadlessClimbRuntime.IsHeadlessActive;
             for (int i = Math.Max(0, startIdx); i < plan.Count; i++)
             {
                 var step = plan[i];
                 if (step == null || step.Action == null) continue;
                 if (step.Action.Kind == "use_potion" && step.PotionModel != null)
                 {
-                    if (_p2LastPotionRound == cs.RoundNumber && (nowTicks - _p2LastPotionTicks) < 1200)
+                    if (IsPotionBlacklistedForTurn(p2.NetId, step.PotionModel, cs.RoundNumber))
+                    {
+                        continue;
+                    }
+                    if (!skipWallCooldowns && _p2LastPotionRound == cs.RoundNumber && (nowTicks - _p2LastPotionTicks) < 1200)
                     {
                         continue;
                     }
@@ -5466,7 +5513,8 @@ namespace AiTeammate
                 if (!BotHandContainsCard(p2, step.CardModel)) continue;
                 if (!TurnCoordinator.CheckIsPlayable(step.CardModel) || !TurnCoordinator.IsAffordable(step.CardModel, p2)) continue;
                 if (IsP2CardBlockedForBot(p2.NetId, step.CardModel, cs.RoundNumber)) continue;
-                if (object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance)
+                if (!skipWallCooldowns
+                    && object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance)
                     && _p2LastPlayedCardRound == cs.RoundNumber
                     && (nowTicks - _p2LastPlayedCardTicks) < 1200)
                 {
@@ -5988,7 +6036,7 @@ namespace AiTeammate
                     continue;
                 }
 
-                if ((nowTicks - snap.LastUndoTicks) < 600) continue;
+                if (!HeadlessClimbRuntime.IsHeadlessActive && (nowTicks - snap.LastUndoTicks) < 600) continue;
 
                 bool otherAliveNotReady = false;
                 for (int j = 0; j < cs.Players.Count; j++)
@@ -6349,6 +6397,29 @@ namespace AiTeammate
             _lastMobileSearchAtSec = -10.0;
         }
 
+        private static void ResetCombatTickStateForCombatEnd()
+        {
+            ResetP2EndTurnBackoff();
+            EndTurnReplanGuard5_236.Reset();
+            _lastObservedEnemyWeakStacks = -1;
+            _playPhaseIdleSinceSec = 0.0;
+            _playPhaseIdleRound = -1;
+            _cachedBotCombatPlans.Clear();
+            _botEndTurnSnapshots.Clear();
+            _p1HeadlessUndoRound = -1;
+            _p1HeadlessUndoCombatGen = -1;
+            _p1HeadlessUndoCountThisRound = 0;
+            _headlessLastSlotNetId = 0UL;
+            _headlessLastSlotRound = -1;
+            _headlessLastSlotGen = -1;
+            TurnCoordinator.ResetHoldKillForCombatEnd("tick-not-in-combat");
+            HumanFirstTurnGate.ResetAll("tick-not-in-combat");
+            CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
+            P1EmergencyPotionRescue.ResetAll();
+            ResetP1DragDeferState();
+            ResetMobileSmoothSearchCooldown();
+        }
+
         private static bool TickP2NativeCombat(double now)
         {
             if (now < _p2NativeNextActionAt) return false;
@@ -6359,19 +6430,7 @@ namespace AiTeammate
                 // turn 1 is never pre-suppressed. (PlayerActionsDisabled is deliberately checked
                 // *after* this: it flips on/off inside every P2 action scope and would otherwise
                 // erase the repeat streak mid-storm.)
-                ResetP2EndTurnBackoff();
-                EndTurnReplanGuard5_236.Reset();
-                _lastObservedEnemyWeakStacks = -1;
-                _playPhaseIdleSinceSec = 0.0;
-                _playPhaseIdleRound = -1;
-                _cachedBotCombatPlans.Clear();
-                _botEndTurnSnapshots.Clear();
-                TurnCoordinator.ResetHoldKillForCombatEnd("tick-not-in-combat");
-                HumanFirstTurnGate.ResetAll("tick-not-in-combat");
-                CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
-                P1EmergencyPotionRescue.ResetAll();
-                ResetP1DragDeferState();
-                ResetMobileSmoothSearchCooldown();
+                ResetCombatTickStateForCombatEnd();
                 return false;
             }
             CombatState cs = cm.DebugOnlyGetState();
@@ -6521,11 +6580,13 @@ namespace AiTeammate
                 cachedPlan.NextIdx < cachedPlan.Steps.Count)
             {
                 var peek = cachedPlan.Steps[cachedPlan.NextIdx];
-                if (peek != null && peek.Action != null && peek.Action.Kind == "play_card" && peek.CardModel != null &&
-                    BotHandContainsCard(p2, peek.CardModel) &&
-                    TurnCoordinator.CheckIsPlayable(peek.CardModel) &&
-                    TurnCoordinator.IsAffordable(peek.CardModel, p2) &&
-                    !IsP2CardBlockedForBot(p2.NetId, peek.CardModel, cs.RoundNumber))
+                if (peek != null && peek.Action != null &&
+                    ((peek.Action.Kind == "play_card" && peek.CardModel != null &&
+                      BotHandContainsCard(p2, peek.CardModel) &&
+                      TurnCoordinator.CheckIsPlayable(peek.CardModel) &&
+                      TurnCoordinator.IsAffordable(peek.CardModel, p2) &&
+                      !IsP2CardBlockedForBot(p2.NetId, peek.CardModel, cs.RoundNumber)) ||
+                     peek.Action.Kind == "end_turn"))
                 {
                     plan = cachedPlan.Steps;
                     planStartIdx = cachedPlan.NextIdx;
@@ -6555,13 +6616,18 @@ namespace AiTeammate
             }
             NativePlannedAction nextPlay = null;
             int chosenPlanIdx = -1;
+            bool skipWallCooldowns529 = HeadlessClimbRuntime.IsHeadlessActive;
             for (int i = planStartIdx; i < plan.Count; i++)
             {
                 var step = plan[i];
                 if (step == null || step.Action == null) continue;
                 if (step.Action.Kind == "use_potion" && step.PotionModel != null)
                 {
-                    if (_p2LastPotionRound == cs.RoundNumber && (nowTicks - _p2LastPotionTicks) < 1200)
+                    if (IsPotionBlacklistedForTurn(p2.NetId, step.PotionModel, cs.RoundNumber))
+                    {
+                        continue;
+                    }
+                    if (!skipWallCooldowns529 && _p2LastPotionRound == cs.RoundNumber && (nowTicks - _p2LastPotionTicks) < 1200)
                     {
                         continue;
                     }
@@ -6571,7 +6637,7 @@ namespace AiTeammate
                 }
                 if (step.Action.Kind != "play_card" || step.CardModel == null) continue;
                 if (IsP2CardBlockedForBot(p2.NetId, step.CardModel, cs.RoundNumber)) continue;
-                if (object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance) && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200)
+                if (!skipWallCooldowns529 && object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance) && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200)
                 {
                     continue;
                 }
@@ -6646,7 +6712,7 @@ namespace AiTeammate
                         p2.NetId, holdKillNow ? "F9-hold-kill" : "p1-kill-reward-card"));
                 }
             }
-            if (p1StillActing)
+            if (!HeadlessClimbRuntime.IsHeadlessActive && p1StillActing)
             {
                 bool p2NextIsTeamBuff = nextPlay != null && nextPlay.Action != null && nextPlay.Action.Kind == "play_card" && nextPlay.CardModel != null &&
                     (nextPlay.CardModel.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyAlly ||
@@ -6727,63 +6793,95 @@ namespace AiTeammate
             }
 
             // Directive #5.236 Task 1.1: Never end turn prematurely when bot still has energy >= 1 and a playable non-status/non-curse card.
+            if (TryExecuteBotReplanStep(now, nowTicks, cs, p2, holdKillNow, p1KillRewardDmg, false))
+            {
+                return true;
+            }
             if (p2.PlayerCombatState != null && p2.PlayerCombatState.Energy >= 1)
             {
-                bool inCardCooldown = _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200;
+                bool inCardCooldown = !HeadlessClimbRuntime.IsHeadlessActive && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200;
                 CardModel unblockedPlayableCard;
                 CardModel cooldownOnlyPlayableCard;
-                if (HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, _p2LastPlayedCardInstance, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard))
-                {
-                    if (TryConsumePerFrameSearchQuota() && EndTurnReplanGuard5_236.TryConsume(p2.NetId, cs.RoundNumber))
-                    {
-                        _cachedBotCombatPlans.Remove(p2.NetId);
-                        var replanEngine = P2DecisionEngineRegistry.GetNativeFallback();
-                        var replan = (replanEngine != null) ? replanEngine.DecideLiveDetailed(cs, p2) : null;
-                        int replanIdx;
-                        NativePlannedAction replanPlay = PickFirstLegalPlanStep(replan, 0, cs, p2, nowTicks, out replanIdx);
-                        if (replanPlay != null && (holdKillNow || p1HasKillReward) && WouldStepKillEnemy(cs, p2, replanPlay, holdKillNow, p1KillRewardDmg))
-                        {
-                            NativePlannedAction safeReplanAlt = null;
-                            int safeReplanAltIdx = -1;
-                            if (replan != null)
-                            {
-                                for (int ni = replanIdx + 1; ni < replan.Count; ni++)
-                                {
-                                    var alt = replan[ni];
-                                    if (alt == null || alt.Action == null) continue;
-                                    if (alt.Action.Kind == "play_card" && alt.CardModel != null && IsP2CardBlockedForBot(p2.NetId, alt.CardModel, cs.RoundNumber)) continue;
-                                    if (!WouldStepKillEnemy(cs, p2, alt, holdKillNow, p1KillRewardDmg))
-                                    {
-                                        safeReplanAlt = alt;
-                                        safeReplanAltIdx = ni;
-                                        break;
-                                    }
-                                }
-                            }
-                            replanPlay = safeReplanAlt;
-                            replanIdx = safeReplanAltIdx;
-                        }
-                        if (replanPlay != null)
-                        {
-                            string savedCardName = replanPlay.CardModel != null && replanPlay.CardModel.Id != null
-                                ? replanPlay.CardModel.Id.Entry
-                                : (replanPlay.PotionModel != null && replanPlay.PotionModel.Id != null ? replanPlay.PotionModel.Id.Entry : "unknown");
-                            LogInfo(string.Format("[AiTeammate][NativeP2] endturn-replan-saved P{0} round={1} energy={2} card={3}",
-                                p2.NetId, cs.RoundNumber, p2.PlayerCombatState.Energy, savedCardName));
-                            if (TryDispatchBotActionStep(cs, p2, replanPlay, null, -1, now, nowTicks))
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                else if (cooldownOnlyPlayableCard != null)
+                if (!HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, _p2LastPlayedCardInstance, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard)
+                    && cooldownOnlyPlayableCard != null)
                 {
                     _p2NativeNextActionAt = now + ActionDelay(0.25);
                     return false;
                 }
             }
 
+            return TryExecuteBotEndTurnStep(now, cm, cs, p2, "NativeTacticalRlEngine");
+        }
+
+        private static bool TryExecuteBotReplanStep(
+            double now,
+            long nowTicks,
+            CombatState cs,
+            Player p2,
+            bool holdKillNow,
+            int p1KillRewardDmg,
+            bool bypassPerFrameQuota)
+        {
+            if (p2 == null || p2.PlayerCombatState == null || p2.PlayerCombatState.Energy < 1) return false;
+            bool inCardCooldown = !HeadlessClimbRuntime.IsHeadlessActive && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200;
+            CardModel unblockedPlayableCard;
+            CardModel cooldownOnlyPlayableCard;
+            if (!HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, _p2LastPlayedCardInstance, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard))
+            {
+                return false;
+            }
+            if (!bypassPerFrameQuota && !TryConsumePerFrameSearchQuota()) return false;
+            if (!EndTurnReplanGuard5_236.TryConsume(p2.NetId, cs.RoundNumber)) return false;
+
+            _cachedBotCombatPlans.Remove(p2.NetId);
+            var replanEngine = P2DecisionEngineRegistry.GetNativeFallback();
+            var replan = (replanEngine != null) ? replanEngine.DecideLiveDetailed(cs, p2) : null;
+            int replanIdx;
+            NativePlannedAction replanPlay = PickFirstLegalPlanStep(replan, 0, cs, p2, nowTicks, out replanIdx);
+            if (replanPlay != null && (holdKillNow || p1KillRewardDmg > 0) && WouldStepKillEnemy(cs, p2, replanPlay, holdKillNow, p1KillRewardDmg))
+            {
+                NativePlannedAction safeReplanAlt = null;
+                int safeReplanAltIdx = -1;
+                if (replan != null)
+                {
+                    for (int ni = replanIdx + 1; ni < replan.Count; ni++)
+                    {
+                        var alt = replan[ni];
+                        if (alt == null || alt.Action == null) continue;
+                        if (alt.Action.Kind == "play_card" && alt.CardModel != null && IsP2CardBlockedForBot(p2.NetId, alt.CardModel, cs.RoundNumber)) continue;
+                        if (!WouldStepKillEnemy(cs, p2, alt, holdKillNow, p1KillRewardDmg))
+                        {
+                            safeReplanAlt = alt;
+                            safeReplanAltIdx = ni;
+                            break;
+                        }
+                    }
+                }
+                replanPlay = safeReplanAlt;
+                replanIdx = safeReplanAltIdx;
+            }
+            if (replanPlay != null)
+            {
+                string savedCardName = replanPlay.CardModel != null && replanPlay.CardModel.Id != null
+                    ? replanPlay.CardModel.Id.Entry
+                    : (replanPlay.PotionModel != null && replanPlay.PotionModel.Id != null ? replanPlay.PotionModel.Id.Entry : "unknown");
+                LogInfo(string.Format("[AiTeammate][NativeP2] endturn-replan-saved P{0} round={1} energy={2} card={3}",
+                    p2.NetId, cs.RoundNumber, p2.PlayerCombatState.Energy, savedCardName));
+                if (TryDispatchBotActionStep(cs, p2, replanPlay, null, -1, now, nowTicks))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryExecuteBotEndTurnStep(
+            double now,
+            CombatManager cm,
+            CombatState cs,
+            Player p2,
+            string caller)
+        {
             // No more playable cards for this bot -> end THIS bot's turn.
             int endTurnNumber = ResolvePlayerTurnNumber(p2, cs);
             EndTurnRepeatGuard botEndTurnGuard = GetP2EndTurnGuard(p2.NetId);
@@ -6818,7 +6916,7 @@ namespace AiTeammate
             // #5.213: the RequestEnqueue layer may still defer this EndTurn (affordable cards,
             // solver active). Never burn the bot's one-per-round ledger entry on a request that
             // will be dropped - that was the second way Bot 2 got stuck at turn 1.
-            if (!TurnCoordinator.CheckP2EndTurnGate(p2, "NativeTacticalRlEngine"))
+            if (!TurnCoordinator.CheckP2EndTurnGate(p2, caller))
             {
                 _p2NativeNextActionAt = now + ActionDelay(0.9);
                 return false;
@@ -6831,7 +6929,7 @@ namespace AiTeammate
                 try { NativeTacticalRlEngine.ReconcileAndClearSimExpectation(cs, p2); } catch { }
             }
             string dedupReason;
-            if (!TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, "NativeTacticalRlEngine", out dedupReason))
+            if (!TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, caller, out dedupReason))
             {
                 LogInfo(string.Format("[AiTeammate][NativeP2] p2-end-turn-deduped turn={0} owner=P{1} reason={2}",
                     cs.RoundNumber, p2.NetId, dedupReason));
@@ -6856,8 +6954,482 @@ namespace AiTeammate
             InvalidateBotCombatPlans("bot-endturn");
             TurnCoordinator.RefreshP1EndTurnButtonState("native-bot-endturn");
             _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.9 : 0.18);
-            LogInfo(string.Format("[AiTeammate][NativeP2] P{0} ended turn via NativeTacticalRlEngine", p2.NetId));
+            LogInfo(string.Format("[AiTeammate][NativeP2] P{0} ended turn via {1}", p2.NetId, caller));
             return true;
+        }
+
+        private static int _p1HeadlessUndoRound = -1;
+        private static int _p1HeadlessUndoCombatGen = -1;
+        private static int _p1HeadlessUndoCountThisRound = 0;
+        private static ulong _headlessLastSlotNetId = 0UL;
+        private static int _headlessLastSlotRound = -1;
+        private static int _headlessLastSlotGen = -1;
+
+        private static bool TryAutoUndoEndTurnForHeadlessP1(double now, CombatManager cm, CombatState cs, Player p1)
+        {
+            if (cm == null || cs == null || p1 == null || p1.Creature == null || !p1.Creature.IsAlive) return false;
+            if (!cm.IsPlayerReadyToEndTurn(p1) || !cm.CanUnEndTurn(p1)) return false;
+            if (_p1HeadlessUndoCountThisRound >= 2) return false;
+            bool otherAliveNotReady = false;
+            if (cs.Players != null)
+            {
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player pl = cs.Players[i];
+                    if (pl == null || pl.NetId == p1.NetId || pl.Creature == null || !pl.Creature.IsAlive) continue;
+                    if (!cm.IsPlayerReadyToEndTurn(pl))
+                    {
+                        otherAliveNotReady = true;
+                        break;
+                    }
+                }
+            }
+            if (!otherAliveNotReady) return false;
+            if (p1.PlayerCombatState == null || p1.PlayerCombatState.Hand == null || p1.PlayerCombatState.Hand.Cards == null) return false;
+
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            var p1Hand = p1.PlayerCombatState.Hand.Cards;
+            CardModel undoTriggerCard = null;
+            for (int hi = 0; hi < p1Hand.Count; hi++)
+            {
+                CardModel hc = p1Hand[hi];
+                if (hc == null) continue;
+                if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(p1.NetId, hc, cs.RoundNumber, combatGen)) continue;
+                if (!TurnCoordinator.CheckIsPlayable(hc) || !TurnCoordinator.IsAffordable(hc, p1)) continue;
+                double sc = 0.0;
+                if (hc.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy && cs.Enemies != null)
+                {
+                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    {
+                        var en = cs.Enemies[ei];
+                        if (en != null && en.IsAlive && en.CurrentHp > 0)
+                        {
+                            sc = Math.Max(sc, LearnedValueStore.ScoreCombatCardPlay(cs, p1, hc, en));
+                        }
+                    }
+                }
+                else
+                {
+                    double mpB;
+                    var ft = LearnedValueStore.SelectBestFriendlyTarget(cs, p1, hc, out mpB);
+                    sc = LearnedValueStore.ScoreCombatCardPlay(cs, p1, hc, ft);
+                }
+                if (sc > 5.0)
+                {
+                    undoTriggerCard = hc;
+                    break;
+                }
+            }
+            if (undoTriggerCard == null) return false;
+
+            ulong? prevNetId = LocalContext.NetId;
+            try
+            {
+                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1.NetId; }
+                var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(p1, ResolvePlayerTurnNumber(p1, cs));
+                RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
+            }
+            finally
+            {
+                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+            }
+            _p1HeadlessUndoCountThisRound++;
+            _autoTestNextActionAt = now + ActionDelay(0.25);
+            LogInfo(string.Format("[AiTeammate][Coop] Headless P1 auto UndoEndTurn triggered (card={0}, energy={1}) -> resuming P1 play!",
+                undoTriggerCard.Id != null ? undoTriggerCard.Id.Entry : "unknown",
+                p1.PlayerCombatState.Energy));
+            return true;
+        }
+
+        private static bool ExecuteHeadlessP1CombatStep(double now, CombatManager cm, CombatState cs, Player p1)
+        {
+            if (cs == null || p1 == null || p1.PlayerCombatState == null || p1.PlayerCombatState.Hand == null || p1.PlayerCombatState.Hand.Cards == null)
+            {
+                return false;
+            }
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            UpdateP2BlockedCardTracking(cs, p1);
+            RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+
+            IReadOnlyList<CardModel> hand = p1.PlayerCombatState.Hand.Cards;
+            CardModel bestCard = null;
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature bestTarget = null;
+            double bestScore = double.MinValue;
+            int playableCount = 0;
+
+            var p1Plan = new NativeTacticalRlEngine().DecideLiveDetailed(cs, p1);
+            if (p1Plan != null)
+            {
+                for (int pi = 0; pi < p1Plan.Count; pi++)
+                {
+                    var step = p1Plan[pi];
+                    if (step == null || step.Action == null || step.Action.Kind == "end_turn") break;
+                    if (step.Action.Kind == "use_potion" && step.PotionModel != null)
+                    {
+                        if (IsPotionBlacklistedForTurn(p1.NetId, step.PotionModel, cs.RoundNumber)) continue;
+                        if (!ValidatePotionTargetForBot(p1, step.PotionModel, step.TargetCreature))
+                        {
+                            MarkPotionFailedForTurn(p1.NetId, step.PotionModel, cs.RoundNumber);
+                            continue;
+                        }
+                        _lastDispatchedPotionBotId = p1.NetId;
+                        _lastDispatchedPotion = step.PotionModel;
+                        _lastDispatchedPotionRound = cs.RoundNumber;
+                        ulong? prevNetIdPot = LocalContext.NetId;
+                        try
+                        {
+                            if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1.NetId; }
+                            var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(step.PotionModel, step.TargetCreature, true);
+                            RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(potAct);
+                        }
+                        finally
+                        {
+                            if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetIdPot; }
+                        }
+                        _autoTestNextActionAt = now + ActionDelay(0.25);
+                        InvalidateBotCombatPlans("p1-potion");
+                        LogInfo(string.Format("[AiTeammate][Potion] P1 beam-planned potion={0} slot={1} target={2}",
+                            step.PotionModel.Id != null ? step.PotionModel.Id.Entry : "unknown",
+                            step.PotionSlot,
+                            step.TargetCreature != null ? step.TargetCreature.Name : "none"));
+                        return true;
+                    }
+                    else if (step.Action.Kind == "play_card" && step.CardModel != null)
+                    {
+                        if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(p1.NetId, step.CardModel, cs.RoundNumber, combatGen))
+                        {
+                            continue;
+                        }
+                        if (TurnCoordinator.CheckIsPlayable(step.CardModel) && TurnCoordinator.IsAffordable(step.CardModel, p1))
+                        {
+                            bestCard = step.CardModel;
+                            bestTarget = step.TargetCreature;
+                            bestScore = Math.Max(1.0, LearnedValueStore.ScoreCombatCardPlay(cs, p1, bestCard, bestTarget));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (bestCard == null)
+            {
+                for (int i = 0; i < hand.Count; i++)
+                {
+                    CardModel c = hand[i];
+                    if (c == null) continue;
+                    if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(p1.NetId, c, cs.RoundNumber, combatGen)) continue;
+                    if (!TurnCoordinator.CheckIsPlayable(c) || !TurnCoordinator.IsAffordable(c, p1)) continue;
+                    playableCount++;
+
+                    if (c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy)
+                    {
+                        if (cs.Enemies != null)
+                        {
+                            for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                            {
+                                var enemy = cs.Enemies[ei];
+                                if (enemy == null || !enemy.IsAlive || enemy.CurrentHp <= 0) continue;
+                                double sc = LearnedValueStore.ScoreCombatCardPlay(cs, p1, c, enemy);
+                                if (bestCard == null || sc > bestScore)
+                                {
+                                    bestCard = c;
+                                    bestTarget = enemy;
+                                    bestScore = sc;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        double mpBonus;
+                        var tgt = LearnedValueStore.SelectBestFriendlyTarget(cs, p1, c, out mpBonus);
+                        bool validTgt = true;
+                        try { validTgt = c.IsValidTarget(tgt); } catch { }
+                        if (!validTgt) continue;
+                        double sc = LearnedValueStore.ScoreCombatCardPlay(cs, p1, c, tgt);
+                        if (bestCard == null || sc > bestScore)
+                        {
+                            bestCard = c;
+                            bestTarget = tgt;
+                            bestScore = sc;
+                        }
+                    }
+                }
+            }
+
+            if (p1Plan == null && p1.PotionSlots != null)
+            {
+                PotionModel bestPot = null;
+                int bestPotSlot = -1;
+                MegaCrit.Sts2.Core.Entities.Creatures.Creature bestPotTarget = null;
+                double bestPotScore = 74.99;
+                for (int si = 0; si < p1.PotionSlots.Count; si++)
+                {
+                    PotionModel pot = p1.PotionSlots[si];
+                    if (pot == null || IsPotionBlacklistedForTurn(p1.NetId, pot, cs.RoundNumber)) continue;
+                    MegaCrit.Sts2.Core.Entities.Creatures.Creature potTgt;
+                    if (!LearnedValueStore.ResolvePotionTarget(cs, p1, pot, out potTgt)) continue;
+                    if (!ValidatePotionTargetForBot(p1, pot, potTgt)) continue;
+                    double pScore = LearnedValueStore.ScoreCombatPotionUse(cs, p1, pot, si, potTgt);
+                    PotionEntry pFull = PotionFullRegistry.GetById(pot.Id != null ? pot.Id.ToString() : "");
+                    if (pFull == null || pFull.IsNonPlayable) continue;
+                    pScore += (PotionTactics.RetentionTier(pFull.Token) - 50) * 0.05;
+                    if (pScore > bestPotScore)
+                    {
+                        bestPotScore = pScore;
+                        bestPot = pot;
+                        bestPotSlot = si;
+                        bestPotTarget = potTgt;
+                    }
+                }
+                if (bestPot != null && (bestCard == null || bestPotScore > bestScore + 10.0))
+                {
+                    _lastDispatchedPotionBotId = p1.NetId;
+                    _lastDispatchedPotion = bestPot;
+                    _lastDispatchedPotionRound = cs.RoundNumber;
+                    ulong? prevNetId = LocalContext.NetId;
+                    try
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1.NetId; }
+                        var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(bestPot, bestPotTarget, true);
+                        RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(potAct);
+                    }
+                    finally
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    }
+                    _autoTestNextActionAt = now + ActionDelay(0.25);
+                    LogInfo(string.Format("[AiTeammate][Potion] P1 used potion={0} slot={1} target={2} score={3:F1}",
+                        bestPot.Id != null ? bestPot.Id.Entry : "unknown",
+                        bestPotSlot,
+                        bestPotTarget != null ? bestPotTarget.Name : "none",
+                        bestPotScore));
+                    return true;
+                }
+            }
+
+            if (bestCard != null && bestScore > 0.0)
+            {
+                int cost = 0;
+                try
+                {
+                    if (bestCard.EnergyCost != null)
+                        cost = Math.Max(0, bestCard.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All));
+                }
+                catch { }
+                CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, p1);
+                ulong? prevNetId = LocalContext.NetId;
+                try
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1.NetId; }
+                    var action = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(bestCard, bestTarget);
+                    RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(action);
+                    NativeTacticalRlEngine.MarkStepExecuted("P1");
+                }
+                catch (Exception exPlay)
+                {
+                    int exFailCnt = CombatCardBlacklistAndWatchdog.RecordDispatchException(p1.NetId, bestCard, cs.RoundNumber, combatGen);
+                    _autoTestNextActionAt = now + ActionDelay(0.25);
+                    LogInfo(string.Format("[AiTeammate][AutoClimb] P1 play-card-exception card={0} failCount={1} ex={2}: {3}",
+                        bestCard.Id != null ? bestCard.Id.Entry : "unknown", exFailCnt, exPlay.GetType().Name, exPlay.Message));
+                    return false;
+                }
+                finally
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                }
+                CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(p1.NetId, bestCard, cs.RoundNumber, combatGen, beforeFp);
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                var p1CardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(bestCard, p1, CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs));
+                CoopPhaseScheduler5_232.NotifyCardPlayed(cs.RoundNumber, p1.NetId, p1CardPhase);
+                if (p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
+                    || p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.CycleSetup
+                    || IsDebuffOrSetupCard(bestCard))
+                {
+                    InvalidateBotCombatPlans("p1-card-" + p1CardPhase);
+                }
+                LogInfo(string.Format("[AiTeammate][AutoClimb] P1 auto-played card={0} cost={1} remEnergy={2} target={3} score={4:F1}",
+                    bestCard.Id != null ? bestCard.Id.Entry : "unknown",
+                    cost,
+                    p1.PlayerCombatState.Energy,
+                    bestTarget != null ? bestTarget.Name : "none",
+                    bestScore));
+                try { HeadlessClimbRuntime.NotifyProgress("card:" + (bestCard.Id != null ? bestCard.Id.Entry : "unknown")); } catch { }
+                return true;
+            }
+
+            if (playableCount == 0 || bestScore <= 0.0)
+            {
+                ulong? prevEndId = LocalContext.NetId;
+                try
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p1.NetId; }
+                    if (EndTurnHandlerFallbackPatch.IsP1TurnActive())
+                    {
+                        LogInfo("[AiTeammate][AutoClimb] Headless P1 no playable cards -> ending turn");
+                        InvalidateBotCombatPlans("p1-endturn");
+                        EndTurnHandlerFallbackPatch.Submit("headless-p1-deterministic-endturn");
+                        _autoTestNextActionAt = now + ActionDelay(0.25);
+                        return true;
+                    }
+                }
+                finally
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevEndId; }
+                }
+            }
+            return false;
+        }
+
+        private static bool ExecuteHeadlessBotCombatStep(double now, CombatManager cm, CombatState cs, Player bot)
+        {
+            if (cs == null || bot == null || bot.Creature == null || !bot.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(bot)) return false;
+            if (now < GetP2EndTurnBackoffUntil(bot.NetId)) return false;
+
+            UpdateP2BlockedCardTracking(cs, bot);
+            RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+
+            long nowTicks = (long)Time.GetTicksMsec();
+            var engine = P2DecisionEngineRegistry.GetNativeFallback();
+            List<NativePlannedAction> plan = engine != null ? engine.DecideLiveDetailed(cs, bot) : null;
+            int chosenPlanIdx;
+            NativePlannedAction nextPlay = PickFirstLegalPlanStep(plan, 0, cs, bot, nowTicks, out chosenPlanIdx);
+
+            if (nextPlay != null)
+            {
+                if (TryDispatchBotActionStep(cs, bot, nextPlay, null, -1, now, nowTicks))
+                {
+                    _autoTestNextActionAt = now + ActionDelay(0.25);
+                    return true;
+                }
+            }
+
+            if (TryExecuteBotReplanStep(now, nowTicks, cs, bot, false, 0, true))
+            {
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                return true;
+            }
+
+            if (TryExecuteBotEndTurnStep(now, cm, cs, bot, "HeadlessDeterministic"))
+            {
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// v1.3.0: Headless-only strict sequential combat scheduler (P1 -> P2 -> P3 -> P4).
+        /// Waits for ActionQueueSet.IsEmpty before selecting the next living unready slot,
+        /// eliminating all wall-clock timers and multi-bot race conditions while leaving rendered play untouched.
+        /// </summary>
+        private static bool TickHeadlessDeterministicCombat(double now, CombatManager cm)
+        {
+            if (cm == null || !cm.IsInProgress || cm.IsOverOrEnding)
+            {
+                ResetCombatTickStateForCombatEnd();
+                return false;
+            }
+            CombatState cs = cm.DebugOnlyGetState();
+            if (cs == null || cs.CurrentSide != MegaCrit.Sts2.Core.Combat.CombatSide.Player) return false;
+            if (cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo || cm.IsEnemyTurnStarted) return false;
+            if (RunManager.Instance == null || RunManager.Instance.ActionQueueSynchronizer == null || RunManager.Instance.ActionQueueSet == null) return false;
+            if (RunManager.Instance.ActionQueueSynchronizer.CombatState != MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.PlayPhase) return false;
+
+            Player p1 = (cs.Players != null && cs.Players.Count >= 1) ? cs.Players[0] : null;
+            if (TryHandleP1HandCardSelection(now, p1))
+            {
+                return true;
+            }
+
+            if (!RunManager.Instance.ActionQueueSet.IsEmpty) return false;
+
+            var stack = MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance;
+            if (stack != null && GodotObject.IsInstanceValid(stack) && stack.ScreenCount > 0) return false;
+
+            LocalSquadManager5_209.ResetCombatTurnPipelineForNewRound(cs.RoundNumber);
+            int curCombatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            if (_p1HeadlessUndoRound != cs.RoundNumber || _p1HeadlessUndoCombatGen != curCombatGen)
+            {
+                _p1HeadlessUndoRound = cs.RoundNumber;
+                _p1HeadlessUndoCombatGen = curCombatGen;
+                _p1HeadlessUndoCountThisRound = 0;
+            }
+
+            int enemyWeakStacksNow = ComputeTotalEnemyWeakStacks(cs);
+            if (_lastObservedEnemyWeakStacks >= 0 && enemyWeakStacksNow != _lastObservedEnemyWeakStacks)
+            {
+                InvalidateBotCombatPlans("enemy-weak-changed");
+            }
+            _lastObservedEnemyWeakStacks = enemyWeakStacksNow;
+
+            if (TryP1EmergencyPotionRescueForBots(now, cm, cs))
+            {
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                return true;
+            }
+            if (TryAutoUndoEndTurnForBots(now, cm, cs))
+            {
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                return true;
+            }
+            if (TryAutoUndoEndTurnForHeadlessP1(now, cm, cs, p1))
+            {
+                return true;
+            }
+
+            var slots = new List<LocalSquadManager5_209.BotTurnSnapshot>(cs.Players != null ? cs.Players.Count : 0);
+            if (cs.Players != null)
+            {
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player pl = cs.Players[i];
+                    if (pl == null) continue;
+                    bool alive = pl.Creature != null && pl.Creature.IsAlive && pl.Creature.CurrentHp > 0;
+                    bool ready = true;
+                    try { ready = cm.IsPlayerReadyToEndTurn(pl); } catch { ready = true; }
+                    slots.Add(new LocalSquadManager5_209.BotTurnSnapshot
+                    {
+                        NetId = pl.NetId,
+                        IsAlive = alive,
+                        IsReadyToEndTurn = ready
+                    });
+                }
+            }
+            ulong nextSlotId = LocalSquadManager5_209.PickNextHeadlessSlot(slots);
+            if (nextSlotId == 0UL) return false;
+
+            if (_headlessLastSlotRound != cs.RoundNumber || _headlessLastSlotGen != curCombatGen || _headlessLastSlotNetId != nextSlotId)
+            {
+                _headlessLastSlotRound = cs.RoundNumber;
+                _headlessLastSlotGen = curCombatGen;
+                _headlessLastSlotNetId = nextSlotId;
+                LogInfo(string.Format("[AiTeammate][Coord] headless-slot-pick round={0} owner=P{1}", cs.RoundNumber, nextSlotId));
+            }
+
+            Player actor = null;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                if (cs.Players[i] != null && cs.Players[i].NetId == nextSlotId)
+                {
+                    actor = cs.Players[i];
+                    break;
+                }
+            }
+            if (actor == null) return false;
+
+            if (!LocalSquadManager5_209.IsAiBot(actor))
+            {
+                if (cm.PlayerActionsDisabled)
+                {
+                    return TryRecoverStuckCombatTurnState(now);
+                }
+                return ExecuteHeadlessP1CombatStep(now, cm, cs, actor);
+            }
+
+            bool p1DeadOrReady = (p1 == null || p1.Creature == null || !p1.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(p1));
+            if (cm.PlayerActionsDisabled && !p1DeadOrReady) return false;
+            return ExecuteHeadlessBotCombatStep(now, cm, cs, actor);
         }
 
         private static double _appliedTimeScale = -1.0;
@@ -6952,7 +7524,8 @@ namespace AiTeammate
                     LearnedValueStore.OnBattleFinished(!allDead, hpLoss, p1Ids, p2Ids);
                 }
                 // #5.187: count the fatal battle before the run record is written.
-                try { HeadlessClimbRuntime.OnCombatEnded(endTeamHp); } catch { }
+                int goTurns = csEnd != null ? Math.Max(0, csEnd.RoundNumber) : 0;
+                try { HeadlessClimbRuntime.OnCombatEnded(endTeamHp, goTurns, !allDead && !stallAborted); } catch { }
                 LogInfo("[AiTeammate][AutoClimb] GameOver detected while in combat -> settled battle result=" + (allDead ? "lose" : "win") + " p1Dead=" + p1Dead + " p2Dead=" + p2Dead + " hpLoss=" + hpLoss);
             }
             ulong goId = go.GetInstanceId();
@@ -7139,10 +7712,6 @@ namespace AiTeammate
             }
             if (cm != null && cm.IsInProgress)
             {
-                if (TurnCoordinator.ShouldUseMultiBotSerialEngine() || TurnCoordinator.IsPureNativeMode() || (TurnCoordinator.CachedSolverController == null && AccessTools.TypeByName("CombatSolver.SolverController") == null))
-                {
-                    if (TickP2NativeCombat(now)) return true;
-                }
                 if (!_autoClimbWasInCombat)
                 {
                     _autoClimbWasInCombat = true;
@@ -7164,6 +7733,14 @@ namespace AiTeammate
                     // #5.187: headless per-run battle/hp-loss accounting.
                     try { HeadlessClimbRuntime.OnCombatStarted(_autoClimbStartTeamHp); } catch { }
                 }
+                if (HeadlessClimbRuntime.IsHeadlessActive)
+                {
+                    return TickHeadlessDeterministicCombat(now, cm);
+                }
+                if (TurnCoordinator.ShouldUseMultiBotSerialEngine() || TurnCoordinator.IsPureNativeMode() || (TurnCoordinator.CachedSolverController == null && AccessTools.TypeByName("CombatSolver.SolverController") == null))
+                {
+                    if (TickP2NativeCombat(now)) return true;
+                }
                 if (TryRecoverStuckCombatTurnState(now)) return true;
                 return TickP1AutoCombat(now);
             }
@@ -7171,12 +7748,19 @@ namespace AiTeammate
             if (_autoClimbWasInCombat)
             {
                 _autoClimbWasInCombat = false;
+                ResetCombatTickStateForCombatEnd();
+                bool postCombatAllDead = false;
+                bool postCombatStall = false;
+                int postCombatTurns = 0;
                 try
                 {
                     CombatState csEnd = cm != null ? cm.DebugOnlyGetState() : null;
+                    postCombatTurns = csEnd != null ? Math.Max(0, csEnd.RoundNumber) : 0;
                     bool p1Dead = false, p2Dead = false;
                     bool allDead = TurnCoordinator.AreAllPlayersDead(out p1Dead, out p2Dead);
                     bool stallAborted = HeadlessClimbRuntime.IsStallAbortActive;
+                    postCombatAllDead = allDead;
+                    postCombatStall = stallAborted;
                     string battleRes = allDead ? "lose" : (stallAborted ? "abandoned" : "win");
                     if (BattleTraceRecorder.IsRecording)
                     {
@@ -7215,7 +7799,22 @@ namespace AiTeammate
                 }
                 catch { }
                 // #5.187: headless per-run battle/hp-loss accounting.
-                try { HeadlessClimbRuntime.OnCombatEnded(HeadlessTeamHp()); } catch { }
+                try { HeadlessClimbRuntime.OnCombatEnded(HeadlessTeamHp(), postCombatTurns, !postCombatAllDead && !postCombatStall); } catch { }
+                if (HeadlessClimbRuntime.PendingQuit) return true;
+                if (HeadlessClimbRuntime.IsHeadlessActive && !HeadlessClimbRuntime.IsRunActive)
+                {
+                    try
+                    {
+                        TurnCoordinator.ResetState("MaxBattlesReturnToMenu");
+                        NGame gRet = NGame.Instance;
+                        if (gRet != null && GodotObject.IsInstanceValid(gRet))
+                        {
+                            gRet.ReturnToMainMenu();
+                        }
+                    }
+                    catch { }
+                    return true;
+                }
             }
 
             RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;

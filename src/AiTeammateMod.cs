@@ -314,7 +314,8 @@ namespace AiTeammate
             bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
             string simWorkerVal = isMobileNonHeadless ? "false" : "true";
             string hiPerfVal = isMobileNonHeadless ? "false" : "true";
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false\n}";
+            string migratedVal = isMobileNonHeadless ? "true" : "false";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + "\n}";
         }
 
         public static void LoadSettings()
@@ -429,8 +430,10 @@ namespace AiTeammate
                  bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
                  bool defaultHighPerf = !isMobileNonHeadless;
                  bool defaultSimWorker = !isMobileNonHeadless;
+                 bool needMobileMigrationPersist = false;
                  FlowCoordinator.HighPerformanceCombatAi = defaultHighPerf;
                  FlowCoordinator.HighPerformanceCombatAiExplicitlySet = false;
+                 FlowCoordinator.MobilePerfMigrated = isMobileNonHeadless;
                  SimWorkerServer.Enabled = defaultSimWorker;
                  SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
 
@@ -467,6 +470,8 @@ namespace AiTeammate
                      FlowCoordinator.ShowCombatSolverUi = ParseBoolSetting(content, "showCombatSolverUi", false);
                      FlowCoordinator.ShowLocalMultiControlUi = ParseBoolSetting(content, "showLocalMultiControlUi", false);
                      FlowCoordinator.ShowSearchTreeUi = AiTeammateUiToggleOverlay.IsSearchTreeDebugEnabled() && ParseBoolSetting(content, "showSearchTreeUi", false);
+                     bool mobilePerfMigrated = ParseBoolSetting(content, "mobilePerfMigrated", false);
+                     FlowCoordinator.MobilePerfMigrated = mobilePerfMigrated;
                      bool hasExplicitHighPerf = content != null && content.IndexOf("\"highPerformanceCombatAi\"", StringComparison.OrdinalIgnoreCase) >= 0;
                      FlowCoordinator.HighPerformanceCombatAiExplicitlySet = hasExplicitHighPerf;
                      FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", defaultHighPerf);
@@ -489,6 +494,16 @@ namespace AiTeammate
                      TurnCoordinator.UseNativeCombatEngine = ParseBoolSetting(content, "useNativeCombatEngine", true);
                      int parsedWorkerPort = ParseIntSetting(content, "simWorkerPort", 18765);
                      if (parsedWorkerPort >= 1024 && parsedWorkerPort <= 65535) SimWorkerServer.Port = parsedWorkerPort;
+
+                     if (isMobileNonHeadless && !mobilePerfMigrated)
+                     {
+                         FlowCoordinator.HighPerformanceCombatAi = false;
+                         FlowCoordinator.HighPerformanceCombatAiExplicitlySet = false;
+                         SimWorkerServer.Enabled = false;
+                         SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
+                         FlowCoordinator.MobilePerfMigrated = true;
+                         needMobileMigrationPersist = true;
+                     }
 
                 }
 
@@ -550,7 +565,7 @@ namespace AiTeammate
                 FlowCoordinator.AutoShopEnabled = autoShop;
                 if (!FlowCoordinator.AutoShopEnabled)
                 {
-                    GD.PrintErr("[AiTeammate] WARNING: autoShopEnabled is FALSE! P2 autonomous shopping is disabled!");
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate] WARNING: autoShopEnabled is FALSE! P2 autonomous shopping is disabled!");
                 }
                 FlowCoordinator.ShopCardRemovalEnabled = shopRemoval;
                 FlowCoordinator.FloatingEndTurnEnabled = floatingEndTurn;
@@ -558,6 +573,11 @@ namespace AiTeammate
 
                 ObserverMode.ObserverOnlyModeRaw = observerOnlyMode;
                 ObserverMode.AutoObserverInRemoteMultiplayer = autoObserverInRemoteMultiplayer;
+                if (needMobileMigrationPersist)
+                {
+                    FlowCoordinator.SaveSettings("mobile-perf-migration");
+                    BattleTraceRecorder.SafePrint("[AiTeammate][Mobile] migrated legacy settings -> highPerformanceCombatAi=false simWorkerEnabled=false mobilePerfMigrated=true");
+                }
                 // #5.177 Task 1.4: print the startup observer decision once, in the exact directive
                 // format, so "why is my duo stuck on Neow" is answerable from the log alone.
                 try
@@ -568,7 +588,7 @@ namespace AiTeammate
                 }
                 catch { }
 
-                GD.Print(string.Format("[AiTeammate] config: coordination={0} wait={1} hold={2} midturn={3} autoRoute={4} autoCard={5} autoEvent={6} autoRest={7} autoNeow={8} autoShop={9} shopRemoval={10} floatingEndTurn={11} fixedP1CombatControl={12} showSolverUi={13} showLmcUi={14}",
+                BattleTraceRecorder.SafePrint(string.Format("[AiTeammate] config: coordination={0} wait={1} hold={2} midturn={3} autoRoute={4} autoCard={5} autoEvent={6} autoRest={7} autoNeow={8} autoShop={9} shopRemoval={10} floatingEndTurn={11} fixedP1CombatControl={12} showSolverUi={13} showLmcUi={14}",
                     TurnCoordinator.CoordinationEnabled,
                     TurnCoordinator.WaitEnabled,
                     TurnCoordinator.HoldEnabled,
@@ -584,18 +604,18 @@ namespace AiTeammate
                     TurnCoordinator.FixedP1CombatControl,
                     FlowCoordinator.ShowCombatSolverUi,
                     FlowCoordinator.ShowLocalMultiControlUi));
-                 GD.Print("[AiTeammate][Coord] fixed-p1-combat-control enabled=" + TurnCoordinator.FixedP1CombatControl.ToString().ToLowerInvariant());
-                if (forceHeadlessAutoFlags) GD.Print(HeadlessAutoFlags5_191.ForcedLogLine);
+                BattleTraceRecorder.SafePrint("[AiTeammate][Coord] fixed-p1-combat-control enabled=" + TurnCoordinator.FixedP1CombatControl.ToString().ToLowerInvariant());
+                if (forceHeadlessAutoFlags) BattleTraceRecorder.SafePrint(HeadlessAutoFlags5_191.ForcedLogLine);
                 // #5.193 Task 1: one-time safe NNUE weight load at startup. Missing/corrupt files
                 // only disable the bounded residual; they never affect settings or the handcrafted scorer.
                 try { CombatNnueEvaluator5_193.Reload(); }
-                catch (Exception nnueEx) { GD.PrintErr("[AiTeammate][NNUE] startup load fail-open: " + nnueEx.Message); }
+                catch (Exception nnueEx) { BattleTraceRecorder.SafePrintErr("[AiTeammate][NNUE] startup load fail-open: " + nnueEx.Message); }
                 try { DeckDeepSetsEvaluator5_195.Reload(); }
-                catch (Exception dsEx) { GD.PrintErr("[AiTeammate][DeepSets] startup load fail-open: " + dsEx.Message); }
+                catch (Exception dsEx) { BattleTraceRecorder.SafePrintErr("[AiTeammate][DeepSets] startup load fail-open: " + dsEx.Message); }
                 try { CrossAttnDraftEvaluator5_208.Reload(); }
-                catch (Exception caEx) { GD.PrintErr("[AiTeammate][CrossAttn] startup load fail-open: " + caEx.Message); }
+                catch (Exception caEx) { BattleTraceRecorder.SafePrintErr("[AiTeammate][CrossAttn] startup load fail-open: " + caEx.Message); }
                 try { CombatCrossAttnReranker5_226.Reload(); }
-                catch (Exception ccaEx) { GD.PrintErr("[AiTeammate][CombatCrossAttn] startup load fail-open: " + ccaEx.Message); }
+                catch (Exception ccaEx) { BattleTraceRecorder.SafePrintErr("[AiTeammate][CombatCrossAttn] startup load fail-open: " + ccaEx.Message); }
 
             }
 
@@ -603,7 +623,7 @@ namespace AiTeammate
 
             {
 
-                GD.PrintErr("[AiTeammate] LoadSettings fail-open exception: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate] LoadSettings fail-open exception: " + ex);
 
                 TurnCoordinator.RawCoordinationEnabled = false;
 
@@ -3433,6 +3453,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         }
                     }
                     GD.Print("[AiTeammate][Coord] p2-play-executed count=" + TurnCoordinator.P2PlayedCardsThisTurn);
+                    TurnCoordinator.MarkPlayerHandVisualsDirty();
                 }
                 else
                 {
@@ -3441,9 +3462,18 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     bool p1Faulted = __instance.CompletionTask != null && __instance.CompletionTask.IsFaulted;
                     if (!p1Canceled && !p1Faulted)
                     {
-                        // Directive #5.237 Task 3.2: immediately invalidate bot cached combat plans when human P1 plays
-                        // a card (e.g. applying Weak/Vulnerable/Strength debuff), forcing P2 to replan with updated intent damage.
-                        LocalDuoHost.InvalidateBotCombatPlans("p1-card-executed");
+                        bool isManagedBotPlay = false;
+                        try { isManagedBotPlay = LocalSquadManager5_209.IsAiBotNetId(__instance.OwnerId); } catch { }
+                        if (isManagedBotPlay)
+                        {
+                            TurnCoordinator.MarkPlayerHandVisualsDirty();
+                        }
+                        else
+                        {
+                            // Directive #5.237 Task 3.2: immediately invalidate bot cached combat plans when human P1 plays
+                            // a card (e.g. applying Weak/Vulnerable/Strength debuff), forcing P2 to replan with updated intent damage.
+                            LocalDuoHost.InvalidateBotCombatPlans("p1-card-executed");
+                        }
                     }
                 }
             }
@@ -4346,6 +4376,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
                     if (LocalContext.NetId == TurnCoordinator.GetPlayer1NetId())
                     {
+                        TurnCoordinator.MarkPlayerHandVisualsDirty();
                         TurnCoordinator.RefreshPlayerHandVisuals(null);
                     }
 

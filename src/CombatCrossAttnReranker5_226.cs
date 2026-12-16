@@ -48,6 +48,9 @@ namespace AiTeammate
         public const int LegacyRhoInDim = AttnDim * 2 + LegacyCtxDim; // 56
         public const int RhoH1 = 32;
         public const double DefaultAlpha = 45.0;
+        public const string EnvAlphaMult = "AITEAMMATE_CA_ALPHA_MULT";
+        public const double MinAlphaMult = 0.0;
+        public const double MaxAlphaMult = 10.0;
 
         static float[] _wq, _bq, _wk, _bk, _wv, _bv;
         static float[] _wRho1, _bRho1, _wRho2, _bRho2;
@@ -87,6 +90,7 @@ namespace AiTeammate
 
         static string _lastLoggedEnvOverridePath = "";
         static string _lastWarnedMissingEnvPath = "";
+        static double _lastLoggedAlphaMult = 1.0;
 
         static void EnsureBuffers()
         {
@@ -110,6 +114,40 @@ namespace AiTeammate
         public static double Scale { get { return _scale; } }
         public static int MonsterVocabCount { get { return _monsterVocabCount; } }
 
+        public static double ParseAlphaMult(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return 1.0;
+            double v;
+            if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v)
+                || double.IsNaN(v) || double.IsInfinity(v))
+            {
+                return 1.0;
+            }
+            if (v < MinAlphaMult) return MinAlphaMult;
+            if (v > MaxAlphaMult) return MaxAlphaMult;
+            return v;
+        }
+
+        public static double GetAlphaMult()
+        {
+            double m = 1.0;
+            try
+            {
+                string raw = Environment.GetEnvironmentVariable(EnvAlphaMult);
+                m = ParseAlphaMult(raw);
+                if (Math.Abs(m - 1.0) > 1e-12 && Math.Abs(_lastLoggedAlphaMult - m) > 1e-12)
+                {
+                    _lastLoggedAlphaMult = m;
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "[AiTeammate][CombatCrossAttn] override=env {0}={1:0.###}",
+                        EnvAlphaMult, m));
+                }
+            }
+            catch { }
+            return m;
+        }
+
         public static double GetEffectiveAlpha()
         {
             double a = _alpha;
@@ -122,12 +160,13 @@ namespace AiTeammate
                     if (double.TryParse(env.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out ov)
                         && !double.IsNaN(ov) && !double.IsInfinity(ov) && ov > 0.0)
                     {
-                        return ov;
+                        a = ov;
                     }
                 }
             }
             catch { }
-            return a;
+            double mult = GetAlphaMult();
+            return (mult == 1.0) ? a : (a * mult);
         }
 
         public static int ResolveCharacterIndexFromString(string charId)
@@ -266,6 +305,7 @@ namespace AiTeammate
                 _lastWriteUtc = 0;
                 _lastLoggedEnvOverridePath = "";
                 _lastWarnedMissingEnvPath = "";
+                _lastLoggedAlphaMult = 1.0;
                 _probedOnce = false;
                 _monsterVocabCount = 0;
                 _monsterLookup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -353,10 +393,12 @@ namespace AiTeammate
                     try { _lastWriteUtc = File.GetLastWriteTimeUtc(p).Ticks; } catch { }
                     try
                     {
+                        double effAlpha = GetEffectiveAlpha();
+                        double alphaMult = GetAlphaMult();
                         BattleTraceRecorder.SafePrint(string.Format(
                             CultureInfo.InvariantCulture,
-                            "[AiTeammate][CombatCrossAttn] loaded {0} v{1} alpha={2:F1} monster_vocab={3} per_class_head={4}",
-                            p, _loadedVersion, GetEffectiveAlpha(), _monsterVocabCount, _loadedVersion >= Version ? 1 : 0));
+                            "[AiTeammate][CombatCrossAttn] loaded {0} v{1} alpha={2:F1} alpha_mult={3:0.###} monster_vocab={4} per_class_head={5}",
+                            p, _loadedVersion, effAlpha, alphaMult, _monsterVocabCount, _loadedVersion >= Version ? 1 : 0));
                     }
                     catch { }
                 }

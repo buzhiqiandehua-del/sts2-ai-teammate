@@ -72,20 +72,12 @@ namespace AiTeammate
 
         public static bool ShouldStartOnCurrentPlatform()
         {
-            if (!Enabled)
-            {
-                return false;
-            }
             if (HeadlessClimbRuntime.IsHeadlessActive)
             {
-                return true;
+                return Enabled;
             }
             if (BattleTraceRecorder.IsMobilePlatform())
             {
-                if (ExplicitlyEnabledByConfigOrEnv)
-                {
-                    return true;
-                }
                 try
                 {
                     string envEnable = System.Environment.GetEnvironmentVariable("AITEAMMATE_ENABLE_SIM_WORKER");
@@ -98,7 +90,7 @@ namespace AiTeammate
                 catch { }
                 return false;
             }
-            return true;
+            return Enabled;
         }
 
         public static void StartIfConfigured()

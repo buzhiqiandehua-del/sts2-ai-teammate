@@ -1,4 +1,4 @@
-# AiTeammate v1.2.5 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.2.6 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,25 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v1.2.6 更新说明
+
+### 移动端专项修复（重点解决触屏拖牌掉帧与旧配置未降档问题）
+- **加固移动端平台识别**：优先通过 `OperatingSystem.IsAndroid()/IsIOS()` 与 Godot `mobile/android/ios` 特性识别原生移动端启动器，并修复引擎初始化早期调用导致永久误判为桌面端的缓存缺陷。
+- **旧配置自动迁移至流畅档**：从 v1.2.4 / v1.2.5 覆盖升级的移动端玩家，首次启动时会自动将旧配置迁移为“流畅档”并关闭本地 `SimWorkerServer`（新增 `mobilePerfMigrated` 一次性迁移标记；迁移后仍可在设置中手动调整）。
+- **彻底解决后台刷手牌打断触屏拖牌**：取消战斗中每 450ms 无条件全量刷新手牌 UI（避免周期性触发文本重排与预览重置），改为按需脏位刷新，并在玩家拖拽、出牌或选牌期间严格拦截手牌重绘。
+- **消除空等期反复空转重搜**：修复 Bot 计划仅剩“结束回合”或等待玩家先手（`p1-opener-first`）期间每 0.25s 反复重跑完整 Beam Search 的问题；精确命中缓存（`hitExact`）时不再无故丢弃重算。
+- **削减主线程峰值阻塞与每帧 GC**：
+  - 未开启搜索树透视 UI 时跳过 `CaptureSearchTreeSnapshot` 排序与构串；
+  - 移动端流畅档下对首层（`depth == 0`）搜索同样施加 `12.0ms` 时间预算上限，并跳过 NNUE 残差热路径；
+  - 缓存 NNUE 房间/幕数与动作队列的反射查询，消除常驻每帧 `WeakReference` 与 `List` 堆分配，关闭 Trace 时在入口直接跳过出牌录制补丁。
+
+### 兼容性与影响范围
+- 适配游戏版本：**Slay the Spire 2 v0.115.0**。
+- PC 端默认高性能档、原版单人 / 纯真人联机 / 非房主客机路径 **100% 零侵入**；战斗 AI 神经网络权重维持 v1.2.x 稳定版本不变。
+
+### 移动端玩家复测说明
+覆盖更新进游戏后，可在 `godot.log` 中确认出现 `[AiTeammate][Mobile] migrated legacy settings -> ...`（表示旧配置已成功降档）。如果在 3P/4P 局中“AI 出牌瞬间同时拖牌”仍有偶发顿挫，欢迎带日志反馈，后续可补充移动端专属「等玩家点完结束回合后 AI 再出牌」模式。
 
 ### v1.2.5 正式版更新（移动端流畅与触屏拖牌保护 + 残杀千足虫修血 + 复制防诅咒 + 抽牌堆选牌修复）
 1. **移动端（Android/iOS）流畅度与触屏拖牌专项优化**：
@@ -189,6 +208,16 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.2.6 (Mobile Hotfix: Touch Drag-Play & Legacy Settings Migration)
+1. **Hardened Mobile Platform Detection**:
+   - Prioritizes `OperatingSystem.IsAndroid()/IsIOS()` and Godot `mobile/android/ios` features for native mobile launchers, and fixes the early-init cache bug that permanently misclassified mobile devices as desktop.
+2. **Automatic Legacy Settings Migration to Smooth Preset**:
+   - Mobile players upgrading over v1.2.4 / v1.2.5 are automatically migrated to the smooth preset with local `SimWorkerServer` disabled on first launch (via a one-time `mobilePerfMigrated` flag; still manually adjustable afterward).
+3. **Eliminated Background Hand Refreshes Interrupting Touch Drag-Play**:
+   - Replaced unconditional 450ms in-combat hand UI refreshes with on-demand dirty-flag updates and strict guards while the player is dragging, playing, or selecting cards.
+4. **Stopped Idle Re-Search Churn & Reduced Main-Thread Spikes / Per-Frame GC**:
+   - Fixed repeated 0.25s full Beam Search reruns when only End Turn remains or during `p1-opener-first` wait, preserved `hitExact` cache hits, skipped `CaptureSearchTreeSnapshot` when Search Tree UI is off, enforced the `12.0ms` budget cap on `depth == 0` in mobile smooth mode, cached NNUE/action-queue reflection lookups, and eliminated per-frame `WeakReference` / `List` allocations and trace-patch overhead when tracing is off.
 
 ### What's New in v1.2.5
 1. **Mobile (Android/iOS) Performance & Touch Drag-Play Guard**:

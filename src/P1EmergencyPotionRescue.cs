@@ -92,13 +92,17 @@ namespace AiTeammate
         public static bool CanBotExecuteRescuePotion(int combatGen, int roundNumber, ulong botNetId, long nowMs)
         {
             string key = string.Format(CultureInfo.InvariantCulture, "{0}:{1}:{2}", combatGen, roundNumber, botNetId);
+            bool bypassWallDebounce = HeadlessClimbRuntime.IsHeadlessActive;
             lock (_guardLock)
             {
                 if (_executedPotionKeys.Contains(key)) return false;
-                long lastMs;
-                if (_lastActionMsByBot.TryGetValue(botNetId, out lastMs) && (nowMs - lastMs) < DebounceMs)
+                if (!bypassWallDebounce)
                 {
-                    return false;
+                    long lastMs;
+                    if (_lastActionMsByBot.TryGetValue(botNetId, out lastMs) && (nowMs - lastMs) < DebounceMs)
+                    {
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -117,13 +121,17 @@ namespace AiTeammate
         public static bool CanBotUndoForRescue(int combatGen, int roundNumber, ulong botNetId, long nowMs)
         {
             string key = string.Format(CultureInfo.InvariantCulture, "{0}:{1}:{2}", combatGen, roundNumber, botNetId);
+            bool bypassWallDebounce = HeadlessClimbRuntime.IsHeadlessActive;
             lock (_guardLock)
             {
                 if (_executedPotionKeys.Contains(key) || _executedUndoKeys.Contains(key)) return false;
-                long lastMs;
-                if (_lastActionMsByBot.TryGetValue(botNetId, out lastMs) && (nowMs - lastMs) < DebounceMs)
+                if (!bypassWallDebounce)
                 {
-                    return false;
+                    long lastMs;
+                    if (_lastActionMsByBot.TryGetValue(botNetId, out lastMs) && (nowMs - lastMs) < DebounceMs)
+                    {
+                        return false;
+                    }
                 }
                 return true;
             }

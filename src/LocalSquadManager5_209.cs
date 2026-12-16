@@ -214,6 +214,28 @@ namespace AiTeammate
             return best;
         }
 
+        /// <summary>
+        /// v1.3.0: Strict deterministic slot selector for headless mode.
+        /// Always selects the living, non-ready player with the lowest NetId (P1 -> P2 -> P3 -> P4)
+        /// so multi-process CPU jitter never swaps play order across slots.
+        /// </summary>
+        public static ulong PickNextHeadlessSlot(IList<BotTurnSnapshot> slots)
+        {
+            if (slots == null || slots.Count == 0) return 0UL;
+            ulong best = 0UL;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                if (!slots[i].IsAlive || slots[i].IsReadyToEndTurn) continue;
+                ulong nid = slots[i].NetId;
+                if (nid == 0UL) continue;
+                if (best == 0UL || nid < best)
+                {
+                    best = nid;
+                }
+            }
+            return best;
+        }
+
         public static CoopPhaseScheduler5_232.CoopScheduleDecision LastPhaseDecision { get; private set; }
 
         public static Player PickNextActiveCombatBot(CombatState cs, CombatManager cm)
@@ -225,7 +247,46 @@ namespace AiTeammate
             // cursor across a round or combat boundary.
             ResetCombatTurnPipelineForNewRound(cs.RoundNumber);
 
-            // Directive #5.232: unified phase-aware cooperative scheduler for both rendered and headless modes.
+            if (HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                var botSnaps = new List<BotTurnSnapshot>();
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player bp = cs.Players[i];
+                    if (bp == null || !IsAiBot(bp)) continue;
+                    bool alive = bp.Creature != null && bp.Creature.IsAlive && bp.Creature.CurrentHp > 0;
+                    bool ready = true;
+                    try { ready = cm.IsPlayerReadyToEndTurn(bp); } catch { ready = true; }
+                    botSnaps.Add(new BotTurnSnapshot
+                    {
+                        NetId = bp.NetId,
+                        IsAlive = alive,
+                        IsReadyToEndTurn = ready
+                    });
+                }
+                ulong detBotId = PickNextHeadlessSlot(botSnaps);
+                LastPhaseDecision = new CoopPhaseScheduler5_232.CoopScheduleDecision
+                {
+                    ChosenNetId = detBotId,
+                    Phase = detBotId != 0UL ? CoopPhaseScheduler5_232.CoopTurnPhase.DamageOrBlock : CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn,
+                    ShouldDeferEndTurn = false,
+                    Reason = "headless_sequential"
+                };
+                if (detBotId != _activeCombatBotNetId)
+                {
+                    Godot.GD.Print(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2}",
+                        cs.RoundNumber, detBotId, _activeCombatBotNetId));
+                }
+                _activeCombatBotNetId = detBotId;
+                if (detBotId == 0UL) return null;
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    if (cs.Players[i] != null && cs.Players[i].NetId == detBotId) return cs.Players[i];
+                }
+                return null;
+            }
+
+            // Directive #5.232: unified phase-aware cooperative scheduler for rendered mode.
             long nowMs = (long)Godot.Time.GetTicksMsec();
             var decision = CoopPhaseScheduler5_232.PickNextCombatBot(cs, cm, _activeCombatBotNetId, _lastActedBotNetId, nowMs);
             LastPhaseDecision = decision;
@@ -313,16 +374,35 @@ namespace AiTeammate
 
         public static List<CharacterModel> PickDistinctCharacters(IReadOnlyList<CharacterModel> allChars, CharacterModel hostChar, int botCount, CharacterModel pinnedFirstBot)
         {
+            var pinned = new List<CharacterModel>();
+            if (pinnedFirstBot != null) pinned.Add(pinnedFirstBot);
+            return PickDistinctCharacters(allChars, hostChar, botCount, pinned, null);
+        }
+
+        public static List<CharacterModel> PickDistinctCharacters(
+            IReadOnlyList<CharacterModel> allChars,
+            CharacterModel hostChar,
+            int botCount,
+            IList<CharacterModel> pinnedBots,
+            Random rngOverride)
+        {
             var result = new List<CharacterModel>();
             if (allChars == null || allChars.Count == 0 || botCount <= 0) return result;
 
             var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (hostChar != null && hostChar.Id != null) used.Add(hostChar.Id.Entry ?? "");
 
-            if (pinnedFirstBot != null)
+            if (pinnedBots != null)
             {
-                result.Add(pinnedFirstBot);
-                if (pinnedFirstBot.Id != null) used.Add(pinnedFirstBot.Id.Entry ?? "");
+                int pinLimit = Math.Min(botCount, pinnedBots.Count);
+                for (int i = 0; i < pinLimit; i++)
+                {
+                    CharacterModel pb = pinnedBots[i];
+                    if (pb != null && pb.Id != null)
+                    {
+                        used.Add(pb.Id.Entry ?? "");
+                    }
+                }
             }
 
             var remaining = new List<CharacterModel>();
@@ -338,28 +418,46 @@ namespace AiTeammate
                 if (entry.Length == 0) continue;
                 if (!used.Contains(entry)) remaining.Add(c);
             }
-            lock (_charRngLock)
+            if (rngOverride != null)
             {
                 for (int i = remaining.Count - 1; i > 0; i--)
                 {
-                    int j = _charRng.Next(i + 1);
+                    int j = rngOverride.Next(i + 1);
                     CharacterModel tmp = remaining[i];
                     remaining[i] = remaining[j];
                     remaining[j] = tmp;
                 }
             }
+            else
+            {
+                lock (_charRngLock)
+                {
+                    for (int i = remaining.Count - 1; i > 0; i--)
+                    {
+                        int j = _charRng.Next(i + 1);
+                        CharacterModel tmp = remaining[i];
+                        remaining[i] = remaining[j];
+                        remaining[j] = tmp;
+                    }
+                }
+            }
 
             int remIdx = 0;
-            while (result.Count < botCount)
+            for (int slot = 0; slot < botCount; slot++)
             {
+                CharacterModel pinned = (pinnedBots != null && slot < pinnedBots.Count) ? pinnedBots[slot] : null;
                 CharacterModel picked = null;
-                if (remIdx < remaining.Count)
+                if (pinned != null)
+                {
+                    picked = pinned;
+                }
+                else if (remIdx < remaining.Count)
                 {
                     picked = remaining[remIdx++];
                 }
                 else
                 {
-                    picked = allChars[result.Count % allChars.Count];
+                    picked = allChars[slot % allChars.Count];
                 }
                 result.Add(picked);
             }
