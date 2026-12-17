@@ -447,6 +447,61 @@ public static class TestV13CSharpRunner
         Environment.SetEnvironmentVariable("AITEAMMATE_HEADLESS", null);
         HeadlessClimbRuntime.ResetForTests();
 
+        // 5. Headless 4P slot tag isolation (P2/P3/P4 isolated only in headless mode)
+        if (NativeTacticalRlEngine.ResolveBotActorTag(false, 2UL) != "P2" ||
+            NativeTacticalRlEngine.ResolveBotActorTag(false, 3UL) != "P2" ||
+            NativeTacticalRlEngine.ResolveBotActorTag(false, 4UL) != "P2")
+            throw new Exception("Expected non-headless bot tags to remain P2");
+        if (NativeTacticalRlEngine.ResolveBotActorTag(true, 1UL) != "P1" ||
+            NativeTacticalRlEngine.ResolveBotActorTag(true, 2UL) != "P2" ||
+            NativeTacticalRlEngine.ResolveBotActorTag(true, 3UL) != "P3" ||
+            NativeTacticalRlEngine.ResolveBotActorTag(true, 4UL) != "P4")
+            throw new Exception("Expected headless tags to isolate P1/P2/P3/P4");
+        NativeTacticalRlEngine.ResetExecutedStepsForTurn();
+        NativeTacticalRlEngine.MarkStepExecuted("P2");
+        NativeTacticalRlEngine.MarkStepExecuted("P2");
+        NativeTacticalRlEngine.MarkStepExecuted("P3");
+        if (NativeTacticalRlEngine.ExecutedStepsThisTurnByPlayer["P2"] != 2 ||
+            NativeTacticalRlEngine.ExecutedStepsThisTurnByPlayer["P3"] != 1)
+            throw new Exception("Expected P2 and P3 executed steps to stay isolated");
+        NativeTacticalRlEngine.ClearPlanCachesForSlotSwitch("P2");
+        if (NativeTacticalRlEngine.ExecutedStepsThisTurnByPlayer["P2"] != 2)
+            throw new Exception("ClearPlanCachesForSlotSwitch must preserve per-slot step counts within same round");
+        NativeTacticalRlEngine.ResetExecutedStepsForTurn();
+
+        // 6. Combat ActionDelay bypass and ActionExecutor.IsRunning slot gate
+        if (!LocalDuoHost.ShouldBypassCombatActionDelay(true, true, false))
+            throw new Exception("Expected bypass during active headless combat");
+        if (LocalDuoHost.ShouldBypassCombatActionDelay(false, true, false) ||
+            LocalDuoHost.ShouldBypassCombatActionDelay(true, false, false) ||
+            LocalDuoHost.ShouldBypassCombatActionDelay(true, true, true))
+            throw new Exception("Expected no ActionDelay bypass outside active headless combat");
+        if (!LocalDuoHost.CanAdvanceHeadlessCombatSlot(true, true, false, 0))
+            throw new Exception("Expected slot advance when queue empty, executor idle, no overlay");
+        if (LocalDuoHost.CanAdvanceHeadlessCombatSlot(true, true, true, 0))
+            throw new Exception("Expected executorIsRunning=true to block slot advance even when queueIsEmpty=true");
+        if (LocalDuoHost.CanAdvanceHeadlessCombatSlot(true, false, false, 0) ||
+            LocalDuoHost.CanAdvanceHeadlessCombatSlot(true, true, false, 1) ||
+            LocalDuoHost.CanAdvanceHeadlessCombatSlot(false, true, false, 0))
+            throw new Exception("Expected queue/overlay/phase guards to block slot advance");
+
+        // 7. PendingChoice validation: non-headless uses wall-clock TTL; headless uses (combatGen, round)
+        if (LocalDuoHost.IsHeadlessPendingChoiceValid(false, 2000L, 100L, 1500, 1, 1, true, 1, 1))
+            throw new Exception("Expected non-headless choice to expire on wall clock");
+        if (!LocalDuoHost.IsHeadlessPendingChoiceValid(true, 999999L, 100L, 1500, 3, 2, true, 3, 2))
+            throw new Exception("Expected headless choice to ignore wall-clock elapsed time");
+        if (LocalDuoHost.IsHeadlessPendingChoiceValid(true, 200L, 100L, 1500, 3, 2, true, 4, 2) ||
+            LocalDuoHost.IsHeadlessPendingChoiceValid(true, 200L, 100L, 1500, 3, 2, true, 3, 3) ||
+            LocalDuoHost.IsHeadlessPendingChoiceValid(true, 200L, 100L, 1500, 3, 2, true, 3, -1))
+            throw new Exception("Expected headless combat choice to invalidate across combatGen/round/out-of-combat");
+        if (!LocalDuoHost.IsHeadlessPendingChoiceValid(true, 999999L, 100L, 15000, 3, -1, false, 3, -1))
+            throw new Exception("Expected headless non-combat choice to stay valid within same combatGen");
+
+        // 8. Deterministic headless end-turn backoff frame counter
+        LocalDuoHost.ResetAllP2EndTurnBackoffForNewRound();
+        if (LocalDuoHost.TryConsumeHeadlessEndTurnBackoffFrame(2UL))
+            throw new Exception("Expected clean initial backoff state");
+
         Console.WriteLine("CSHARP_V13_AB_PASS");
         return 0;
     }
@@ -558,6 +613,56 @@ public static class TestV13CSharpRunner
             self.assertEqual(cfg["baseline_nnue_mult"], 0.5)
             self.assertEqual(cfg["cand_ca_alpha_mult"], 2.5)
             self.assertEqual(cfg["cand_nnue_mult"], 2.0)
+
+    def test_keep_logs_dir_preserves_arm_logs_and_static_headless_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = os.path.join(tmp, "snaps")
+            _make_snapshot(snap_dir, "snap-001", ["IRONCLAD", "SILENT", "DEFECT", "NECROBINDER"])
+            keep_dir = os.path.join(tmp, "kept_logs")
+            report_json = os.path.join(tmp, "report_keep.json")
+
+            def fake_run_batch(arm_args):
+                arm_dir = os.path.dirname(arm_args.summary_path)
+                os.makedirs(arm_dir, exist_ok=True)
+                with open(os.path.join(arm_dir, "headless_batch_w0_attempt0.log"), "w", encoding="utf-8") as lfh:
+                    lfh.write("[AiTeammate][CombatCrossAttn][Stats] calls=100 changed=2\n")
+                with open(arm_args.summary_path, "w", encoding="utf-8") as fh:
+                    t = arm_args.snapshot_tasks[0]
+                    fh.write(json.dumps({
+                        "ts": "2026-12-16T00:00:00Z", "run_idx": 1, "party_size": 4,
+                        "result": "win", "act": 1, "floor": 18, "battles": 1, "turns": 4,
+                        "avg_hp_loss": 8.0, "duration_sec": 5.0, "wall_sec": 5.5,
+                        "snapshot_id": t["snapshot_id"], "seed": t["seed"], "pair_idx": 0,
+                    }) + "\n")
+                return 0
+
+            with mock.patch.object(hcr, "run_batch", side_effect=fake_run_batch):
+                rc = ab.main([
+                    "--act2-curriculum", "--snapshot-dir", snap_dir, "--snapshot-limit", "1",
+                    "--party-size", "4", "--workers", "1",
+                    "--keep-logs-dir", keep_dir,
+                    "--report-json", report_json,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(os.path.join(keep_dir, "arm_a", "headless_batch_w0_attempt0.log")))
+            self.assertTrue(os.path.isfile(os.path.join(keep_dir, "arm_b", "headless_batch_w0_attempt0.log")))
+            self.assertTrue(os.path.isfile(os.path.join(keep_dir, "arm_a", "headless_runs.jsonl")))
+            self.assertTrue(os.path.isfile(os.path.join(keep_dir, "arm_b", "headless_runs.jsonl")))
+
+        # Verify key IsHeadlessActive determinism guards in C# sources
+        with open(os.path.join(REPO_ROOT, "src", "AiTeammateMod.cs"), "r", encoding="utf-8") as fh:
+            mod_src = fh.read()
+        self.assertIn("if (HeadlessClimbRuntime.IsHeadlessActive) return;", mod_src)
+        self.assertIn("!TurnCoordinator.IsDeploying && !HeadlessClimbRuntime.IsHeadlessActive", mod_src)
+        with open(os.path.join(REPO_ROOT, "src", "LocalDuoHost.cs"), "r", encoding="utf-8") as fh:
+            duo_src = fh.read()
+        self.assertIn("actionExecutor != null && actionExecutor.IsRunning", duo_src)
+        self.assertIn("IsHeadlessCombatInProgress()", duo_src)
+        self.assertIn("NativeTacticalRlEngine.ClearPlanCachesForSlotSwitch", duo_src)
+        with open(os.path.join(REPO_ROOT, "src", "P2DecisionEngine.cs"), "r", encoding="utf-8") as fh:
+            eng_src = fh.read()
+        self.assertIn("ResolveBotActorTag(HeadlessClimbRuntime.IsHeadlessActive", eng_src)
+        self.assertIn("node.Sim.SimAddedFlanking.TryGetValue(fkEnemy", eng_src)
 
 
 if __name__ == "__main__":

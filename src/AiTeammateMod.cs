@@ -316,7 +316,7 @@ namespace AiTeammate
             string hiPerfVal = isMobileNonHeadless ? "false" : "true";
             string seqTurnVal = isMobileNonHeadless ? "true" : "false";
             string migratedVal = isMobileNonHeadless ? "true" : "false";
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + "\n}";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + "\n}";
         }
 
         public static void LoadSettings()
@@ -438,6 +438,7 @@ namespace AiTeammate
                  FlowCoordinator.MobilePerfMigrated = isMobileNonHeadless;
                  FlowCoordinator.SequentialBotTurn = defaultSequentialBotTurn;
                  FlowCoordinator.MobileSequentialTurnMigrated = isMobileNonHeadless;
+                 FlowCoordinator.UnknownModEventSafeFallback = true;
                  SimWorkerServer.Enabled = defaultSimWorker;
                  SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
 
@@ -497,6 +498,7 @@ namespace AiTeammate
                          FlowCoordinator.SequentialBotTurn = defaultSequentialBotTurn;
                      }
                      FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
+                     FlowCoordinator.UnknownModEventSafeFallback = ParseBoolSetting(content, "unknownModEventSafeFallback", true);
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
                      if (parsedReviewMode >= 0 && parsedReviewMode <= 2)
@@ -1846,7 +1848,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.2.5 — 2026-12-15 Mobile Smooth Perf & Drag Guard + Reattach Balance + Curse Copy Guard + Hybrid CombatPile Fix");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.3.0 — 2026-12-17 Route 2 Boss/Elite/Fool Semantics, Mod Event Safe Fallback & Penalty Scorer, SimOverlay Perf");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -3075,7 +3077,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     GD.Print(string.Format("[AiTeammate][Coord] native-phase-before-endturn phase={0} owner=P{1} p2Ready={2}", phaseBefore, __instance.OwnerId, readyBefore));
 
                     // Directive #5.48 Priority 1 & #5.57: Pass __instance so gate excludes it from in-flight check
-                    if (botEnd != null && !TurnCoordinator.CheckP2EndTurnGate(botEnd, "EndPlayerTurnAction.ExecuteAction", __instance))
+                    if (!HeadlessClimbRuntime.IsHeadlessActive && botEnd != null && !TurnCoordinator.CheckP2EndTurnGate(botEnd, "EndPlayerTurnAction.ExecuteAction", __instance))
                     {
                         __result = Task.CompletedTask;
                         return false;
@@ -3084,7 +3086,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
                 // #5.26: keep the solver's empty-plan EndPlayerTurnAction behind
                 // the one-shot retry/fallback, but never block the same turn forever.
-                if (!TurnCoordinator.ShouldUseMultiBotSerialEngine() &&
+                if (!HeadlessClimbRuntime.IsHeadlessActive &&
+                    !TurnCoordinator.ShouldUseMultiBotSerialEngine() &&
                     __instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
                     TurnCoordinator.P2FallbackActionEnqueuedThisTurn && !TurnCoordinator.P2FallbackActionExecutedThisTurn)
                 {
@@ -3100,7 +3103,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     GD.PrintErr("[AiTeammate][Coord] p2-end-turn-fail-open reason=fallback-not-executed-after-one-block turn=" + TurnCoordinator.TurnNumber);
                 }
 
-                if (__instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
+                if (!HeadlessClimbRuntime.IsHeadlessActive &&
+                    __instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
                     !TurnCoordinator.P2ZeroActionProtectionFinalizedThisTurn && TurnCoordinator.P2PlayedCardsThisTurn == 0)
                 {
                     Player p2ForGuard = FlowCoordinator.GetPlayer2();
@@ -4400,7 +4404,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             {
 
-                if (!TurnCoordinator.IsDeploying)
+                if (!TurnCoordinator.IsDeploying && !HeadlessClimbRuntime.IsHeadlessActive)
 
                 {
 
@@ -4452,6 +4456,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static void EnergyCounterProcessPostfix()
 
         {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            if (HeadlessClimbRuntime.IsHeadlessActive) return;
 
 
             try
@@ -5257,7 +5262,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static bool IsCombatUiPresent(){try{SceneTree tree=Engine.GetMainLoop() as SceneTree;return tree!=null&&FindCombatUi(tree.Root);}catch{return false;}}
         static bool FindCombatUi(Node n){if(n==null)return false;string t=n.GetType().Name;if(t.IndexOf("NCombatUi",StringComparison.OrdinalIgnoreCase)>=0||t.IndexOf("CombatUi",StringComparison.OrdinalIgnoreCase)>=0)return true;foreach(Node c in n.GetChildren())if(FindCombatUi(c))return true;return false;}
         static bool Active(){return IsP1TurnActive();}
-        public static bool Submit(string source){try{if(!Active())return true;DateTime n=DateTime.UtcNow;if((n-LastRequest).TotalMilliseconds<150)return false;LastRequest=n;PlayerCmd.EndTurn(FlowCoordinator.GetPlayer1(),false,null);GD.Print("[AiTeammate][Coord] endturn-recorded source="+source);return false;}catch(Exception ex){BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] endturn-handler-fail-open: "+ex.Message);return true;}}
+        public static bool Submit(string source){try{if(!Active())return true;if(!HeadlessClimbRuntime.IsHeadlessActive){DateTime n=DateTime.UtcNow;if((n-LastRequest).TotalMilliseconds<150)return false;LastRequest=n;}PlayerCmd.EndTurn(FlowCoordinator.GetPlayer1(),false,null);GD.Print("[AiTeammate][Coord] endturn-recorded source="+source);return false;}catch(Exception ex){BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] endturn-handler-fail-open: "+ex.Message);return true;}}
         public static bool ButtonPrefix(object __instance, object[] __args, MethodBase __originalMethod){    if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 EndTurnR1Telemetry.ButtonMethodPrefix(__instance, __args, __originalMethod); return true;}
         public static bool InputPrefix(object __instance, object[] __args){    if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion

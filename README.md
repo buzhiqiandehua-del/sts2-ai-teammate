@@ -1,4 +1,4 @@
-# AiTeammate v1.2.7 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.3.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,21 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v1.3.0 更新说明
+
+本次更新在 **4P n=40 基准验证（40/40 全胜、0 卡死、0 污染）** 全绿通过的基础上，重点补齐 Act 2/3 Boss 与精英机制建模、亡愚（Fool）与多人护盾协同估值、第三方 Mod 避雷体验及热路径性能优化，三份线上冻结权重保持基线不变：
+
+1. **第三方 Mod 避雷与未知事件兜底**
+   - **惩罚关键词轻量避雷**：针对未注册的第三方 Mod 卡牌、遗物与事件选项文本，新增中英文负分避雷启发式（诅咒、最大生命减少、每回合扣血/流失、不可移除负面状态等），严格不改变原版事件与原版战斗决策。
+   - **未知 Mod 普通事件通用兜底开关**：新增 `UnknownModEventSafeFallback`（默认开启，支持游戏内悬浮面板一键切换 `Mod事件兜底: 开/关` 与旧配置平滑迁移），遇到未知第三方 Mod 普通事件时优先选择安全离开/拒绝/无代价选项，防止同步栅栏死锁。
+
+2. **Act 2/3 Boss、精英与机制语义建模（路线 2）**
+   - 补齐 Act 2/3 关键怪物与词条物理建模：`AdaptablePower` 多阶段复活与溢伤/清 Debuff 封顶、`Queen` 与 `TorchHeadAmalgam` 亡语联动、`VitalSpark` 污染与 `Enrage` 区分、`Artifact` 逐层消耗、`WitheringPresence` 第 6 牌枯萎计数、`KaiserCrab` 背面攻击/转向与 `Plating` 自然衰减校正。
+   - 补全 Fool（亡愚）音符/射箭/乘区机制（`WAH_CHO_KI`、`Tracking`、`Quietus`、`DislikeYou`、`Impaled` 3 击掉箭、`KiVerse`、`Motif`/`LostLute`、`Encore` 等）及 4P 单体/全队加盾协同估值（区分 `SimTeamBlockGained` 与 `SimAllyAddedBlock`，修正 `FAN_OF_KNIVES` 非 Shiv AoE 误判与终局无溢出防伪斩杀）。
+
+3. **Beam Search 热路径零漂移性能优化**
+   - 将 `SimCombatOverlay` 内 44 个模拟集合改为惰性按需分配，消除空字典/空集合在 `Clone()` 时的无意义堆分配；在 Beam Search 根节点预计算遭遇战怪物开关与恒定 `preSnap`，大幅降低多队友复杂战局的单步搜索延迟。
 
 ## v1.2.7 更新说明
 
@@ -211,9 +226,9 @@
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
 2. **首次安装（推荐 Full 完整包）**：
-   - 下载 Release 中的 `AiTeammate-v1.2.7-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+   - 下载 Release 中的 `AiTeammate-v1.3.0-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
 3. **老用户覆盖升级（CoreOnly 轻量包）**：
-   - 已安装过 `v1.1.x` / `v1.2.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.2.7-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
+   - 已安装过 `v1.1.x` / `v1.2.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.3.0-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -224,6 +239,16 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.3.0 (Route 2 Boss/Elite/Fool Semantics, Mod Event Safe Fallback & Penalty Scorer, SimOverlay Perf)
+1. **Third-Party Mod Penalty Avoidance & Unknown Event Safe Fallback**:
+   - **Bilingual Penalty Keyword & Debuff Avoidance**: Added lightweight CN/EN negative scoring heuristics for unregistered third-party mod cards, relics, and event options (curses, Max HP reduction, per-turn HP drain, unremovable debuffs) without altering any vanilla event or combat decision.
+   - **Unknown Mod Normal-Event Safe Fallback Toggle**: Added `UnknownModEventSafeFallback` (default `true`, migrated automatically from legacy configs, toggleable in the in-game overlay as `Mod事件兜底: 开/关`), preferring safe leave/decline/no-cost options on unknown third-party mod normal events.
+2. **Route 2 Boss, Elite, Fool & Co-op Block Semantics**:
+   - Modeled `AdaptablePower` multi-phase revives, `Queen` + `TorchHeadAmalgam` death triggers, `VitalSpark` vs `Enrage`, per-layer `Artifact` consumption, `WitheringPresence`, `KaiserCrab` facing/flipping, and `Plating` turn decay.
+   - Completed Fool note/archery/multiplier semantics (`WAH_CHO_KI`, `Tracking`, `Quietus`, `DislikeYou`, `Impaled` 3-hit dislodge, `KiVerse`, `Motif`/`LostLute`, `Encore`) and 4P single/team block differentiation (`SimAllyAddedBlock` vs `SimTeamBlockGained`), fixing `FAN_OF_KNIVES` non-Shiv AoE misattribution and terminal floor rounding.
+3. **Zero-Behavior-Change Beam Search Hot-Path Optimization**:
+   - Lazy-allocated all 44 `SimCombatOverlay` collections on demand, hoisted constant `preSnap` and root encounter flags/caches to `PlanNativeCombatSequence`, eliminating redundant per-node heap allocations and reflection scans.
 
 ### What's New in v1.2.7 (Shop/Rest Re-entry Black-Screen Fix, Mobile Sequential Turn & Floating Overlay Fix)
 1. **Shop & Rest-Site Same-Act Re-entry Black-Screen Closure (Fixes Issue #3)**:

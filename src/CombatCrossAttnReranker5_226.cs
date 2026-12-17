@@ -640,7 +640,7 @@ namespace AiTeammate
             if (sim != null)
             {
                 int addBlk = 0;
-                if (sim.SimEnemyAddedBlock.TryGetValue(targetPlayer.Creature, out addBlk)) blk += Math.Max(0, addBlk);
+                if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(targetPlayer.Creature, out addBlk)) blk += Math.Max(0, addBlk);
                 blk += Math.Max(0, sim.SimTeamBlockGained);
             }
             int ostyHp = LearnedValueStore.GetActorOstyHp(targetPlayer, null);
@@ -650,7 +650,7 @@ namespace AiTeammate
 
         private static bool HasTeamBlockSynergy(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim)
         {
-            if (sim != null && sim.SimTeamBlockGained > 0) return true;
+            if (sim != null && (sim.SimTeamBlockGained > 0 || sim.SimBeaconOfHopeActive || sim.HasSimAllyAddedBlock)) return true;
             try
             {
                 if (cs != null && cs.Players != null)
@@ -740,7 +740,7 @@ namespace AiTeammate
                 if (sim != null)
                 {
                     int addBlk = 0;
-                    if (sim.SimEnemyAddedBlock.TryGetValue(pl.Creature, out addBlk)) allyBlk += Math.Max(0, addBlk);
+                    if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(pl.Creature, out addBlk)) allyBlk += Math.Max(0, addBlk);
                     allyBlk += Math.Max(0, sim.SimTeamBlockGained);
                 }
                 blockSum += allyBlk;
@@ -781,9 +781,9 @@ namespace AiTeammate
                     for (int ei = 0; ei < cs.Enemies.Count; ei++)
                     {
                         Creature e = cs.Enemies[ei];
-                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
-                        bool isVuln = LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.SimAddedVulnerable.Contains(e));
-                        bool isWeak = LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.SimAddedWeak.Contains(e));
+                        if (!LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim)) continue;
+                        bool isVuln = LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e));
+                        bool isWeak = LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e));
                         int totalDoom = LearnedValueStore.GetCreatureTotalDoom(e, sim);
                         if (isVuln || isWeak || totalDoom > 0)
                         {
@@ -1192,7 +1192,7 @@ namespace AiTeammate
                         bool isWeak = existingWeak || (sim != null && sim.SimAddedWeak.Contains(e));
                         int eStr = LearnedValueStore.GetPowerAmount(e, "STRENGTH") + simStrGain + simCrabStr;
                         int eThorns = LearnedValueStore.GetThornsAmount(e) + LearnedValueStore.GetFlameBarrierAmount(e) + LearnedValueStore.GetSharpHideAmount(e);
-                        int eArt = Math.Max(0, LearnedValueStore.GetArtifactStacks(e) - ((sim != null && sim.SimArtifactSpent.Contains(e)) ? 1 : 0));
+                        int eArt = Math.Max(0, LearnedValueStore.GetArtifactStacks(e) - (sim != null ? sim.GetSimArtifactSpent(e) : 0));
                         bool dyingSoon = (remHp <= Math.Max(1, (int)(eMaxHp * 0.20))) || ((totalDoom + totalPoison) * 2 >= remHp);
                         bool isScaling = LearnedValueStore.GetPowerAmountExact(e, "RITUAL_POWER", "RitualPower") > 0
                             || LearnedValueStore.GetPowerAmountExact(e, "TERRITORIAL_POWER", "TerritorialPower") > 0

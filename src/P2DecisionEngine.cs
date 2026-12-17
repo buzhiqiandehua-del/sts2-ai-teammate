@@ -764,6 +764,21 @@ namespace AiTeammate
             System.Threading.Interlocked.Increment(ref SnapshotVersion);
         }
 
+        public static void ClearPlanCachesForSlotSwitch(string prevActorTag)
+        {
+            if (string.IsNullOrEmpty(prevActorTag))
+            {
+                _cachedPlansByActor.Clear();
+                _lastPreviewFingerprintByActor.Clear();
+            }
+            else
+            {
+                _cachedPlansByActor.Remove(prevActorTag);
+                _lastPreviewFingerprintByActor.Remove(prevActorTag);
+            }
+            System.Threading.Interlocked.Increment(ref SnapshotVersion);
+        }
+
         public static void ResetExecutedStepsForTurn()
         {
             ExecutedStepsThisTurnByPlayer.Clear();
@@ -1248,7 +1263,12 @@ namespace AiTeammate
                 || u.Contains("LIFT") || u.Contains("RALLY") || u.Contains("HUDDLE_UP")
                 || u.Contains("SOULBOUND") || u.Contains("THE_BALL") || u.Contains("BEACON_OF_HOPE")
                 || u.Contains("DEMONIC_SHIELD") || u.Contains("KNOCKDOWN") || u.Contains("TAG_TEAM")
-                || u.Contains("UNDERWORLD");
+                || u.Contains("UNDERWORLD") || u.Contains("YOGA") || u.Contains("ENRAPTURE");
+            bool isExplicitAllyBlockCard = (c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyAlly
+                    || c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AllAllies)
+                && (u.Contains("LIFT") || u.Contains("RALLY") || u.Contains("DEMONIC_SHIELD") || c.GainsBlock
+                    || (c.DynamicVars != null && (c.DynamicVars.ContainsKey("Block") || c.DynamicVars.ContainsKey("CalculatedBlock"))));
+            if (u.Contains("BEACON_OF_HOPE")) next.SimBeaconOfHopeActive = true;
             if (isAllySupportCard)
             {
                 Player allyMate = LearnedValueStore.FindTeammatePlayer(cs, actor);
@@ -1276,9 +1296,25 @@ namespace AiTeammate
                         if (mateStrScore < 4.0) allyVal *= 0.35;
                         if (!permanentStr && !mateCanAct) allyVal = 0.0;
                     }
-                    else
+                    else if (u.Contains("YOGA") || u.Contains("ENRAPTURE"))
                     {
-                        // Block / energy / draw handed to the ally: only usable before they lock in.
+                        int stretchGain = u.Contains("YOGA") ? (c.IsUpgraded ? 8 : 6) : 6;
+                        int vigorGain = u.Contains("ENRAPTURE") ? 6 : 0;
+                        try
+                        {
+                            if (c.DynamicVars != null && c.DynamicVars.ContainsKey("StretchPower") && c.DynamicVars["StretchPower"].BaseValue > 0)
+                                stretchGain = (int)c.DynamicVars["StretchPower"].BaseValue;
+                            if (c.DynamicVars != null && c.DynamicVars.ContainsKey("VigorPower") && c.DynamicVars["VigorPower"].BaseValue > 0)
+                                vigorGain = (int)c.DynamicVars["VigorPower"].BaseValue;
+                        }
+                        catch { }
+                        bool isAllAlliesStretch = u.Contains("YOGA") || c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AllAllies;
+                        allyVal += FoolSemantics5_196.EstimateAllyStretchSynergyValue(
+                            cs, actor, chosen.TargetCreature, stretchGain, isAllAlliesStretch, vigorGain);
+                    }
+                    else if (!isExplicitAllyBlockCard)
+                    {
+                        // Energy / draw handed to the ally: only usable before they lock in.
                         allyVal += mateCanAct ? 20.0 : 5.0;
                     }
                     next.SimAllySupportValue += allyVal;
@@ -1485,11 +1521,65 @@ namespace AiTeammate
                 try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("ShadowmeldPower")) meldAmt = Math.Max(1, (int)c.DynamicVars["ShadowmeldPower"].BaseValue); } catch { }
                 next.SimShadowmeld = meldAmt > 0;
             }
-            if (blk > 0)
+            if (c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AllAllies)
+            {
+                int aliveMatesBlk = FoolSemantics5_196.CountAliveTeammates(cs, actor);
+                int teamBlkGain = (int)Math.Floor(blk + 1e-6);
+                if (teamBlkGain > 0 && aliveMatesBlk > 0)
+                {
+                    next.SimTeamBlockGained += teamBlkGain;
+                }
+            }
+            else if (c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyAlly)
+            {
+                Creature allyTgt = chosen.TargetCreature;
+                if (allyTgt == null)
+                {
+                    var fm = LearnedValueStore.FindTeammatePlayer(cs, actor);
+                    if (fm != null) allyTgt = fm.Creature;
+                }
+                int singleAllyBlk = 0;
+                if (u.Contains("DEMONIC_SHIELD"))
+                {
+                    int curOwnerBlk = (actor != null && actor.Creature != null) ? Math.Max(0, actor.Creature.Block) : 0;
+                    singleAllyBlk = curOwnerBlk + Math.Max(0, next.SimActorBlock);
+                }
+                else if (blk > 0.0)
+                {
+                    singleAllyBlk = (int)Math.Floor(blk + 1e-6);
+                }
+                if (allyTgt != null && singleAllyBlk > 0)
+                {
+                    int prevAllyBlk = next.SimAllyAddedBlock.ContainsKey(allyTgt) ? next.SimAllyAddedBlock[allyTgt] : 0;
+                    next.SimAllyAddedBlock[allyTgt] = prevAllyBlk + singleAllyBlk;
+                }
+            }
+            else if (c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyPlayer
+                && chosen.TargetCreature != null && actor != null && chosen.TargetCreature != actor.Creature)
+            {
+                int singleAllyBlk = (int)Math.Floor(blk + 1e-6);
+                if (singleAllyBlk > 0)
+                {
+                    int prevAllyBlk = next.SimAllyAddedBlock.ContainsKey(chosen.TargetCreature) ? next.SimAllyAddedBlock[chosen.TargetCreature] : 0;
+                    next.SimAllyAddedBlock[chosen.TargetCreature] = prevAllyBlk + singleAllyBlk;
+                }
+            }
+            else if (blk > 0)
             {
                 int blkGain = (int)Math.Round(blk);
                 if (next.SimShadowmeld && !u.Contains("SHADOWMELD")) blkGain *= 2;
                 next.SimActorBlock += blkGain;
+                bool hasBeaconOfHope = next.SimBeaconOfHopeActive
+                    || (actor != null && actor.Creature != null && LearnedValueStore.HasPowerExact(actor.Creature, "BEACON_OF_HOPE", "BeaconOfHopePower"));
+                if (hasBeaconOfHope && blkGain >= 2)
+                {
+                    int aliveMatesBeacon = FoolSemantics5_196.CountAliveTeammates(cs, actor);
+                    int hopeShare = (int)Math.Floor(blkGain * 0.5 + 1e-6);
+                    if (hopeShare >= 1 && aliveMatesBeacon > 0)
+                    {
+                        next.SimTeamBlockGained += hopeShare;
+                    }
+                }
                 if (!foolTags.GrantsStretch)
                 {
                     next.SimConsumedStretch = true;
@@ -1915,7 +2005,7 @@ namespace AiTeammate
                 if (ac > 0) aliveCount = ac;
             }
             double dmg = LearnedValueStore.EstimateCardEffectiveDamage(c, actor, chosen.TargetCreature, aliveCount, curSim, curSim != null ? curSim.SimEnergy : 0);
-            int singleDmg = isAllEnemies ? (int)Math.Round(dmg / Math.Max(1, aliveCount)) : (int)Math.Round(dmg);
+            int singleDmg = isAllEnemies ? (int)Math.Floor(dmg / Math.Max(1, aliveCount) + 1e-6) : (int)Math.Floor(dmg + 1e-6);
             // #5.138: number of separate damage instances (needed for SLIPPERY_POWER stack shredding).
             int hitsCount = LearnedValueStore.GetCardHitCount(c, actor, curSim, curSim != null ? curSim.SimEnergy : 0);
 
@@ -1979,6 +2069,21 @@ namespace AiTeammate
                 next.SimAimDelta += aimGain;
             }
             string foolNorm5196 = FoolSemantics5_196.NormalizeCardToken(u);
+            if (foolNorm5196 == "QUIETUS")
+            {
+                int qGain = c.IsUpgraded ? 3 : 2;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("QuietusPower")) qGain = Math.Max(1, (int)c.DynamicVars["QuietusPower"].BaseValue); } catch { }
+                if (qGain > next.SimQuietusAmount) next.SimQuietusAmount = qGain;
+                next.SimQuietusUsed = false;
+            }
+            if (foolNorm5196 == "DISLIKE_YOU" && chosen.TargetCreature != null)
+            {
+                int dlGain = c.IsUpgraded ? 75 : 50;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("DislikeYouPower")) dlGain = Math.Max(1, (int)c.DynamicVars["DislikeYouPower"].BaseValue); } catch { }
+                int prevDl = next.SimAddedDislikeYou.ContainsKey(chosen.TargetCreature) ? next.SimAddedDislikeYou[chosen.TargetCreature] : 0;
+                next.SimAddedDislikeYou[chosen.TargetCreature] = prevDl + dlGain;
+                next.SimDislikeYouConsumed.Remove(chosen.TargetCreature);
+            }
             if (foolNorm5196 == "COVERING_FIRE")
             {
                 int cfGain = 8;
@@ -2003,6 +2108,63 @@ namespace AiTeammate
                 try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("LullabyPower")) lulGain = Math.Max(1, (int)c.DynamicVars["LullabyPower"].BaseValue); } catch { }
                 next.SimLullabyDelta += lulGain;
             }
+            else if (foolNorm5196 == "SERRATED_ARROWS")
+            {
+                int saGain = c.IsUpgraded ? 75 : 50;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("SerratedArrowsPower")) saGain = Math.Max(1, (int)c.DynamicVars["SerratedArrowsPower"].BaseValue); } catch { }
+                next.SimSerratedArrowsDelta += saGain;
+            }
+            else if (foolNorm5196 == "EXPLOSIVE_ARROWS")
+            {
+                int expGain = c.IsUpgraded ? 8 : 6;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("ExplosiveArrowsPower")) expGain = Math.Max(1, (int)c.DynamicVars["ExplosiveArrowsPower"].BaseValue); } catch { }
+                next.SimExplosiveArrowsDelta += expGain;
+            }
+            else if (foolNorm5196 == "ALL_IS_WELL")
+            {
+                int aiwGain = c.IsUpgraded ? 4 : 3;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("AllIsWellPower")) aiwGain = Math.Max(1, (int)c.DynamicVars["AllIsWellPower"].BaseValue); } catch { }
+                next.SimAllIsWellDelta += aiwGain;
+            }
+            else if (foolNorm5196 == "YAH")
+            {
+                int yahGain = 1;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("YahPower")) yahGain = Math.Max(1, (int)c.DynamicVars["YahPower"].BaseValue); } catch { }
+                next.SimYahDelta += yahGain;
+            }
+            else if (foolNorm5196 == "KI_VERSE")
+            {
+                int kvGain = c.IsUpgraded ? 2 : 1;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("KiVersePower")) kvGain = Math.Max(1, (int)c.DynamicVars["KiVersePower"].BaseValue); } catch { }
+                next.SimKiVerseLeft += kvGain;
+            }
+            else if (foolNorm5196 == "MOTIF")
+            {
+                int motGain = 1;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("MotifPower")) motGain = Math.Max(1, (int)c.DynamicVars["MotifPower"].BaseValue); } catch { }
+                next.SimMotifDelta += motGain;
+            }
+            else if (foolNorm5196 == "LOST_LUTE")
+            {
+                int luteGain = 1;
+                try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("LostLutePower")) luteGain = Math.Max(1, (int)c.DynamicVars["LostLutePower"].BaseValue); } catch { }
+                next.SimLostLuteDelta += luteGain;
+            }
+            else if (foolNorm5196 == "ENCORE")
+            {
+                int encBudget = c.IsUpgraded ? 3 : 2;
+                try
+                {
+                    if (c.DynamicVars != null && c.DynamicVars.ContainsKey("EncorePower")) encBudget = Math.Max(1, (int)c.DynamicVars["EncorePower"].BaseValue);
+                    else if (c.DynamicVars != null && c.DynamicVars.ContainsKey("PlaysRemaining")) encBudget = Math.Max(1, (int)c.DynamicVars["PlaysRemaining"].BaseValue);
+                }
+                catch { }
+                next.SimEncoreBudgetLeft = encBudget;
+            }
+            else if (next.SimEncoreBudgetLeft > 0)
+            {
+                next.SimEncoreBudgetLeft--;
+            }
             if (foolTags.IsArcheryShot)
             {
                 int aliveMates = FoolSemantics5_196.CountAliveTeammates(cs, actor);
@@ -2012,65 +2174,159 @@ namespace AiTeammate
 
             bool impaledEnemyKilled = false;
             bool anyKilledByShot = false;
+            int dislodgedByHits = 0;
+            bool isArrowAttackNow = LearnedValueStore.IsArrowAttackCard(c);
+            int effExplosiveArrows = (actorC != null ? LearnedValueStore.GetPowerAmountExact(actorC, "EXPLOSIVE_ARROWS_POWER", "ExplosiveArrowsPower") : 0)
+                + next.SimExplosiveArrowsDelta;
             if (isAllEnemies && cs != null && cs.Enemies != null)
             {
                 for (int i = 0; i < cs.Enemies.Count; i++)
                 {
                     Creature en = cs.Enemies[i];
                     if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                    if (LearnedValueStore.IsAdaptableReviving(en)) continue;
                     int prev = next.SimExtraDamage.ContainsKey(en) ? next.SimExtraDamage[en] : 0;
-                    int effHpBefore = (en.CurrentHp + Math.Max(0, en.Block) + LearnedValueStore.GetSimSkittishBlock(en, next)) - prev;
-                    next.SimExtraDamage[en] = prev + singleDmg;
-                    if (effHpBefore > 0 && effHpBefore - singleDmg <= 0)
+                    int addedSimBlkE = next.SimEnemyAddedBlock.ContainsKey(en) ? next.SimEnemyAddedBlock[en] : 0;
+                    int effHpBefore = (en.CurrentHp + Math.Max(0, en.Block + addedSimBlkE)
+                        + LearnedValueStore.GetSimSkittishBlock(en, next)
+                        + LearnedValueStore.GetSimCrabRageBlock(en, next)) - prev;
+                    if (effHpBefore <= 0 && LearnedValueStore.HasAdaptablePhaseRevive(en)) continue;
+                    double perTargetDmg = LearnedValueStore.EstimateCardEffectiveDamage(c, actor, en, 1, curSim, curSim != null ? curSim.SimEnergy : 0);
+                    int targetDmg = Math.Max(0, (int)Math.Floor(perTargetDmg + 1e-6));
+                    int appliedHere = (effHpBefore > 0 && LearnedValueStore.HasAdaptablePhaseRevive(en))
+                        ? Math.Min(effHpBefore, targetDmg)
+                        : targetDmg;
+                    next.SimExtraDamage[en] = prev + appliedHere;
+                    bool phaseKilledHere = effHpBefore > 0 && effHpBefore - appliedHere <= 0 && LearnedValueStore.HasAdaptablePhaseRevive(en);
+                    if (effHpBefore > 0 && effHpBefore - appliedHere <= 0)
                     {
                         if (foolTags.IsArcheryShot) anyKilledByShot = true;
                         if (LearnedValueStore.HasPowerEntry(en, "IMPALED") || next.SimAddedImpaled.Contains(en)) impaledEnemyKilled = true;
                     }
-                    TryApplyDebuffRespectingArtifact(en, next,
-                        u.Contains("SHOCKWAVE") || u.Contains("TERROR") || u.Contains("THUNDERCLAP"),
-                        u.Contains("SHOCKWAVE") || u.Contains("CRIPPLING"));
-                    if (foolTags.IsArcheryShot) next.SimAddedImpaled.Add(en);
-                    TrackBossSimState(next, en, hitsCount, singleDmg);
+                    if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && appliedHere > 0
+                        && (LearnedValueStore.HasPowerEntry(en, "IMPALED") || next.SimAddedImpaled.Contains(en)))
+                    {
+                        int curProg = 0;
+                        next.SimImpaledHitProgress.TryGetValue(en, out curProg);
+                        curProg += Math.Max(1, hitsCount);
+                        while (curProg >= 3)
+                        {
+                            curProg -= 3;
+                            dislodgedByHits++;
+                        }
+                        next.SimImpaledHitProgress[en] = curProg;
+                    }
+                    if (!phaseKilledHere)
+                    {
+                        TryApplyDebuffRespectingArtifact(en, next,
+                            u.Contains("SHOCKWAVE") || u.Contains("TERROR") || u.Contains("THUNDERCLAP"),
+                            u.Contains("SHOCKWAVE") || u.Contains("CRIPPLING"));
+                        if (foolTags.IsArcheryShot)
+                        {
+                            next.SimAddedImpaled.Add(en);
+                            if (effExplosiveArrows > 0 && cs != null && cs.Enemies != null)
+                            {
+                                for (int exi = 0; exi < cs.Enemies.Count; exi++)
+                                {
+                                    Creature exEn = cs.Enemies[exi];
+                                    if (exEn == null || !exEn.IsAlive || exEn.CurrentHp <= 0) continue;
+                                    int exPrev = next.SimExtraDamage.ContainsKey(exEn) ? next.SimExtraDamage[exEn] : 0;
+                                    next.SimExtraDamage[exEn] = exPrev + effExplosiveArrows;
+                                }
+                            }
+                        }
+                    }
+                    if (isArrowAttackNow)
+                    {
+                        next.SimDislikeYouConsumed.Add(en);
+                        next.SimAddedDislikeYou.Remove(en);
+                    }
+                    TrackBossSimState(next, en, hitsCount, appliedHere);
                 }
             }
             else if (chosen.TargetCreature != null)
             {
-                int prev = next.SimExtraDamage.ContainsKey(chosen.TargetCreature) ? next.SimExtraDamage[chosen.TargetCreature] : 0;
-                int effHpBefore = (chosen.TargetCreature.CurrentHp + Math.Max(0, chosen.TargetCreature.Block)
-                    + LearnedValueStore.GetSimSkittishBlock(chosen.TargetCreature, next)) - prev;
-                next.SimExtraDamage[chosen.TargetCreature] = prev + singleDmg;
-                TrackBossSimState(next, chosen.TargetCreature, hitsCount, singleDmg);
-                if (effHpBefore > 0 && effHpBefore - singleDmg <= 0)
+                Creature tgtE = chosen.TargetCreature;
+                if (!LearnedValueStore.IsAdaptableReviving(tgtE))
                 {
-                    if (foolTags.IsArcheryShot) anyKilledByShot = true;
-                    if (LearnedValueStore.HasPowerEntry(chosen.TargetCreature, "IMPALED") || next.SimAddedImpaled.Contains(chosen.TargetCreature)) impaledEnemyKilled = true;
-                }
-                bool simVuln = u.Contains("BASH") || u.Contains("UPPERCUT") || u.Contains("TERROR") || u.Contains("TRIP") || u.Contains("VULNERABLE") || u.Contains("TAG_TEAM")
-                    || u.Contains("BREAK") || u.Contains("MOLTEN_FIST") || u.Contains("TREMBLE") || u.Contains("TAUNT") || u.Contains("DOMINATE");
-                // #5.178: PIERCING_WAIL applies PiercingWailPower (temporary Strength LOSS), NOT Weak.
-                bool simAppliesWeak = u.Contains("NEUTRALIZE") || u.Contains("CLOTHESLINE") || u.Contains("UPPERCUT")
-                    || u.Contains("SUCKER_PUNCH") || u.Contains("LEG_SWEEP") || u.Contains("BLIND")
-                    || u.Contains("HAZE") || u.Contains("SUPPRESS")
-                    || u.Contains("VITRIOL") || u.Contains("MALAISE") || u.Contains("WEAK");
-                if (!simAppliesWeak && c.DynamicVars != null)
-                {
-                    try
+                    int prev = next.SimExtraDamage.ContainsKey(tgtE) ? next.SimExtraDamage[tgtE] : 0;
+                    int addedSimBlkE = next.SimEnemyAddedBlock.ContainsKey(tgtE) ? next.SimEnemyAddedBlock[tgtE] : 0;
+                    int effHpBefore = (tgtE.CurrentHp + Math.Max(0, tgtE.Block + addedSimBlkE)
+                        + LearnedValueStore.GetSimSkittishBlock(tgtE, next)
+                        + LearnedValueStore.GetSimCrabRageBlock(tgtE, next)) - prev;
+                    if (!(effHpBefore <= 0 && LearnedValueStore.HasAdaptablePhaseRevive(tgtE)))
                     {
-                        foreach (var dvKey in c.DynamicVars.Keys)
+                        int appliedHere = (effHpBefore > 0 && LearnedValueStore.HasAdaptablePhaseRevive(tgtE))
+                            ? Math.Min(effHpBefore, singleDmg)
+                            : singleDmg;
+                        next.SimExtraDamage[tgtE] = prev + appliedHere;
+                        TrackBossSimState(next, tgtE, hitsCount, appliedHere);
+                        bool phaseKilledHere = effHpBefore > 0 && effHpBefore - appliedHere <= 0 && LearnedValueStore.HasAdaptablePhaseRevive(tgtE);
+                        if (effHpBefore > 0 && effHpBefore - appliedHere <= 0)
                         {
-                            if (dvKey != null && dvKey.IndexOf("WeakPower", StringComparison.OrdinalIgnoreCase) >= 0
-                                && c.DynamicVars[dvKey] != null && c.DynamicVars[dvKey].BaseValue > 0)
+                            if (foolTags.IsArcheryShot) anyKilledByShot = true;
+                            if (LearnedValueStore.HasPowerEntry(tgtE, "IMPALED") || next.SimAddedImpaled.Contains(tgtE)) impaledEnemyKilled = true;
+                        }
+                        if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && appliedHere > 0
+                            && (LearnedValueStore.HasPowerEntry(tgtE, "IMPALED") || next.SimAddedImpaled.Contains(tgtE)))
+                        {
+                            int curProg = 0;
+                            next.SimImpaledHitProgress.TryGetValue(tgtE, out curProg);
+                            curProg += Math.Max(1, hitsCount);
+                            while (curProg >= 3)
                             {
-                                simAppliesWeak = true;
-                                break;
+                                curProg -= 3;
+                                dislodgedByHits++;
+                            }
+                            next.SimImpaledHitProgress[tgtE] = curProg;
+                        }
+                        if (!phaseKilledHere)
+                        {
+                            bool simVuln = u.Contains("BASH") || u.Contains("UPPERCUT") || u.Contains("TERROR") || u.Contains("TRIP") || u.Contains("VULNERABLE") || u.Contains("TAG_TEAM")
+                                || u.Contains("BREAK") || u.Contains("MOLTEN_FIST") || u.Contains("TREMBLE") || u.Contains("TAUNT") || u.Contains("DOMINATE");
+                            bool simAppliesWeak = u.Contains("NEUTRALIZE") || u.Contains("CLOTHESLINE") || u.Contains("UPPERCUT")
+                                || u.Contains("SUCKER_PUNCH") || u.Contains("LEG_SWEEP") || u.Contains("BLIND")
+                                || u.Contains("HAZE") || u.Contains("SUPPRESS")
+                                || u.Contains("VITRIOL") || u.Contains("MALAISE") || u.Contains("WEAK");
+                            if (!simAppliesWeak && c.DynamicVars != null)
+                            {
+                                try
+                                {
+                                    foreach (var dvKey in c.DynamicVars.Keys)
+                                    {
+                                        if (dvKey != null && dvKey.IndexOf("WeakPower", StringComparison.OrdinalIgnoreCase) >= 0
+                                            && c.DynamicVars[dvKey] != null && c.DynamicVars[dvKey].BaseValue > 0)
+                                        {
+                                            simAppliesWeak = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                            TryApplyDebuffRespectingArtifact(tgtE, next, simVuln, simAppliesWeak);
+                            if (u.Contains("IMPALE") || u.Contains("BRACE") || foolTags.IsArcheryShot)
+                            {
+                                next.SimAddedImpaled.Add(tgtE);
+                                if (foolTags.IsArcheryShot && effExplosiveArrows > 0 && cs != null && cs.Enemies != null)
+                                {
+                                    for (int exi = 0; exi < cs.Enemies.Count; exi++)
+                                    {
+                                        Creature exEn = cs.Enemies[exi];
+                                        if (exEn == null || !exEn.IsAlive || exEn.CurrentHp <= 0) continue;
+                                        int exPrev = next.SimExtraDamage.ContainsKey(exEn) ? next.SimExtraDamage[exEn] : 0;
+                                        next.SimExtraDamage[exEn] = exPrev + effExplosiveArrows;
+                                    }
+                                }
                             }
                         }
+                        if (isArrowAttackNow)
+                        {
+                            next.SimDislikeYouConsumed.Add(tgtE);
+                            next.SimAddedDislikeYou.Remove(tgtE);
+                        }
                     }
-                    catch { }
                 }
-                TryApplyDebuffRespectingArtifact(chosen.TargetCreature, next, simVuln, simAppliesWeak);
-                if (u.Contains("IMPALE") || u.Contains("BRACE") || foolTags.IsArcheryShot)
-                    next.SimAddedImpaled.Add(chosen.TargetCreature);
             }
             else if (c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.RandomEnemy && singleDmg > 0 && cs != null && cs.Enemies != null)
             {
@@ -2192,16 +2448,44 @@ namespace AiTeammate
             }
             if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill && cs != null && cs.Enemies != null)
             {
-                for (int i = 0; i < cs.Enemies.Count; i++)
+                bool hasTaintedAffliction = false;
+                int taintedCardAmt = 0;
+                try
                 {
-                    Creature en = cs.Enemies[i];
-                    if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
-                    int enrageAmt = Act2EliteTactics5_204.GetEnemyVitalSparkOrEnrageAmount(en);
-                    if (enrageAmt > 0)
+                    if (c.Affliction != null && c.Affliction.Id != null
+                        && c.Affliction.Id.Entry != null
+                        && c.Affliction.Id.Entry.IndexOf("TAINTED", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        int prevS = next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
-                        next.SimEnemyStrengthDelta[en] = prevS + enrageAmt;
+                        hasTaintedAffliction = true;
+                        taintedCardAmt = Math.Max(1, c.Affliction.Amount);
                     }
+                }
+                catch { }
+                var rc2465 = LearnedValueStore.GetActiveBeamRootCache(cs);
+                int maxVitalSpark = 0;
+                if (rc2465 == null || rc2465.HasVitalSparkOrEnrageEnemy)
+                {
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        Creature en = cs.Enemies[i];
+                        if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                        int enrageAmt = Act2EliteTactics5_204.GetEnemyEnrageAmount(en);
+                        if (enrageAmt > 0)
+                        {
+                            int prevS = next.HasSimEnemyStrengthDelta && next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
+                            next.SimEnemyStrengthDelta[en] = prevS + enrageAmt;
+                        }
+                        int vsAmt = Act2EliteTactics5_204.GetEnemyVitalSparkAmount(en);
+                        if (vsAmt > maxVitalSpark) maxVitalSpark = vsAmt;
+                    }
+                }
+                if (hasTaintedAffliction && taintedCardAmt > 0)
+                {
+                    next.SimActorTaintedAdded += taintedCardAmt;
+                }
+                else if (maxVitalSpark > 0)
+                {
+                    next.SimActorTaintedAdded += maxVitalSpark;
                 }
             }
 
@@ -2214,14 +2498,17 @@ namespace AiTeammate
                 next.SimThornsSelfDamage += LearnedValueStore.EstimateTotalAttackReflectHp(
                     c, cs, chosen.TargetCreature, hitsCount, singleDmg, curSim, out reflectCarriers);
             }
-            // #5.143 ARTIFACT_POWER: the first debuff instance is negated, so a later Weak/Vulnerable
-            // from the same sequence must not be double-counted as if the target were already debuffed.
-            if (chosen.TargetCreature != null && LearnedValueStore.GetArtifactStacks(chosen.TargetCreature) > 0
-                && (u.Contains("WEAK") || u.Contains("VULNERABLE") || u.Contains("BASH") || u.Contains("UPPERCUT")
-                    || u.Contains("NEUTRALIZE") || u.Contains("CLOTHESLINE") || u.Contains("SUCKER_PUNCH")
-                    || u.Contains("LEG_SWEEP") || u.Contains("TERROR") || u.Contains("TRIP")))
+            // #5.143 ARTIFACT_POWER: pure poison/debuff skills (which do not go through
+            // TryApplyDebuffRespectingArtifact) consume 1 Artifact stack when stacks remain.
+            if (chosen.TargetCreature != null && c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill)
             {
-                next.SimArtifactSpent.Add(chosen.TargetCreature);
+                int artStacksSkill = LearnedValueStore.GetArtifactStacks(chosen.TargetCreature);
+                int remArtSkill = Math.Max(0, artStacksSkill - next.GetSimArtifactSpent(chosen.TargetCreature));
+                if (remArtSkill > 0 && (u.Contains("DEADLY_POISON") || u.Contains("BUBBLE_BUBBLE")
+                    || u.Contains("SNAKEBITE") || u.Contains("BOUNCING_FLASK")))
+                {
+                    next.SpendSimArtifact(chosen.TargetCreature, 1);
+                }
             }
             // #5.143 RAVENOUS_POWER: a CorpseSlug that survives a packmate's death gains +Amount
             // Strength (and is stunned for a turn). A simultaneous wipe leaves nobody alive to fire.
@@ -2296,6 +2583,8 @@ namespace AiTeammate
                 next.SimArrowsMax += 1;
                 next.SimArrowsReady += 1;
             }
+            int totalDislodgedArrows = dislodgedByHits;
+            bool cardDislodgedByEffect = false;
             if (foolTags.DestroysArrow)
             {
                 next.SimFoolActive = true;
@@ -2304,7 +2593,7 @@ namespace AiTeammate
                 next.SimArrowsDestroyed = true;
                 next.SimAtkSinceImpale = 0;
             }
-            else if (next.SimFoolActive || foolTags.IsArcheryShot || foolTags.IsLoosenArrow)
+            else if (next.SimFoolActive || foolTags.IsArcheryShot || foolTags.IsLoosenArrow || dislodgedByHits > 0 || impaledEnemyKilled || anyKilledByShot)
             {
                 if (foolTags.IsArcheryShot)
                 {
@@ -2314,28 +2603,26 @@ namespace AiTeammate
                 {
                     next.SimArrowsReady = Math.Min(next.SimArrowsMax, next.SimArrowsReady + 1);
                     next.SimAtkSinceImpale = 0;
+                    if (!cardDislodgedByEffect) { totalDislodgedArrows++; cardDislodgedByEffect = true; }
                 }
-                if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
+                if (dislodgedByHits > 0)
                 {
-                    next.SimAtkSinceImpale++;
-                    if (next.SimAtkSinceImpale >= 3)
-                    {
-                        next.SimArrowsReady = Math.Min(next.SimArrowsMax, next.SimArrowsReady + 1);
-                        next.SimAtkSinceImpale = 0;
-                    }
+                    next.SimArrowsReady = Math.Min(next.SimArrowsMax, next.SimArrowsReady + dislodgedByHits);
+                    next.SimAtkSinceImpale = 0;
                 }
                 if (impaledEnemyKilled || anyKilledByShot)
                 {
                     next.SimArrowsReady = Math.Min(next.SimArrowsMax, next.SimArrowsReady + 1);
                     next.SimAtkSinceImpale = 0;
+                    totalDislodgedArrows++;
                 }
             }
 
-            if (foolTags.NoteKind != FoolNoteKind.None)
+            if (foolTags.HasAnyNote)
             {
                 // #5.196: SongPathPower / ViolentChordPower / LullabyPower triggers BEFORE note count increments
                 int melBlk, melAoe;
-                FoolSemantics5_196.EstimateMelodyPowerBonuses(actorC, foolTags.NoteKind, next, out melBlk, out melAoe);
+                FoolSemantics5_196.EstimateMelodyPowerBonuses(actorC, foolTags.HasWah, foolTags.HasCho, foolTags.HasKi, next, out melBlk, out melAoe);
                 if (melBlk > 0) next.SimActorBlock += melBlk;
                 if (melAoe > 0 && cs != null && cs.Enemies != null)
                 {
@@ -2347,12 +2634,28 @@ namespace AiTeammate
                         next.SimExtraDamage[en] = prev + melAoe;
                     }
                 }
-                // Directive #5.163: MelodyCmd.MelodiesThisTurn increments for every note played,
-                // not only one "chirp/squeak" bucket. This unlocks Coda's energy discount in the beam.
-                next.SimMelodiesThisTurn++;
-                if (foolTags.NoteKind == FoolNoteKind.Wah) next.SimPlayedWahThisTurn++;
-                else if (foolTags.NoteKind == FoolNoteKind.Cho) next.SimPlayedChoThisTurn++;
-                else if (foolTags.NoteKind == FoolNoteKind.Ki) next.SimPlayedKiThisTurn++;
+                if (!next.SimMotifProccd)
+                {
+                    int effMotif = (actorC != null ? LearnedValueStore.GetPowerAmountExact(actorC, "MOTIF_POWER", "MotifPower") : 0) + next.SimMotifDelta;
+                    if (effMotif > 0)
+                    {
+                        next.SimMotifProccd = true;
+                        next.SimCardDrawValue += effMotif * 3;
+                    }
+                }
+                if (!next.SimLostLuteProccd)
+                {
+                    int effLute = (actorC != null ? LearnedValueStore.GetPowerAmountExact(actorC, "LOST_LUTE_POWER", "LostLutePower") : 0) + next.SimLostLuteDelta;
+                    if (effLute > 0)
+                    {
+                        next.SimLostLuteProccd = true;
+                        next.SimCardDrawValue += effLute * 5;
+                    }
+                }
+                next.SimMelodiesThisTurn += foolTags.NoteTagCount;
+                if (foolTags.HasWah) next.SimPlayedWahThisTurn++;
+                if (foolTags.HasCho) next.SimPlayedChoThisTurn++;
+                if (foolTags.HasKi) next.SimPlayedKiThisTurn++;
                 if (next.SimPlayedWahThisTurn > 0 && next.SimPlayedChoThisTurn > 0 && next.SimPlayedKiThisTurn > 0)
                     next.SimLullabyProccd = true;
             }
@@ -2363,9 +2666,15 @@ namespace AiTeammate
             {
                 next.SimArrowsReady = Math.Min(next.SimArrowsMax, next.SimArrowsReady + 1);
                 next.SimAtkSinceImpale = 0;
+                if (!cardDislodgedByEffect) { totalDislodgedArrows++; cardDislodgedByEffect = true; }
                 if (foolTags.GrantsEnergyOnImpaledDislodge) next.SimEnergy += 3;
                 if (foolTags.AppliesVulnerableOnImpaled && chosen.TargetCreature != null)
                     next.SimAddedVulnerable.Add(chosen.TargetCreature);
+            }
+            if (totalDislodgedArrows > 0 && !noEnergyGainActor)
+            {
+                int effYah = (actorC != null ? LearnedValueStore.GetPowerAmountExact(actorC, "YAH_POWER", "YahPower") : 0) + next.SimYahDelta;
+                if (effYah > 0) next.SimEnergy += totalDislodgedArrows * effYah;
             }
 
             // #5.199: KiHop draws DynamicVars["Cards"] (2 / 3 upgraded) ONLY if target is Impaled.
@@ -2383,6 +2692,23 @@ namespace AiTeammate
                 try { if (c.DynamicVars != null && c.DynamicVars.ContainsKey("Cards") && c.DynamicVars["Cards"].BaseValue > 0) tsDraw = (int)c.DynamicVars["Cards"].BaseValue; } catch { }
                 next.SimCardDrawValue += tsDraw * 3;
             }
+            else if (foolTok == "LOCKED_IN")
+            {
+                next.SimCardDrawValue += (next.SimArrowsReady > 0 ? 5 : 4);
+            }
+            else if (foolTok == "BLOT_OUT_THE_SKY")
+            {
+                next.SimCardDrawValue += 6;
+            }
+            else if (foolTok == "WHISTLING_ARROWS")
+            {
+                double waBlk = LearnedValueStore.EstimateCardEffectiveBlock(c, actor, curSim);
+                if (waBlk <= 0.0) next.SimActorBlock += (c.IsUpgraded ? 4 : 3);
+            }
+            else if (foolTok == "FLORESCENCE")
+            {
+                next.SimCardDrawValue += 4;
+            }
             if (foolTok == "HARMONIC_SHIELD")
             {
                 int fullHs = FoolSemantics5_196.EstimateHarmonicShieldBlock(c, next.SimPlayedWahThisTurn, next.SimPlayedChoThisTurn, next.SimPlayedKiThisTurn);
@@ -2395,11 +2721,23 @@ namespace AiTeammate
                 catch { }
                 if (fullHs > printedHs) next.SimActorBlock += (fullHs - printedHs);
             }
+            int generatedHandCards = 0;
             if (foolTags.CreatesSorrow || FoolDraftPolicy5_199.IsSadnessGenerator(foolTok) || FoolDraftPolicy5_199.IsDualSadnessJoyGenerator(foolTok))
             {
                 int addedSad = (foolTok == "BRIGHTEN_UP") ? 2 : 1;
                 next.SimSorrowInHand += addedSad;
                 next.SimSadnessAddedThisTurn += addedSad;
+                generatedHandCards += addedSad;
+                if (foolTok == "BRIGHTEN_UP")
+                {
+                    next.SimJoyInHand += 2;
+                    generatedHandCards += 2;
+                }
+            }
+            if (generatedHandCards > 0)
+            {
+                int effAiw = (actorC != null ? LearnedValueStore.GetPowerAmountExact(actorC, "ALL_IS_WELL_POWER", "AllIsWellPower") : 0) + next.SimAllIsWellDelta;
+                if (effAiw > 0) next.SimActorBlock += generatedHandCards * effAiw;
             }
             if (foolTok == "OPTIMISM")
             {
@@ -2430,9 +2768,13 @@ namespace AiTeammate
             // #5.179 Task 2.2(10): WitheringPresencePower (Aeonglass) injects one `Wither` into the
             // hand every 6th card played this turn. Track the boundary in the search tree so the
             // terminal can charge the status pollution the sequence is about to eat.
-            if (LearnedValueStore.GetWitheringPresenceAmount(cs) > 0 && next.SimCardsPlayedThisTurn % 6 == 0)
+            var rcWither = LearnedValueStore.GetActiveBeamRootCache(cs);
+            if ((rcWither == null || rcWither.HasWitheringPresenceEnemy)
+                && next.SimCardsPlayedThisTurn % 6 == 0
+                && LearnedValueStore.GetWitheringPresenceAmount(cs) > 0)
             {
                 next.SimGeneratedStatuses += 1;
+                next.SimAddedWitherCount += 1;
             }
             // Directive #5.172 Task 3: bank the calibrated multi-turn value of a Power the sequence
             // commits to. EvaluateTerminalBeamScore discounts it by the REAL remaining fight length
@@ -3178,7 +3520,7 @@ namespace AiTeammate
                     // tracks the first two as consumed resources and the last as a Vulnerability.
                     if (next.SimEnemyAddedBlock.ContainsKey(exTgt)) next.SimEnemyAddedBlock[exTgt] = 0;
                     next.SimEnemyBlockBroken.Add(exTgt);
-                    next.SimArtifactSpent.Add(exTgt);
+                    next.SpendSimArtifact(exTgt, Math.Max(1, LearnedValueStore.GetArtifactStacks(exTgt)));
                     next.SimAddedVulnerable.Add(exTgt);
                 }
             }
@@ -3198,7 +3540,10 @@ namespace AiTeammate
                 if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
                 {
                     if (LearnedValueStore.HasPowerExact(actorC, "GIGANTIFICATION_POWER", "GigantificationPower")) next.SimGigantificationUsed = true;
-                    if (LearnedValueStore.HasPowerExact(actorC, "QUIETUS_POWER", "QuietusPower")) next.SimQuietusUsed = true;
+                    if (LearnedValueStore.HasPowerExact(actorC, "QUIETUS_POWER", "QuietusPower") || (curSim != null && curSim.SimQuietusAmount > 0))
+                    {
+                        if (LearnedValueStore.IsArrowAttackCard(c)) next.SimQuietusUsed = true;
+                    }
                 }
                 if (LearnedValueStore.IsCardAfflictedWith(c, "Bound")) next.SimBoundCardPlayed = true;
                 int extraPlay = LearnedValueStore.EvaluatePowerMultiPlayBonus(actorC, c, next);
@@ -3208,6 +3553,35 @@ namespace AiTeammate
                     else if (next.SimKiVerseLeft > 0) next.SimKiVerseLeft--;
                     double extraBlk = LearnedValueStore.EstimateCardEffectiveBlock(c, actor, curSim);
                     if (extraBlk > 0.0) next.SimActorBlock += (int)Math.Round(extraBlk);
+                    if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
+                    {
+                        bool kvAllEnemies = c.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AllEnemies;
+                        if (kvAllEnemies && cs != null && cs.Enemies != null)
+                        {
+                            for (int kvi = 0; kvi < cs.Enemies.Count; kvi++)
+                            {
+                                Creature kvEn = cs.Enemies[kvi];
+                                if (kvEn == null || !kvEn.IsAlive || kvEn.CurrentHp <= 0) continue;
+                                double kvDmgD = LearnedValueStore.EstimateCardEffectiveDamage(c, actor, kvEn, 1, curSim, curSim != null ? curSim.SimEnergy : 0);
+                                int kvDmg = Math.Max(0, (int)Math.Floor(kvDmgD + 1e-6));
+                                if (kvDmg > 0)
+                                {
+                                    int prevKv = next.SimExtraDamage.ContainsKey(kvEn) ? next.SimExtraDamage[kvEn] : 0;
+                                    next.SimExtraDamage[kvEn] = prevKv + kvDmg;
+                                }
+                            }
+                        }
+                        else if (chosen.TargetCreature != null)
+                        {
+                            double kvSingleD = LearnedValueStore.EstimateCardEffectiveDamage(c, actor, chosen.TargetCreature, 1, curSim, curSim != null ? curSim.SimEnergy : 0);
+                            int kvSingle = Math.Max(0, (int)Math.Floor(kvSingleD + 1e-6));
+                            if (kvSingle > 0)
+                            {
+                                int prevKv = next.SimExtraDamage.ContainsKey(chosen.TargetCreature) ? next.SimExtraDamage[chosen.TargetCreature] : 0;
+                                next.SimExtraDamage[chosen.TargetCreature] = prevKv + kvSingle;
+                            }
+                        }
+                    }
                 }
                 if (!noEnergyGainActor && c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power)
                 {
@@ -3310,7 +3684,8 @@ namespace AiTeammate
                     }
                     if (mirageBlk > 0) next.SimActorBlock += mirageBlk;
                 }
-                // FAN_OF_KNIVES: every Shiv afterwards hits ALL enemies.                if (next.SimShivsAreAoe && LearnedValueStore.IsShivCard(c) && cs != null && cs.Enemies != null)
+                // FAN_OF_KNIVES: every Shiv afterwards hits ALL enemies.
+                if (next.SimShivsAreAoe && LearnedValueStore.IsShivCard(c) && cs != null && cs.Enemies != null)
                 {
                     // The per-enemy damage is added by the generic AllEnemies bookkeeping only when
                     // the card itself is AoE, so a Shiv gets its damage replicated here.
@@ -3612,6 +3987,101 @@ namespace AiTeammate
                     }
                 }
             }
+
+            // Route 2 Batch 1 end-of-step invariants:
+            // (1) TestSubject Phase 1/2 death: cap overflow & clear non-persistent debuffs on that phase body.
+            // (2) QueenBoss + TorchHeadAmalgam death trigger: only when Amalgam drops to <= 0 while Queen survives.
+            var rcFinalize = LearnedValueStore.GetActiveBeamRootCache(cs);
+            if (rcFinalize == null || rcFinalize.HasAdaptableEnemy || rcFinalize.HasQueenEnemy)
+            {
+                FinalizeBossPhaseAndDeathTriggersInSim(cs, next);
+            }
+        }
+
+        private static bool IsQueenCreature5180(Creature e)
+        {
+            if (e == null || e.Monster == null) return false;
+            if (string.Equals(Act3GloryMonsterRegistry.MonsterTypeName(e), "Queen", StringComparison.Ordinal)) return true;
+            try
+            {
+                if (e.Monster.Id != null && e.Monster.Id.Entry != null
+                    && e.Monster.Id.Entry.ToUpperInvariant().Contains("QUEEN")) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsAmalgamCreature5180(Creature e)
+        {
+            if (e == null || e.Monster == null) return false;
+            if (string.Equals(Act3GloryMonsterRegistry.MonsterTypeName(e), "TorchHeadAmalgam", StringComparison.Ordinal)) return true;
+            try
+            {
+                if (e.Monster.Id != null && e.Monster.Id.Entry != null
+                    && e.Monster.Id.Entry.ToUpperInvariant().Contains("TORCH_HEAD_AMALGAM")) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static int GetSimRemainingDirectHp(Creature e, LearnedValueStore.SimCombatOverlay sim)
+        {
+            if (e == null || !e.IsAlive || e.CurrentHp <= 0) return 0;
+            int addedBlk = (sim != null && sim.HasSimEnemyAddedBlock && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
+            int rawHp = e.CurrentHp + Math.Max(0, e.Block + addedBlk)
+                + (sim != null ? LearnedValueStore.GetSimSkittishBlock(e, sim) : 0)
+                + (sim != null ? LearnedValueStore.GetSimCrabRageBlock(e, sim) : 0);
+            int extra = (sim != null && sim.HasSimExtraDamage && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+            return Math.Max(0, rawHp - extra);
+        }
+
+        private static void FinalizeBossPhaseAndDeathTriggersInSim(CombatState cs, LearnedValueStore.SimCombatOverlay next)
+        {
+            if (cs == null || cs.Enemies == null || next == null) return;
+            try
+            {
+                bool amalgamDead = false;
+                Creature survivingQueen = null;
+                for (int i = 0; i < cs.Enemies.Count; i++)
+                {
+                    Creature e = cs.Enemies[i];
+                    if (e == null) continue;
+                    int remDirect = GetSimRemainingDirectHp(e, next);
+                    if (e.IsAlive && e.CurrentHp > 0 && LearnedValueStore.HasAdaptablePhaseRevive(e) && remDirect <= 0)
+                    {
+                        int addedBlk = next.SimEnemyAddedBlock.ContainsKey(e) ? next.SimEnemyAddedBlock[e] : 0;
+                        int capHp = e.CurrentHp + Math.Max(0, e.Block + addedBlk)
+                            + LearnedValueStore.GetSimSkittishBlock(e, next)
+                            + LearnedValueStore.GetSimCrabRageBlock(e, next);
+                        if (next.SimExtraDamage.ContainsKey(e) && next.SimExtraDamage[e] > capHp)
+                        {
+                            next.SimExtraDamage[e] = capHp;
+                        }
+                        next.SimAddedVulnerable.Remove(e);
+                        next.SimAddedWeak.Remove(e);
+                        next.SimPoisonAdded.Remove(e);
+                        next.SimDoomAdded.Remove(e);
+                        next.SimAddedImpaled.Remove(e);
+                        next.SimAddedFlanking.Remove(e);
+                        next.SimAddedDislikeYou.Remove(e);
+                    }
+                    if (IsAmalgamCreature5180(e))
+                    {
+                        if (!e.IsAlive || e.CurrentHp <= 0 || remDirect <= 0) amalgamDead = true;
+                    }
+                    else if (IsQueenCreature5180(e))
+                    {
+                        if (e.IsAlive && e.CurrentHp > 0 && remDirect > 0) survivingQueen = e;
+                    }
+                }
+                if (amalgamDead && survivingQueen != null && !next.SimQueenEnragedByAmalgam)
+                {
+                    next.SimQueenEnragedByAmalgam = true;
+                    int prevStr = next.SimEnemyStrengthDelta.ContainsKey(survivingQueen) ? next.SimEnemyStrengthDelta[survivingQueen] : 0;
+                    next.SimEnemyStrengthDelta[survivingQueen] = prevStr + 2;
+                }
+            }
+            catch { }
         }
 
         /// <summary>
@@ -3970,6 +4440,8 @@ namespace AiTeammate
                         {
                             Creature enemy = cs.Enemies[ei];
                             if (enemy == null || !enemy.IsAlive || enemy.CurrentHp <= 0) continue;
+                            if (LearnedValueStore.IsAdaptableReviving(enemy)) continue;
+                            if (sim != null && LearnedValueStore.HasAdaptablePhaseRevive(enemy) && GetSimRemainingDirectHp(enemy, sim) <= 0) continue;
                             bool valid = true;
                             try { valid = c.IsValidTarget(enemy); } catch { }
                             if (!valid) continue;
@@ -4100,11 +4572,14 @@ namespace AiTeammate
                                     var ai = (MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent)intent;
                                     int hits = Math.Max(1, ai.Repeats);
                                     bool baseHasWeak = existingWeak && e.CombatState != null;
-                                    double baseNoSimWeak = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false);
+                                    bool ignoreBack, forceBack;
+                                    Act2HiveSemantics.ResolveSimBackAttackFlags(cs, actor, e, node.Sim, out ignoreBack, out forceBack);
+                                    double baseNoSimWeak = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false, true, ignoreBack, forceBack);
+                                    int actorTainted178 = node.Sim != null ? Math.Max(0, node.Sim.SimActorTaintedAdded) : 0;
                                     double incBeforeStr178 = LearnedValueStore.ApplyCombatAttackIntentModifiers(
-                                        baseNoSimWeak, hits, simCrabStr, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak);
+                                        baseNoSimWeak, hits, simCrabStr, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak, actorTainted178);
                                     double incAfter = LearnedValueStore.ApplyCombatAttackIntentModifiers(
-                                        baseNoSimWeak, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak);
+                                        baseNoSimWeak, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak, actorTainted178);
                                     if (simStrGain < 0)
                                         strengthPreventedHere += Math.Max(0.0, incBeforeStr178 - incAfter) * livingPlayerCount178;
                                     enemyInc += incAfter;
@@ -4214,6 +4689,7 @@ namespace AiTeammate
                     if (pe == null || !pe.IsAlive || pe.CurrentHp <= 0) continue;
                     int added;
                     if (!node.Sim.SimPoisonAdded.TryGetValue(pe, out added) || added <= 0) continue;
+                    if (!LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, pe, node.Sim)) continue;
                     int basePoison = LearnedValueStore.GetPowerAmount(pe, "POISON");
                     int pExtra = node.Sim.SimExtraDamage.ContainsKey(pe) ? node.Sim.SimExtraDamage[pe] : 0;
                     int remainingHp = Math.Max(0, pe.CurrentHp - pExtra);
@@ -4312,6 +4788,10 @@ namespace AiTeammate
                 }
             }
             catch { }
+            if (node.Sim != null && node.Sim.SimAddedWitherCount > 0)
+            {
+                statusEndBlockable += node.Sim.SimAddedWitherCount * 3;
+            }
             if (statusEndBlockable > 0)
             {
                 remainingIncoming += statusEndBlockable;
@@ -4509,10 +4989,23 @@ namespace AiTeammate
             double ravenousTerm = 0.0;
             if (node.Sim != null && node.Sim.SimRavenousBuffed.Count > 0)
             {
-                foreach (var fed in node.Sim.SimRavenousBuffed)
+                if (HeadlessClimbRuntime.IsHeadlessActive && cs != null && cs.Enemies != null)
                 {
-                    if (fed == null || !fed.IsAlive || fed.CurrentHp <= 0) continue;
-                    ravenousTerm += 6.0 + 1.5 * LearnedValueStore.GetRavenousAmount(fed);
+                    for (int ri = 0; ri < cs.Enemies.Count; ri++)
+                    {
+                        Creature fed = cs.Enemies[ri];
+                        if (fed == null || !fed.IsAlive || fed.CurrentHp <= 0) continue;
+                        if (!node.Sim.SimRavenousBuffed.Contains(fed)) continue;
+                        ravenousTerm += 6.0 + 1.5 * LearnedValueStore.GetRavenousAmount(fed);
+                    }
+                }
+                else
+                {
+                    foreach (var fed in node.Sim.SimRavenousBuffed)
+                    {
+                        if (fed == null || !fed.IsAlive || fed.CurrentHp <= 0) continue;
+                        ravenousTerm += 6.0 + 1.5 * LearnedValueStore.GetRavenousAmount(fed);
+                    }
                 }
             }
 
@@ -4522,6 +5015,14 @@ namespace AiTeammate
                 if (node.Sim.SimArrowsReady > 0 && !node.Sim.SimArrowsDestroyed) foolTermBonus += 4.0;
                 if (node.Sim.SimStretchDelta > 0 && !node.Sim.SimConsumedStretch) foolTermBonus += Math.Min(12.0, node.Sim.SimStretchDelta * 0.45);
                 foolTermBonus += node.Sim.SimJoyInHand * 4.0;
+            }
+            if (actor != null && actor.Creature != null && node.Sim != null)
+            {
+                int tuneAmt = LearnedValueStore.GetPowerAmountExact(actor.Creature, "TUNE_POWER", "TunePower");
+                if (tuneAmt > 0 && node.Sim.SimPlayedKiThisTurn == 0)
+                {
+                    foolTermBonus -= Math.Min(30.0, tuneAmt * 12.0);
+                }
             }
 
             // #5.139: next-turn investment is only worth anything if the team survives this turn and
@@ -4674,15 +5175,11 @@ namespace AiTeammate
                 for (int i = 0; i < cs.Enemies.Count; i++)
                 {
                     Creature e = cs.Enemies[i];
-                    if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
-                    int extra = node.Sim.SimExtraDamage.ContainsKey(e) ? node.Sim.SimExtraDamage[e] : 0;
-                    if (e.CurrentHp + Math.Max(0, e.Block) - extra > 0)
+                    if (!LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, node.Sim)) continue;
+                    if (node.Sim.SimAddedVulnerable.Contains(e)) vulnSetupBonus += 6.0;
+                    if (node.Sim.SimAddedWeak.Contains(e))
                     {
-                        if (node.Sim.SimAddedVulnerable.Contains(e)) vulnSetupBonus += 6.0;
-                        if (node.Sim.SimAddedWeak.Contains(e))
-                        {
-                            weakSetupBonus5216 += ComputeWeakTargetScoreForEnemy(cs, e, node.Steps);
-                        }
+                        weakSetupBonus5216 += ComputeWeakTargetScoreForEnemy(cs, e, node.Steps);
                     }
                 }
             }
@@ -4790,10 +5287,65 @@ namespace AiTeammate
             {
                 silentSetupTerm += node.Sim.SimConcoctPower * 3.0;
                 if (node.Sim.SimShadowmeld) silentSetupTerm += 6.0;
-                foreach (var kv in node.Sim.SimAddedFlanking) silentSetupTerm += Math.Max(0, kv.Value) * 9.0;
+                if (HeadlessClimbRuntime.IsHeadlessActive && cs != null && cs.Enemies != null)
+                {
+                    for (int fi = 0; fi < cs.Enemies.Count; fi++)
+                    {
+                        Creature fkEnemy = cs.Enemies[fi];
+                        if (fkEnemy == null) continue;
+                        int fkVal;
+                        if (node.Sim.SimAddedFlanking.TryGetValue(fkEnemy, out fkVal))
+                        {
+                            silentSetupTerm += Math.Max(0, fkVal) * 9.0;
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var kv in node.Sim.SimAddedFlanking) silentSetupTerm += Math.Max(0, kv.Value) * 9.0;
+                }
             }
             double allySupportTerm = (node.Sim != null) ? node.Sim.SimAllySupportValue : 0.0;
-            if (node.Sim != null && node.Sim.SimTeamBlockGained > 0) allySupportTerm += node.Sim.SimTeamBlockGained * 1.45;
+            int simSingleAllyBlkTotal = 0;
+            if (node.Sim != null && node.Sim.HasSimAllyAddedBlock)
+            {
+                foreach (var abKv in node.Sim.SimAllyAddedBlock) simSingleAllyBlkTotal += Math.Max(0, abKv.Value);
+            }
+            var rcTerm = LearnedValueStore.GetActiveBeamRootCache(cs);
+            if (node.Sim != null && (node.Sim.SimTeamBlockGained > 0 || simSingleAllyBlkTotal > 0))
+            {
+                allySupportTerm += (node.Sim.SimTeamBlockGained + simSingleAllyBlkTotal) * 1.45;
+                if (!boardCleared && cs != null && cs.Players != null && cs.Players.Count > 1)
+                {
+                    CombatCrossAttnReranker5_226.CoopTeamSnapshot preSnap;
+                    CombatCrossAttnReranker5_226.CoopTeamSnapshot postSnap;
+                    if (rcTerm != null && rcTerm.HasPreSnap && object.ReferenceEquals(rcTerm.ActorRef, actor))
+                    {
+                        preSnap = rcTerm.PreSnap;
+                    }
+                    else
+                    {
+                        CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, null, false, out preSnap);
+                    }
+                    CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, node.Sim, false, out postSnap);
+                    double preventedMate = Math.Max(0.0, preSnap.AllyMaxNetIncoming - postSnap.AllyMaxNetIncoming);
+                    if (preventedMate > 0.0) allySupportTerm += preventedMate * 2.2;
+                    if (preSnap.AllyLethalThreatAny && !postSnap.AllyLethalThreatAny) allySupportTerm += 65.0;
+                }
+            }
+            double queenEnragePenalty = 0.0;
+            if ((rcTerm == null || rcTerm.HasQueenEnemy) && node.Sim != null && node.Sim.SimQueenEnragedByAmalgam && !boardCleared && cs != null && cs.Enemies != null)
+            {
+                for (int qi = 0; qi < cs.Enemies.Count; qi++)
+                {
+                    Creature qe = cs.Enemies[qi];
+                    if (IsQueenCreature5180(qe) && GetSimRemainingDirectHp(qe, node.Sim) > 0)
+                    {
+                        queenEnragePenalty = 48.0;
+                        break;
+                    }
+                }
+            }
             // #5.169 potion tempo + conservation. Card draw / generated free cards / an extra turn
             // are real tempo, while SimPotionOpportunityCost is what the belt slot is worth — the
             // net is what makes a normal-fight chip potion strictly worse than a card-only line.
@@ -5136,6 +5688,7 @@ namespace AiTeammate
                 + powerTurnEndAdj
                 + relicTurnEndTerm
                 - blastPenalty
+                - queenEnragePenalty
                 - infestedSpawnPenalty
                 - suckPenalty
                 // #5.166: THORNS_POWER reflect is now folded into netHpLoss (it eats Block before the
@@ -5293,9 +5846,12 @@ namespace AiTeammate
                                 var ai = (MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent)intent;
                                 int hits = Math.Max(1, ai.Repeats);
                                 bool baseHasWeak = existingWeak && e.CombatState != null;
-                                double baseNoSimWeak = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false);
+                                bool ignoreBack, forceBack;
+                                Act2HiveSemantics.ResolveSimBackAttackFlags(cs, actor, e, sim, out ignoreBack, out forceBack);
+                                double baseNoSimWeak = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false, true, ignoreBack, forceBack);
+                                int actorTaintedLast = sim != null ? Math.Max(0, sim.SimActorTaintedAdded) : 0;
                                 poweredIncoming += LearnedValueStore.ApplyCombatAttackIntentModifiers(
-                                    baseNoSimWeak, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak);
+                                    baseNoSimWeak, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak, actorTaintedLast);
                             }
                         }
                     }
@@ -5307,6 +5863,12 @@ namespace AiTeammate
             if (boardCleared) return true;
 
             double remainingIncoming = poweredIncoming;
+            if (sim != null && sim.SimAddedWitherCount > 0)
+            {
+                double witherDmg = sim.SimAddedWitherCount * 3.0;
+                remainingIncoming += witherDmg;
+                unpoweredIncoming += witherDmg;
+            }
             int constrictTerm = LearnedValueStore.GetConstrictAmount(actor.Creature);
             if (constrictTerm > 0) { remainingIncoming += constrictTerm; unpoweredIncoming += constrictTerm; }
             int disintTerm = LearnedValueStore.GetDisintegrationAmount(actor.Creature);
@@ -5672,6 +6234,16 @@ namespace AiTeammate
             catch { }
         }
 
+        public static string ResolveBotActorTag(bool isHeadlessActive, ulong netId)
+        {
+            if (netId == 1UL) return "P1";
+            if (isHeadlessActive && netId >= 2UL)
+            {
+                return string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", netId);
+            }
+            return "P2";
+        }
+
         private static string ResolveActorTag(CombatState cs, Player actor)
         {
             if (cs != null && cs.Players != null)
@@ -5679,8 +6251,7 @@ namespace AiTeammate
                 if (cs.Players.Count >= 2 && cs.Players[0] == actor) return "P1";
                 if (cs.Players.Count == 1 && cs.Players[0] == actor && actor != null && actor.NetId != 2UL) return "P1";
             }
-            if (actor != null && actor.NetId == 1UL) return "P1";
-            return "P2";
+            return ResolveBotActorTag(HeadlessClimbRuntime.IsHeadlessActive, actor != null ? actor.NetId : 0UL);
         }
 
         private static string BuildSingleCardKey(CardModel c, Player p2)
@@ -5898,7 +6469,7 @@ namespace AiTeammate
                     h = Fnv1aMixInt(h, sim.SimEnergySpentThisTurn);
                     h = Fnv1aMixInt(h, sim.SimFocusDelta);
                     h = Fnv1aMixInt(h, sim.SimOrbCapacity);
-                    if (sim.SimOrbs != null)
+                    if (sim.HasSimOrbs)
                     {
                         h = Fnv1aMixInt(h, sim.SimOrbs.Count);
                         for (int oi = 0; oi < sim.SimOrbs.Count; oi++)
@@ -5920,6 +6491,32 @@ namespace AiTeammate
                     h = Fnv1aMixInt(h, sim.SimOstyHp);
                     h = Fnv1aMixInt(h, sim.SimForgeBonus);
                     h = Fnv1aMixInt(h, sim.SimFoolActive ? sim.SimArrowsReady : 0);
+                    h = Fnv1aMixInt(h, sim.SimActorTaintedAdded);
+                    h = Fnv1aMixInt(h, sim.SimQueenEnragedByAmalgam ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimQuietusAmount);
+                    h = Fnv1aMixInt(h, sim.SimQuietusUsed ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimTeamBlockGained);
+                    h = Fnv1aMixInt(h, sim.SimBeaconOfHopeActive ? 1 : 0);
+                    int allyBlkHashSum = 0;
+                    if (sim.HasSimAllyAddedBlock)
+                    {
+                        foreach (var abH in sim.SimAllyAddedBlock) allyBlkHashSum += Math.Max(0, abH.Value);
+                    }
+                    h = Fnv1aMixInt(h, allyBlkHashSum);
+                    h = Fnv1aMixInt(h, sim.SimAddedWitherCount);
+                    h = Fnv1aMixInt(h, sim.SimSurroundedFlipped ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimEncoreBudgetLeft);
+                    h = Fnv1aMixInt(h, sim.SimKiVerseLeft);
+                    h = Fnv1aMixInt(h, sim.SimSerratedArrowsDelta);
+                    h = Fnv1aMixInt(h, sim.SimExplosiveArrowsDelta);
+                    h = Fnv1aMixInt(h, sim.SimAllIsWellDelta);
+                    h = Fnv1aMixInt(h, sim.SimYahDelta);
+                    h = Fnv1aMixInt(h, sim.SimMotifDelta);
+                    h = Fnv1aMixInt(h, sim.SimMotifProccd ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimLostLuteDelta);
+                    h = Fnv1aMixInt(h, sim.SimLostLuteProccd ? 1 : 0);
+                    h = Fnv1aMixInt(h, sim.SimJoyInHand);
+                    h = Fnv1aMixInt(h, sim.SimSorrowInHand);
                 }
 
                 // Order-independent commutative hash of remaining hand cards (sum + xor)
@@ -5948,7 +6545,7 @@ namespace AiTeammate
                         {
                             var c = cards[i];
                             if (c == null || (node != null && node.Used != null && node.Used.Contains(c))) continue;
-                            if (sim != null && sim.SimDiscardedCards.Contains(c)) continue;
+                            if (sim != null && sim.HasSimDiscardedCards && sim.SimDiscardedCards.Contains(c)) continue;
                             ulong ch = SplitMix64(BuildSingleCardHash(c, p2));
                             handSum += ch;
                             handXor ^= ch;
@@ -5966,11 +6563,15 @@ namespace AiTeammate
                     {
                         var e = cs.Enemies[i];
                         if (e == null || !e.IsAlive) continue;
-                        int ed = sim.SimExtraDamage.ContainsKey(e) ? sim.SimExtraDamage[e] : 0;
-                        int dm = sim.SimDoomAdded.ContainsKey(e) ? sim.SimDoomAdded[e] : 0;
-                        int ps = sim.SimPoisonAdded.ContainsKey(e) ? sim.SimPoisonAdded[e] : 0;
-                        int vl = sim.SimAddedVulnerable.Contains(e) ? 1 : 0;
-                        int wk = sim.SimAddedWeak.Contains(e) ? 1 : 0;
+                        int ed = (sim.HasSimExtraDamage && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                        int dm = (sim.HasSimDoomAdded && sim.SimDoomAdded.ContainsKey(e)) ? sim.SimDoomAdded[e] : 0;
+                        int ps = (sim.HasSimPoisonAdded && sim.SimPoisonAdded.ContainsKey(e)) ? sim.SimPoisonAdded[e] : 0;
+                        int vl = (sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)) ? 1 : 0;
+                        int wk = (sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)) ? 1 : 0;
+                        int artSpent = sim.GetSimArtifactSpent(e);
+                        int impProg = 0;
+                        if (sim.HasSimImpaledHitProgress) sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
+                        int impAdded = (sim.HasSimAddedImpaled && sim.SimAddedImpaled.Contains(e)) ? 1 : 0;
                         h = Fnv1aMixInt(h, i);
                         h = Fnv1aMixInt(h, e.CurrentHp);
                         h = Fnv1aMixInt(h, e.Block);
@@ -5979,6 +6580,9 @@ namespace AiTeammate
                         h = Fnv1aMixInt(h, ps);
                         h = Fnv1aMixInt(h, vl);
                         h = Fnv1aMixInt(h, wk);
+                        h = Fnv1aMixInt(h, artSpent);
+                        h = Fnv1aMixInt(h, impProg);
+                        h = Fnv1aMixInt(h, impAdded);
                     }
                 }
                 return (long)h;
@@ -6013,7 +6617,17 @@ namespace AiTeammate
                   .Append(sim.SimAccuracyAmount).Append('|').Append(sim.SimAfterimageAmount).Append('|')
                   .Append(sim.SimPhantomBladesAmount).Append('|').Append(sim.SimSlyFreeCardsThisTurn).Append('|')
                   .Append(sim.SimOstyAlive ? 1 : 0).Append('|').Append(sim.SimOstyHp).Append('|')
-                  .Append(sim.SimForgeBonus).Append('|').Append(sim.SimFoolActive ? sim.SimArrowsReady : 0);
+                  .Append(sim.SimForgeBonus).Append('|').Append(sim.SimFoolActive ? sim.SimArrowsReady : 0)
+                  .Append('|').Append(sim.SimActorTaintedAdded).Append('|').Append(sim.SimQueenEnragedByAmalgam ? 1 : 0)
+                  .Append('|').Append(sim.SimQuietusAmount).Append('|').Append(sim.SimQuietusUsed ? 1 : 0)
+                  .Append('|').Append(sim.SimTeamBlockGained).Append('|').Append(sim.SimBeaconOfHopeActive ? 1 : 0)
+                  .Append('|').Append(sim.SimAddedWitherCount).Append('|').Append(sim.SimSurroundedFlipped ? 1 : 0)
+                  .Append('|').Append(sim.SimEncoreBudgetLeft).Append('|').Append(sim.SimKiVerseLeft)
+                  .Append('|').Append(sim.SimSerratedArrowsDelta).Append('|').Append(sim.SimExplosiveArrowsDelta)
+                  .Append('|').Append(sim.SimAllIsWellDelta).Append('|').Append(sim.SimYahDelta)
+                  .Append('|').Append(sim.SimMotifDelta).Append('|').Append(sim.SimMotifProccd ? 1 : 0)
+                  .Append('|').Append(sim.SimLostLuteDelta).Append('|').Append(sim.SimLostLuteProccd ? 1 : 0)
+                  .Append('|').Append(sim.SimJoyInHand).Append('|').Append(sim.SimSorrowInHand);
             }
             sb.Append("#H:");
             if (p2 != null && p2.PlayerCombatState != null && p2.PlayerCombatState.Hand != null && p2.PlayerCombatState.Hand.Cards != null)
@@ -6042,7 +6656,12 @@ namespace AiTeammate
                     int ps = sim.SimPoisonAdded.ContainsKey(e) ? sim.SimPoisonAdded[e] : 0;
                     int vl = sim.SimAddedVulnerable.Contains(e) ? 1 : 0;
                     int wk = sim.SimAddedWeak.Contains(e) ? 1 : 0;
-                    sb.Append(i).Append(':').Append(ed).Append(',').Append(dm).Append(',').Append(ps).Append(',').Append(vl).Append(',').Append(wk).Append(';');
+                    int artSpent = sim.GetSimArtifactSpent(e);
+                    int impProg = 0;
+                    sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
+                    int impAdded = sim.SimAddedImpaled.Contains(e) ? 1 : 0;
+                    sb.Append(i).Append(':').Append(ed).Append(',').Append(dm).Append(',').Append(ps).Append(',').Append(vl).Append(',').Append(wk)
+                      .Append(',').Append(artSpent).Append(',').Append(impProg).Append(',').Append(impAdded).Append(';');
                 }
             }
             return sb.ToString();
@@ -6056,13 +6675,13 @@ namespace AiTeammate
         {
             if (target == null || next == null || (!applyVuln && !applyWeak)) return;
             int artStacks = LearnedValueStore.GetArtifactStacks(target);
-            bool artAvailable = artStacks > 0 && !next.SimArtifactSpent.Contains(target);
+            int remArt = Math.Max(0, artStacks - next.GetSimArtifactSpent(target));
             if (applyVuln)
             {
-                if (artAvailable)
+                if (remArt > 0)
                 {
-                    next.SimArtifactSpent.Add(target);
-                    artAvailable = artStacks > 1;
+                    next.SpendSimArtifact(target, 1);
+                    remArt--;
                 }
                 else
                 {
@@ -6071,9 +6690,10 @@ namespace AiTeammate
             }
             if (applyWeak)
             {
-                if (artAvailable)
+                if (remArt > 0)
                 {
-                    next.SimArtifactSpent.Add(target);
+                    next.SpendSimArtifact(target, 1);
+                    remArt--;
                 }
                 else
                 {
@@ -6160,29 +6780,45 @@ namespace AiTeammate
                     var c = cards[i];
                     if (c == null) continue;
                     if (node != null && node.Used != null && node.Used.Contains(c)) continue;
-                    if (sim != null && sim.SimDiscardedCards.Contains(c)) continue;
-                    if (sim != null && sim.SimExhaustedCards.Contains(c)) continue;
+                    if (sim != null && sim.HasSimDiscardedCards && sim.SimDiscardedCards.Contains(c)) continue;
+                    if (sim != null && sim.HasSimExhaustedCards && sim.SimExhaustedCards.Contains(c)) continue;
                     remHand++;
                 }
             }
             sb.Append("S:").Append(selfHp).Append(',').Append(selfBlk).Append(',').Append(remEnergy).Append(',').Append(remHand);
+            if (sim != null)
+            {
+                sb.Append(',').Append(sim.SimAddedWitherCount)
+                  .Append(',').Append(sim.SimSurroundedFlipped ? 1 : 0)
+                  .Append(',').Append(sim.SimEncoreBudgetLeft)
+                  .Append(',').Append(sim.SimKiVerseLeft)
+                  .Append(',').Append(sim.SimSerratedArrowsDelta)
+                  .Append(',').Append(sim.SimExplosiveArrowsDelta)
+                  .Append(',').Append(sim.SimAllIsWellDelta)
+                  .Append(',').Append(sim.SimYahDelta);
+            }
             if (cs != null && cs.Enemies != null)
             {
                 for (int i = 0; i < cs.Enemies.Count; i++)
                 {
                     var e = cs.Enemies[i];
                     if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
-                    int addedBlk = (sim != null && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
+                    int addedBlk = (sim != null && sim.HasSimEnemyAddedBlock && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
                     int rawBlk = Math.Max(0, e.Block + addedBlk)
                         + (sim != null ? LearnedValueStore.GetSimSkittishBlock(e, sim) : 0);
-                    int dmg = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                    int dmg = (sim != null && sim.HasSimExtraDamage && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
                     int absBlk = Math.Min(rawBlk, dmg);
                     int remBlk = Math.Max(0, rawBlk - absBlk);
                     int remHp = Math.Max(0, e.CurrentHp - Math.Max(0, dmg - absBlk));
-                    int isVuln = (LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.SimAddedVulnerable.Contains(e))) ? 1 : 0;
-                    int isWeak = (LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.SimAddedWeak.Contains(e))) ? 1 : 0;
+                    bool activeDebuff = LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim);
+                    int isVuln = (activeDebuff && (LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)))) ? 1 : 0;
+                    int isWeak = (activeDebuff && (LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)))) ? 1 : 0;
+                    int artSpent = sim != null ? sim.GetSimArtifactSpent(e) : 0;
+                    int impProg = 0;
+                    if (sim != null && sim.HasSimImpaledHitProgress) sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
                     sb.Append("|E").Append(i).Append(':').Append(remHp).Append(',').Append(remBlk)
-                      .Append(',').Append(isVuln).Append(',').Append(isWeak);
+                      .Append(',').Append(isVuln).Append(',').Append(isWeak)
+                      .Append(',').Append(artSpent).Append(',').Append(impProg);
                 }
             }
             return sb.ToString();
@@ -6193,20 +6829,37 @@ namespace AiTeammate
             if (node == null || node.Sim == null) return 0.0;
             var sim = node.Sim;
             double score = 0.0;
-            score += sim.SimAddedVulnerable.Count * 14.0;
-            score += sim.SimAddedWeak.Count * 12.0;
-            score += sim.SimEnemyStunned.Count * 22.0;
-            foreach (var kv in sim.SimEnemyStrengthDelta)
+            if (cs != null && cs.Enemies != null && (sim.HasSimAddedVulnerable || sim.HasSimAddedWeak))
             {
-                if (kv.Value < 0) score += (-kv.Value) * 4.0;
+                for (int i = 0; i < cs.Enemies.Count; i++)
+                {
+                    Creature e = cs.Enemies[i];
+                    if (!LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim)) continue;
+                    if (sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)) score += 14.0;
+                    if (sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)) score += 12.0;
+                }
             }
-            foreach (var kv in sim.SimPoisonAdded)
+            if (sim.HasSimEnemyStunned) score += sim.SimEnemyStunned.Count * 22.0;
+            if (sim.HasSimEnemyStrengthDelta)
             {
-                if (kv.Value > 0) score += kv.Value * 1.2;
+                foreach (var kv in sim.SimEnemyStrengthDelta)
+                {
+                    if (kv.Value < 0) score += (-kv.Value) * 4.0;
+                }
             }
-            foreach (var kv in sim.SimDoomAdded)
+            if (sim.HasSimPoisonAdded)
             {
-                if (kv.Value > 0) score += kv.Value * 1.0;
+                foreach (var kv in sim.SimPoisonAdded)
+                {
+                    if (kv.Value > 0) score += kv.Value * 1.2;
+                }
+            }
+            if (sim.HasSimDoomAdded)
+            {
+                foreach (var kv in sim.SimDoomAdded)
+                {
+                    if (kv.Value > 0) score += kv.Value * 1.0;
+                }
             }
             return score;
         }
@@ -6506,9 +7159,12 @@ namespace AiTeammate
                                 if (ai == null) continue;
                                 int hits = Math.Max(1, ai.Repeats);
                                 bool baseHasWeak = existingWeak && e.CombatState != null;
-                                double baseNoSimWeak = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false);
+                                bool ignoreBack, forceBack;
+                                Act2HiveSemantics.ResolveSimBackAttackFlags(cs, actor, e, sim, out ignoreBack, out forceBack);
+                                double baseNoSimWeak = LearnedValueStore.ComputeEnemyAttackIntentDamageForActor(ai, actor, cs, e, false, true, ignoreBack, forceBack);
+                                int actorTaintedOut = sim != null ? Math.Max(0, sim.SimActorTaintedAdded) : 0;
                                 poweredIncoming += LearnedValueStore.ApplyCombatAttackIntentModifiers(
-                                    baseNoSimWeak, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak);
+                                    baseNoSimWeak, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk, actorIntangible, actorHardToKill, baseHasWeak, actorTaintedOut);
                             }
                         }
                     }
@@ -6600,8 +7256,13 @@ namespace AiTeammate
                 ComputeActorCombatOutcomeSummary(cs, p2, sim, out actorIncoming, out ignoredNet, out ignoredFatal, out ignoredDmg, out ignoredKills, out ignoredBlk);
                 effectiveBlockGain = ComputeEffectiveDefenseBlockCredit(actorIncoming, baseBlk, sim.SimActorBlock, false);
             }
+            int singleAllyBlkMetric = 0;
+            if (sim.SimAllyAddedBlock != null)
+            {
+                foreach (var abM in sim.SimAllyAddedBlock) singleAllyBlkMetric += Math.Max(0, abM.Value);
+            }
             return effectiveBlockGain * 1.5
-                + sim.SimTeamBlockGained * 2.0
+                + (sim.SimTeamBlockGained + singleAllyBlkMetric) * 2.0
                 + sim.SimAllySupportValue * 3.0
                 - sim.SimThornsSelfDamage * 2.0
                 - sim.SimSelfHpLossFromCards * 2.0;
@@ -7168,6 +7829,12 @@ namespace AiTeammate
                         rootSim.SimFreeCardStacks = LearnedValueStore.GetPowerAmountExact(p2.Creature, "FREE_CARD_POWER", "FreeCardPower");
                         rootSim.SimSignalBoostLeft = LearnedValueStore.GetPowerAmountExact(p2.Creature, "SIGNAL_BOOST_POWER", "SignalBoostPower");
                         rootSim.SimKiVerseLeft = LearnedValueStore.GetPowerAmountExact(p2.Creature, "KI_VERSE_POWER", "KiVersePower");
+                        var encPw = LearnedValueStore.FindPowerExact(p2.Creature, "EncorePower");
+                        if (encPw != null && encPw.Amount > 0)
+                        {
+                            int playsRem = (int)LearnedValueStore.ReadPowerDynamicDouble(encPw, "PlaysRemaining", encPw.Amount);
+                            rootSim.SimEncoreBudgetLeft = Math.Max(0, playsRem);
+                        }
                     }
                     rootSim.SimStars = LearnedValueStore.GetActorAvailableStars(p2, null);
                     rootSim.SimOstyAlive = LearnedValueStore.GetActorOstyAlive(p2, null);
@@ -7212,6 +7879,9 @@ namespace AiTeammate
                 BeamNode bestComplete = beam[0];
                 // #5.169: the bare "play nothing" node, kept for the potion survival exemption.
                 BeamNode rootNode = beam[0];
+                var prevBeamRootCache = LearnedValueStore.BeginBeamRootCache(cs, p2);
+                try
+                {
                 double bestCompleteTerminal = EvaluateTerminalBeamScore(cs, p2, startEnergy, bestComplete);
                 var allCandidateNodes = new List<BeamNode>();
                 var visitedStates = new Dictionary<long, double>();
@@ -7258,6 +7928,7 @@ namespace AiTeammate
                             double orderBonus = 0.0;
                             bool candIsAmp = IsVulnerableOrAmpAction(cand);
                             bool candHeavyAtk = false;
+                            double candDmg = 0.0;
                             if (cand.Action != null && cand.Action.Kind == "use_potion" && cand.PotionModel != null)
                             {
                                 s = LearnedValueStore.ScoreCombatPotionUse(cs, p2, cand.PotionModel, cand.PotionSlot, cand.TargetCreature, node.Sim);
@@ -7270,7 +7941,7 @@ namespace AiTeammate
                             {
                                 s = LearnedValueStore.ScoreCombatCardPlay(cs, p2, cand.CardModel, cand.TargetCreature, node.Sim);
                                 orderBonus = (depth == 0 ? GetCardOrderPriority(cand.CardModel) * 0.45 : 0.0);
-                                double candDmg = LearnedValueStore.EstimateCardEffectiveDamage(cand.CardModel, p2, cand.TargetCreature, 1, node.Sim, node.Energy);
+                                candDmg = LearnedValueStore.EstimateCardEffectiveDamage(cand.CardModel, p2, cand.TargetCreature, 1, node.Sim, node.Energy);
                                 candHeavyAtk = !candIsAmp && cand.CardModel != null && cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && candDmg >= 8.0;
                                 // #5.183 Task 2.3: explicit 717-card ordering gate. ScoreCombatCardPlay
                                 // already prices the card; this term only sharpens play order (enablers
@@ -7325,7 +7996,17 @@ namespace AiTeammate
                                     break;
                                 }
                             }
-                            orderBonus += EvaluateSequenceOrderAdjustment(candIsAmp, candHeavyAtk, targetAlreadyAmped, priorHeavyAtk, unusedAmpAvail);
+                            bool candKillsTargetWithoutAmp = false;
+                            if (!candIsAmp && cand.CardModel != null && cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack
+                                && cand.TargetCreature != null)
+                            {
+                                int tgtRemEff = GetSimRemainingDirectHp(cand.TargetCreature, node.Sim);
+                                if (tgtRemEff > 0 && (int)Math.Floor(candDmg + 1e-6) >= tgtRemEff)
+                                {
+                                    candKillsTargetWithoutAmp = true;
+                                }
+                            }
+                            orderBonus += EvaluateSequenceOrderAdjustment(candIsAmp, candHeavyAtk, targetAlreadyAmped, priorHeavyAtk, unusedAmpAvail && !candKillsTargetWithoutAmp);
 
                             // Directive #5.160 Defect sequencing rules: HelixDrill, FTL, Compact, Synchronize, SignalBoost, Barrage/Dualcast
                             if (cand.CardModel != null && cand.CardModel.Id != null)
@@ -7567,7 +8248,61 @@ namespace AiTeammate
                 List<double> xrayTopKScores = null;
                 bool traceCandidatesActive = !isReadOnlyPreview && BattleTraceRecorder.IsRecording;
                 bool xrayEnabled = !isReadOnlyPreview && FlowCoordinator.IsDecisionXrayLogEffective();
-                if (!anySurvivingSequence)
+                int decisionSeq = -1;
+                if (!isReadOnlyPreview && (traceCandidatesActive || HeadlessClimbRuntime.IsHeadlessActive))
+                {
+                    decisionSeq = NextDecisionSeqForTraceOrHeadless(cs, p2 != null ? p2.NetId : 0UL);
+                }
+
+                bool counterfactualForced = false;
+                if (!isReadOnlyPreview && HeadlessClimbRuntime.IsHeadlessActive)
+                {
+                    string forceRaw = null;
+                    try { forceRaw = System.Environment.GetEnvironmentVariable(EnvForceBranch); }
+                    catch { forceRaw = null; }
+                    if (!string.IsNullOrEmpty(forceRaw))
+                    {
+                        CounterfactualBranchSpec forceSpec;
+                        int curTurn = cs != null ? cs.RoundNumber : 0;
+                        ulong curActorId = p2 != null ? p2.NetId : 0UL;
+                        if (TryParseForceBranchSpec(forceRaw, out forceSpec)
+                            && forceSpec.Turn == curTurn
+                            && forceSpec.ActorNetId == curActorId
+                            && forceSpec.DecisionSeq == decisionSeq)
+                        {
+                            List<double> cfScores;
+                            int needK = Math.Max(12, forceSpec.CandRank + 1);
+                            var cfCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out cfScores, needK);
+                            BeamNode forcedNode;
+                            int forcedRank;
+                            if (TryMatchAndSelectCounterfactualBranch(
+                                true, forceRaw, curTurn, curActorId, decisionSeq, cfCands, out forcedNode, out forcedRank))
+                            {
+                                bestComplete = forcedNode;
+                                counterfactualForced = true;
+                                if (xrayEnabled || traceCandidatesActive)
+                                {
+                                    xrayTopKCands = cfCands;
+                                    xrayTopKScores = cfScores;
+                                }
+                                try
+                                {
+                                    BattleTraceRecorder.SafePrint(string.Format(
+                                        System.Globalization.CultureInfo.InvariantCulture,
+                                        "[AiTeammate][Counterfactual] forced branch turn={0} actor={1} rank={2} chosen_steps={3} seq={4}",
+                                        curTurn, curActorId, forcedRank, FormatBeamStepsForLog(cs, forcedNode), decisionSeq));
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (counterfactualForced)
+                {
+                    // Counterfactual branch override selected; skip LastStand and CrossAttn rerank.
+                }
+                else if (!anySurvivingSequence)
                 {
                     BeamNode lastStandBest = bestComplete;
                     double lastStandBestScore = EvaluateLastStandBeamScore(cs, p2, startEnergy, bestComplete);
@@ -7598,8 +8333,7 @@ namespace AiTeammate
                 }
                 else if (FlowCoordinator.IsHighPerformanceCombatAiEffective() && !potionSaveUsed5226)
                 {
-                    CombatCrossAttnReranker5_226.MaybeReload();
-                    if (CombatCrossAttnReranker5_226.IsLoaded)
+                    if (PairwiseReranker5_315.IsEnabled())
                     {
                         List<double> topKScores;
                         var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
@@ -7610,13 +8344,37 @@ namespace AiTeammate
                             {
                                 xrayTopKCands = topKCands;
                                 xrayTopKScores = topKScores;
-                                rerankedWinner = CombatCrossAttnReranker5_226.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
+                                rerankedWinner = PairwiseReranker5_315.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
                             }
                             else
                             {
-                                rerankedWinner = CombatCrossAttnReranker5_226.RerankTopK(cs, p2, topKCands, topKScores);
+                                rerankedWinner = PairwiseReranker5_315.RerankTopK(cs, p2, topKCands, topKScores);
                             }
                             if (rerankedWinner != null) bestComplete = rerankedWinner;
+                        }
+                    }
+                    else
+                    {
+                        CombatCrossAttnReranker5_226.MaybeReload();
+                        if (CombatCrossAttnReranker5_226.IsLoaded)
+                        {
+                            List<double> topKScores;
+                            var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
+                            if (topKCands.Count > 0)
+                            {
+                                BeamNode rerankedWinner;
+                                if (xrayEnabled || traceCandidatesActive)
+                                {
+                                    xrayTopKCands = topKCands;
+                                    xrayTopKScores = topKScores;
+                                    rerankedWinner = CombatCrossAttnReranker5_226.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
+                                }
+                                else
+                                {
+                                    rerankedWinner = CombatCrossAttnReranker5_226.RerankTopK(cs, p2, topKCands, topKScores);
+                                }
+                                if (rerankedWinner != null) bestComplete = rerankedWinner;
+                            }
                         }
                     }
                 }
@@ -7626,7 +8384,7 @@ namespace AiTeammate
                     try
                     {
                         EmitBeamCandidatesToTrace(cs, p2, startEnergy, nodesEvaluated, sw.ElapsedMilliseconds,
-                            bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode);
+                            bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode, decisionSeq);
                     }
                     catch (Exception exTrace)
                     {
@@ -7687,6 +8445,11 @@ namespace AiTeammate
                         ConsumedSteps = 0,
                         Snapshot = capturedSnap
                     };
+                }
+                }
+                finally
+                {
+                    LearnedValueStore.EndBeamRootCache(prevBeamRootCache);
                 }
                 }
                 catch (Exception ex)
@@ -7986,6 +8749,154 @@ namespace AiTeammate
             }
         }
 
+        public const string EnvForceBranch = "AITEAMMATE_FORCE_BRANCH";
+
+        public struct CounterfactualBranchSpec
+        {
+            public int Turn;
+            public ulong ActorNetId;
+            public int DecisionSeq;
+            public int CandRank;
+        }
+
+        private static readonly object _decisionSeqLock = new object();
+        private static CombatState _lastDecisionSeqCombatRef;
+        private static int _lastDecisionSeqRound = -1;
+        private static readonly Dictionary<ulong, int> _decisionSeqByActor = new Dictionary<ulong, int>();
+
+        public static void ResetDecisionSeqForTests()
+        {
+            lock (_decisionSeqLock)
+            {
+                _lastDecisionSeqCombatRef = null;
+                _lastDecisionSeqRound = -1;
+                _decisionSeqByActor.Clear();
+            }
+        }
+
+        internal static int NextDecisionSeqForTraceOrHeadless(CombatState cs, ulong actorNetId)
+        {
+            int round = cs != null ? cs.RoundNumber : 0;
+            lock (_decisionSeqLock)
+            {
+                if (!object.ReferenceEquals(_lastDecisionSeqCombatRef, cs) || _lastDecisionSeqRound != round)
+                {
+                    _lastDecisionSeqCombatRef = cs;
+                    _lastDecisionSeqRound = round;
+                    _decisionSeqByActor.Clear();
+                }
+                int seq = 0;
+                if (_decisionSeqByActor.TryGetValue(actorNetId, out seq))
+                {
+                    _decisionSeqByActor[actorNetId] = seq + 1;
+                    return seq;
+                }
+                _decisionSeqByActor[actorNetId] = 1;
+                return 0;
+            }
+        }
+
+        public static bool TryParseForceBranchSpec(string raw, out CounterfactualBranchSpec spec)
+        {
+            spec = default(CounterfactualBranchSpec);
+            if (string.IsNullOrEmpty(raw)) return false;
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0) return false;
+            string[] parts = trimmed.Split(':');
+            if (parts.Length != 3 && parts.Length != 4) return false;
+            var ic = System.Globalization.CultureInfo.InvariantCulture;
+            int turn;
+            ulong actorNetId;
+            int decisionSeq = 0;
+            int candRank;
+            if (!int.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Integer, ic, out turn) || turn < 1) return false;
+            if (!ulong.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Integer, ic, out actorNetId)) return false;
+            if (parts.Length == 4)
+            {
+                if (!int.TryParse(parts[2].Trim(), System.Globalization.NumberStyles.Integer, ic, out decisionSeq) || decisionSeq < 0) return false;
+                if (!int.TryParse(parts[3].Trim(), System.Globalization.NumberStyles.Integer, ic, out candRank) || candRank < 0) return false;
+            }
+            else
+            {
+                if (!int.TryParse(parts[2].Trim(), System.Globalization.NumberStyles.Integer, ic, out candRank) || candRank < 0) return false;
+            }
+            spec.Turn = turn;
+            spec.ActorNetId = actorNetId;
+            spec.DecisionSeq = decisionSeq;
+            spec.CandRank = candRank;
+            return true;
+        }
+
+        public static bool TryMatchAndSelectCounterfactualBranch(
+            bool isHeadlessActive,
+            string rawEnv,
+            int turn,
+            ulong actorNetId,
+            int decisionSeq,
+            IList<BeamNode> candidates,
+            out BeamNode forcedNode,
+            out int forcedRank)
+        {
+            forcedNode = null;
+            forcedRank = -1;
+            if (!isHeadlessActive) return false;
+            CounterfactualBranchSpec spec;
+            if (!TryParseForceBranchSpec(rawEnv, out spec)) return false;
+            if (spec.Turn != turn || spec.ActorNetId != actorNetId || spec.DecisionSeq != decisionSeq) return false;
+            if (candidates == null || spec.CandRank < 0 || spec.CandRank >= candidates.Count) return false;
+            BeamNode chosen = candidates[spec.CandRank];
+            if (chosen == null) return false;
+            forcedNode = chosen;
+            forcedRank = spec.CandRank;
+            return true;
+        }
+
+        private static string FormatStepTokenWithTarget(CombatState cs, NativePlannedAction st)
+        {
+            if (st == null || st.Action == null) return "";
+            int tgt = st.Action.Tgt;
+            if (tgt < 0 && st.TargetCreature != null && cs != null && cs.Enemies != null)
+            {
+                for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                {
+                    if (object.ReferenceEquals(cs.Enemies[ei], st.TargetCreature))
+                    {
+                        tgt = ei;
+                        break;
+                    }
+                }
+            }
+            string baseName;
+            if (st.Action.Kind == "use_potion")
+            {
+                string pid = (st.PotionModel != null && st.PotionModel.Id != null) ? st.PotionModel.Id.Entry : "POTION";
+                baseName = "POT:" + pid;
+            }
+            else
+            {
+                baseName = (st.CardModel != null && st.CardModel.Id != null) ? st.CardModel.Id.Entry : (st.Action.Card ?? "CARD");
+            }
+            if (tgt >= 0)
+            {
+                return baseName + "@" + tgt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return baseName;
+        }
+
+        private static string FormatBeamStepsForLog(CombatState cs, BeamNode node)
+        {
+            if (node == null || node.Steps == null || node.Steps.Count == 0) return "END_TURN";
+            var sb = new System.Text.StringBuilder(64);
+            for (int i = 0; i < node.Steps.Count; i++)
+            {
+                string tok = FormatStepTokenWithTarget(cs, node.Steps[i]);
+                if (string.IsNullOrEmpty(tok)) continue;
+                if (sb.Length > 0) sb.Append("->");
+                sb.Append(tok);
+            }
+            return sb.Length > 0 ? sb.ToString() : "END_TURN";
+        }
+
         private static void EmitBeamCandidatesToTrace(
             CombatState cs,
             Player actor,
@@ -7997,33 +8908,33 @@ namespace AiTeammate
             List<double> rerankScores,
             CombatCrossAttnReranker5_226.RerankTraceSummary rerankTrace,
             List<BeamNode> allCandidateNodes,
-            BeamNode rootNode)
+            BeamNode rootNode,
+            int decisionSeq)
         {
             if (cs == null || actor == null || !BattleTraceRecorder.IsRecording) return;
             List<BeamNode> cands = rerankCands;
             List<double> scores = rerankScores;
             if (cands == null || cands.Count == 0)
             {
-                cands = SelectTopKDiverseCandidates(cs, actor, startEnergy, allCandidateNodes, rootNode, out scores, 6);
+                cands = SelectTopKDiverseCandidates(cs, actor, startEnergy, allCandidateNodes, rootNode, out scores, 8);
             }
             if (cands == null || cands.Count == 0) return;
 
-            int cap = Math.Min(6, cands.Count);
+            int cap = Math.Min(8, cands.Count);
             var items = new List<BattleTraceRecorder.BeamCandidateTraceItem>(cap);
             bool nnueOn = CombatNnueEvaluator5_193.IsLoaded;
+
+            float[] ctxFeat = new float[PostSimCandidateFeatures5_313.CtxFeatureDim];
+            PostSimCandidateFeatures5_313.ExtractContextFeatures(cs, actor, ctxFeat);
 
             for (int i = 0; i < cap; i++)
             {
                 BeamNode cand = cands[i];
                 if (cand == null) continue;
-                double candInc, candNet, candDmg;
-                bool candFatal;
-                int candKills, candBlk;
-                ComputeActorCombatOutcomeSummary(cs, actor, cand.Sim,
-                    out candInc, out candNet, out candFatal, out candDmg, out candKills, out candBlk);
 
-                CombatCrossAttnReranker5_226.CoopTeamSnapshot coopSnap;
-                CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, cand.Sim, false, out coopSnap);
+                float[] candFeat = new float[PostSimCandidateFeatures5_313.CandFeatureDim];
+                PostSimCandidateFeatures5_313.PostSimCandidateSummary psSummary;
+                PostSimCandidateFeatures5_313.ExtractCandidateFeatures(cs, actor, cand, candFeat, out psSummary);
 
                 double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : EvaluateTerminalBeamScore(cs, actor, startEnergy, cand);
                 double nnueRaw = 0.0;
@@ -8032,8 +8943,9 @@ namespace AiTeammate
                 {
                     int selfLoss = (cand.Sim != null) ? cand.Sim.SimSelfHpLossFromCards : 0;
                     CombatNnueEvaluator5_193.TryComputeXrayBreakdown(
-                        cs, actor, cand.Sim, cand.Energy, candNet + selfLoss, candInc + selfLoss,
-                        false, candKills > 0, preTotalScore, out nnueRaw, out nnueW);
+                        cs, actor, cand.Sim, cand.Energy,
+                        psSummary.SelfNetLoss + selfLoss, psSummary.RemainingIncomingRaw + selfLoss,
+                        psSummary.BoardCleared, psSummary.Kills > 0, preTotalScore, out nnueRaw, out nnueW);
                 }
                 double rerankRes = 0.0;
                 double finalScore = preTotalScore;
@@ -8047,31 +8959,25 @@ namespace AiTeammate
                 {
                     Rank = i,
                     BaseScore = preTotalScore - nnueW,
+                    PreTotalScore = preTotalScore,
+                    HasPreTotalScore = true,
                     NnueRes = nnueW,
                     RerankRes = rerankRes,
                     FinalScore = finalScore,
-                    SelfNetLoss = candNet,
-                    AllyMaxNetLoss = coopSnap.AllyMaxNetIncoming,
-                    EnemyDmgTotal = candDmg,
-                    Kills = candKills
+                    SelfNetLoss = psSummary.SelfNetLoss,
+                    AllyMaxNetLoss = psSummary.CoopSnap.AllyMaxNetIncoming,
+                    EnemyDmgTotal = psSummary.EnemyDmgTotal,
+                    Kills = psSummary.Kills,
+                    CandFeatures = candFeat
                 };
                 if (cand.Steps != null && cand.Steps.Count > 0)
                 {
                     for (int si = 0; si < cand.Steps.Count; si++)
                     {
-                        var st = cand.Steps[si];
-                        if (st == null || st.Action == null) continue;
-                        if (st.Action.Kind == "use_potion")
-                        {
-                            string pid = (st.PotionModel != null && st.PotionModel.Id != null) ? st.PotionModel.Id.Entry : "POTION";
-                            item.Steps.Add("POT:" + pid);
-                        }
-                        else
-                        {
-                            string cid = (st.CardModel != null && st.CardModel.Id != null) ? st.CardModel.Id.Entry : (st.Action.Card ?? "CARD");
-                            item.Steps.Add(cid);
-                        }
+                        string tok = FormatStepTokenWithTarget(cs, cand.Steps[si]);
+                        if (!string.IsNullOrEmpty(tok)) item.Steps.Add(tok);
                     }
+                    if (item.Steps.Count == 0) item.Steps.Add("END_TURN");
                 }
                 else
                 {
@@ -8107,9 +9013,11 @@ namespace AiTeammate
             string actorChar = (actor.Character != null && actor.Character.Id != null)
                 ? (actor.Character.Id.Entry ?? actor.Character.Id.ToString())
                 : "UNKNOWN";
+            bool isRerankFlipped = (rerankTrace != null && rerankTrace.WinnerBeforeRank > 0);
 
             BattleTraceRecorder.RecordBeamCandidates(
-                cs.RoundNumber, actor.NetId, actorChar, chosenRank, margin, nodesEvaluated, elapsedMs, items);
+                cs.RoundNumber, actor.NetId, actorChar, chosenRank, margin, nodesEvaluated, elapsedMs, items,
+                decisionSeq, isRerankFlipped, ctxFeat, PostSimCandidateFeatures5_313.FeatureSchemaVersion);
         }
 
         private static void EmitDecisionXrayLog(
@@ -8140,7 +9048,7 @@ namespace AiTeammate
             int baseBlk = Math.Max(0, actor.Creature.Block);
             bool hiPerf = FlowCoordinator.IsHighPerformanceCombatAiEffective();
             bool nnueOn = CombatNnueEvaluator5_193.IsLoaded;
-            bool rerankOn = rerankTrace != null && CombatCrossAttnReranker5_226.IsLoaded;
+            bool rerankOn = rerankTrace != null && (CombatCrossAttnReranker5_226.IsLoaded || PairwiseReranker5_315.IsLoaded);
             string modeStr = TurnCoordinator.UseNativeCombatEngine ? "Native" : "Fallback";
 
             BattleTraceRecorder.SafePrint(string.Format(

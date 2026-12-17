@@ -249,6 +249,9 @@ namespace AiTeammate
 
         // Current EventOption metadata.
         public string TextKey = "";
+        public string OptionTitle = "";
+        public string OptionDescription = "";
+        public bool IsThirdPartyModEvent;
         public string RelicId = "";
         public double RelicScore;
         public bool RelicHarmful;

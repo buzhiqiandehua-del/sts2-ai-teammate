@@ -775,6 +775,7 @@ namespace AiTeammate
                 AppendSummaryLine(line);
             }
             Log("[AiTeammate][Headless] run_end " + line);
+            PairwiseReranker5_315.LogHeadlessRunSummaryIfEnabled();
 
             bool wantQuit = string.Equals(result, ResultFloorCap, StringComparison.Ordinal)
                 || ShouldQuitAfterRun(_completedRuns, MaxRuns);

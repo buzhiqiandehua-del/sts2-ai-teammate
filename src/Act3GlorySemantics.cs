@@ -746,11 +746,13 @@ namespace AiTeammate
             return remainingHp <= 25 ? 10.0 : -6.0;
         }
 
-        /// <summary>FrogKnight PlatingPower (15): multi-hit attacks strip it for free value.</summary>
+        /// <summary>
+        /// sts2.dll PlatingPower decays by Players.Count at side turn start (not on hit),
+        /// so multi-hit attacks do NOT strip Plating.
+        /// </summary>
         public static double PlatingStripBonus(int hits, int plating)
         {
-            if (plating <= 0 || hits <= 1) return 0.0;
-            return Math.Min(20.0, Math.Min(hits, plating) * PlatingStripBonusPerHit);
+            return 0.0;
         }
 
         /// <summary>SlimedBerserker VomitIchor floods the deck with 10 Slimed: race it down.</summary>
@@ -952,10 +954,7 @@ namespace AiTeammate
                     adj += GloryMechanics.SoarBurstPenalty(true, perHit, hits, cost);
                 }
 
-                // ---- 2.2(9) FrogKnight PlatingPower: multi-hit strips it for free ----
-                int plating = SafePower(target, "PLATING_POWER", "PlatingPower");
-                if (plating > 0 && isAttack && effDamage > 0.0)
-                    adj += GloryMechanics.PlatingStripBonus(hits, plating);
+                // ---- 2.2(9) FrogKnight PlatingPower: decays by Players.Count per turn, not by hits ----
 
                 // ---- 2.2(9) DevotedSculptor RitualPower: DPS race ----
                 int ritual = SafePower(target, "RITUAL_POWER", "RitualPower");

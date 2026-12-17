@@ -216,6 +216,7 @@ namespace AiTeammate
             {
                 try
                 {
+                    c.IsThirdPartyModEvent = ModTextSemanticScorer.IsThirdPartyModEntity(ev);
                     c.IsSharedEvent = ToBool(Get(ev, "IsShared"), false);
                     object vars = Get(ev, "DynamicVars");
                     IEnumerable keys = Get(vars, "Keys") as IEnumerable;
@@ -321,6 +322,17 @@ namespace AiTeammate
         {
             if (c == null || opt == null) return;
             try { c.TextKey = opt.TextKey ?? ""; } catch { }
+            try
+            {
+                string optTitle;
+                string optDesc;
+                if (ModTextSemanticScorer.TryExtractLocalizedText(opt, out optTitle, out optDesc))
+                {
+                    c.OptionTitle = optTitle ?? "";
+                    c.OptionDescription = optDesc ?? "";
+                }
+            }
+            catch { }
             try { c.IsLocked = opt.IsLocked; } catch { }
             try { c.IsProceed = opt.IsProceed; } catch { }
             try

@@ -47,7 +47,16 @@ namespace AiTeammate
                 || normToken == "SERRATED_ARROWS" || normToken == "STRETCH"
                 || normToken == "TAKE_AIM" || normToken == "AIM"
                 || normToken == "OPTIMISM" || normToken == "RECALL"
-                || normToken == "TWIN_SHOT" || normToken == "GROWTH";
+                || normToken == "TWIN_SHOT" || normToken == "GROWTH"
+                || normToken == "YOGA" || normToken == "ENRAPTURE"
+                || normToken == "LOCKED_IN" || normToken == "BLOT_OUT_THE_SKY"
+                || normToken == "WHISTLING_ARROWS" || normToken == "FLORESCENCE"
+                || normToken == "ENCORE" || normToken == "KI_VERSE"
+                || normToken == "ALL_IS_WELL" || normToken == "MOTIF"
+                || normToken == "TUNE" || normToken == "HIDDEN_ROOTS"
+                || normToken == "ECSTASY" || normToken == "SIMPLETON"
+                || normToken == "MYTHIC_FORM" || normToken == "ENNUI"
+                || normToken == "QUIETUS" || normToken == "DISLIKE_YOU";
         }
 
         /// <summary>
@@ -100,7 +109,7 @@ namespace AiTeammate
         /// <summary>
         /// sts2.dll IL:
         /// - WahHammer.ModifyDamageMultiplicative: 2x when target HasPower&lt;ImpaledPower&gt;()
-        /// - TrackingPower.ModifyDamageMultiplicative: (1 + Amount/100) when target HasPower&lt;ImpaledPower&gt;()
+        /// (TrackingPower checks WeakPower and is already folded in BattleTraceRecorder.)
         /// </summary>
         public static double GetFoolCardDamageMultiplier(Creature actorCreature, Creature target, CardModel card, LearnedValueStore.SimCombatOverlay sim)
         {
@@ -111,11 +120,6 @@ namespace AiTeammate
             if (u == "WAH_HAMMER" && impaled)
             {
                 mult *= 2.0;
-            }
-            if (actorCreature != null && impaled)
-            {
-                int track = LearnedValueStore.GetPowerAmountExact(actorCreature, "TRACKING_POWER", "TrackingPower");
-                if (track > 0) mult *= (1.0 + track / 100.0);
             }
             return mult;
         }
@@ -142,7 +146,8 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// sts2.dll IL: CoveringFirePower.AfterArrowShot grants Amount Block to every alive teammate.
+        /// sts2.dll IL: CoveringFirePower.AfterArrowShot grants Amount Block to each alive teammate
+        /// (excluding owner). Returns the per-teammate block amount for SimTeamBlockGained.
         /// </summary>
         public static int EstimateCoveringFireTeamBlock(Creature actorCreature, bool isArcheryShot, LearnedValueStore.SimCombatOverlay sim, int aliveTeammates)
         {
@@ -150,7 +155,7 @@ namespace AiTeammate
             int baseCf = actorCreature != null ? LearnedValueStore.GetPowerAmountExact(actorCreature, "COVERING_FIRE_POWER", "CoveringFirePower") : 0;
             int simCf = sim != null ? sim.SimCoveringFireDelta : 0;
             int total = baseCf + simCf;
-            return total > 0 ? total * aliveTeammates : 0;
+            return total > 0 ? total : 0;
         }
 
         public static int EstimateHarmonicShieldBlock(CardModel card, int wahCount, int choCount, int kiCount)
@@ -190,6 +195,50 @@ namespace AiTeammate
         }
 
         /// <summary>
+        /// Evaluates Yoga (AllAllies Stretch) and Enrapture (AnyAlly Stretch + Vigor) teammate synergy.
+        /// Stretch amplifies each teammate's next Block skill; Vigor adds flat attack damage if mate can still act.
+        /// </summary>
+        public static double EstimateAllyStretchSynergyValue(
+            CombatState cs,
+            Player actor,
+            Creature targetAlly,
+            int stretchGain,
+            bool allAllies,
+            int vigorGain)
+        {
+            if (cs == null || cs.Players == null || (stretchGain <= 0 && vigorGain <= 0)) return 0.0;
+            double total = 0.0;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player pl = cs.Players[i];
+                if (pl == null || object.ReferenceEquals(pl, actor) || pl.Creature == null) continue;
+                if (!pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                if (!allAllies && targetAlly != null && !object.ReferenceEquals(pl.Creature, targetAlly)) continue;
+
+                bool canAct = !LearnedValueStore.IsMateReadyToEndTurn(pl);
+                int handBlockSkills = 0;
+                try
+                {
+                    if (pl.PlayerCombatState != null && pl.PlayerCombatState.Hand != null && pl.PlayerCombatState.Hand.Cards != null)
+                    {
+                        var h = pl.PlayerCombatState.Hand.Cards;
+                        for (int hi = 0; hi < h.Count; hi++)
+                        {
+                            CardModel hc = h[hi];
+                            if (hc != null && hc.Type == CardType.Skill && hc.GainsBlock) handBlockSkills++;
+                        }
+                    }
+                }
+                catch { }
+                double mateFactor = canAct ? (handBlockSkills > 0 ? 1.0 : 0.75) : 0.35;
+                if (stretchGain > 0) total += stretchGain * 2.8 * mateFactor;
+                if (vigorGain > 0) total += vigorGain * (canAct ? 2.4 : 0.5);
+                if (!allAllies) break;
+            }
+            return total;
+        }
+
+        /// <summary>
         /// sts2.dll IL: SongPathPower (first Cho -> +Block), ViolentChordPower (first Wah -> +AoE),
         /// LullabyPower (first time Cho+Wah+Ki all played -> +Block).
         /// </summary>
@@ -200,21 +249,40 @@ namespace AiTeammate
             out int blockGain,
             out int aoeDmg)
         {
+            EstimateMelodyPowerBonuses(
+                actorCreature,
+                noteKind == FoolNoteKind.Wah,
+                noteKind == FoolNoteKind.Cho,
+                noteKind == FoolNoteKind.Ki,
+                sim,
+                out blockGain,
+                out aoeDmg);
+        }
+
+        public static void EstimateMelodyPowerBonuses(
+            Creature actorCreature,
+            bool hasWah,
+            bool hasCho,
+            bool hasKi,
+            LearnedValueStore.SimCombatOverlay sim,
+            out int blockGain,
+            out int aoeDmg)
+        {
             blockGain = 0;
             aoeDmg = 0;
-            if (noteKind == FoolNoteKind.None) return;
+            if (!hasWah && !hasCho && !hasKi) return;
 
             int wah = sim != null ? sim.SimPlayedWahThisTurn : 0;
             int cho = sim != null ? sim.SimPlayedChoThisTurn : 0;
             int ki = sim != null ? sim.SimPlayedKiThisTurn : 0;
 
-            if (noteKind == FoolNoteKind.Cho && cho == 0)
+            if (hasCho && cho == 0)
             {
                 int sp = (actorCreature != null ? LearnedValueStore.GetPowerAmountExact(actorCreature, "SONG_PATH_POWER", "SongPathPower") : 0)
                     + (sim != null ? sim.SimSongPathDelta : 0);
                 if (sp > 0) blockGain += sp;
             }
-            if (noteKind == FoolNoteKind.Wah && wah == 0)
+            if (hasWah && wah == 0)
             {
                 int vc = (actorCreature != null ? LearnedValueStore.GetPowerAmountExact(actorCreature, "VIOLENT_CHORD_POWER", "ViolentChordPower") : 0)
                     + (sim != null ? sim.SimViolentChordDelta : 0);
@@ -223,9 +291,9 @@ namespace AiTeammate
             bool proccd = sim != null && sim.SimLullabyProccd;
             if (!proccd)
             {
-                int nW = wah + (noteKind == FoolNoteKind.Wah ? 1 : 0);
-                int nC = cho + (noteKind == FoolNoteKind.Cho ? 1 : 0);
-                int nK = ki + (noteKind == FoolNoteKind.Ki ? 1 : 0);
+                int nW = wah + (hasWah ? 1 : 0);
+                int nC = cho + (hasCho ? 1 : 0);
+                int nK = ki + (hasKi ? 1 : 0);
                 if (nW > 0 && nC > 0 && nK > 0)
                 {
                     int lul = (actorCreature != null ? LearnedValueStore.GetPowerAmountExact(actorCreature, "LULLABY_POWER", "LullabyPower") : 0)

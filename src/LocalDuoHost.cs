@@ -1011,6 +1011,7 @@ namespace AiTeammate
 
         private static void CheckEndTurnPhaseOneWatchdog()
         {
+            if (HeadlessClimbRuntime.IsHeadlessActive) return;
             TurnCoordinator.WatchdogCheckPotionInFlight();
             if ((!IsLocalDuoHostActive || _activeHost == null || !_activeHost.IsConnected) && !HybridRoomRoster.HasHybridRealMultiplayerBots()) return;
             if (!IsGodotNativeLoaded()) return;
@@ -1453,7 +1454,7 @@ namespace AiTeammate
                 {
                     try { _activeService.Update(); } catch { }
                 }
-                CheckEndTurnPhaseOneWatchdog();
+                if (!HeadlessClimbRuntime.IsHeadlessActive) CheckEndTurnPhaseOneWatchdog();
                 if (!HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active)
                 {
                     ModCompatModalAndVoteGuard.TickObserveUi(nowSec);
@@ -1806,8 +1807,29 @@ namespace AiTeammate
         }
         private static readonly System.Random _duoRng = new System.Random();
 
+        public static bool ShouldBypassCombatActionDelay(bool isHeadlessActive, bool combatInProgress, bool combatOverOrEnding)
+        {
+            return isHeadlessActive && combatInProgress && !combatOverOrEnding;
+        }
+
+        private static bool IsHeadlessCombatInProgress()
+        {
+            if (!HeadlessClimbRuntime.IsHeadlessActive) return false;
+            try
+            {
+                CombatManager cm = CombatManager.Instance;
+                if (cm == null) return false;
+                return ShouldBypassCombatActionDelay(true, cm.IsInProgress, cm.IsOverOrEnding);
+            }
+            catch { return false; }
+        }
+
         private static double ActionDelay(double normalSeconds)
         {
+            if (IsHeadlessCombatInProgress())
+            {
+                return 0.0;
+            }
             bool fast = System.Environment.GetEnvironmentVariable("AITEAMMATE_FAST_CLIMB") == "1";
             if (fast)
             {
@@ -2179,7 +2201,7 @@ namespace AiTeammate
                     System.Environment.GetEnvironmentVariable("AITEAMMATE_FAST_CLIMB") == "1";
                 if (isClimbMode) ApplyClimbTimeScaleIfNeeded();
                 double now = Time.GetTicksMsec() / 1000.0;
-                if (now < _autoTestNextActionAt) return;
+                if (!IsHeadlessCombatInProgress() && now < _autoTestNextActionAt) return;
 
                 // Wait until MainMenu is loaded
                 NGame game = NGame.Instance;
@@ -2730,9 +2752,25 @@ namespace AiTeammate
         private static readonly Dictionary<ulong, EndTurnRepeatGuard> _p2EndTurnGuardByBot = new Dictionary<ulong, EndTurnRepeatGuard>();
         private static readonly Dictionary<ulong, double> _p2EndTurnBackoffUntilByBot = new Dictionary<ulong, double>();
         private static readonly Dictionary<ulong, double> _p2EndTurnBackoffReportedAtByBot = new Dictionary<ulong, double>();
+        private static readonly Dictionary<ulong, int> _headlessEndTurnBackoffFramesByBot = new Dictionary<ulong, int>();
         private const int EndTurnRepeatBackoffLimit = 3;
         private const double EndTurnRepeatBackoffSeconds = 5.0;
         private static int _p2BlockedCardLoggedRound = -1;
+
+        public static bool TryConsumeHeadlessEndTurnBackoffFrame(ulong netId)
+        {
+            lock (P2EndTurnBackoffLock)
+            {
+                int rem;
+                if (_headlessEndTurnBackoffFramesByBot.TryGetValue(netId, out rem) && rem > 0)
+                {
+                    if (rem <= 1) _headlessEndTurnBackoffFramesByBot.Remove(netId);
+                    else _headlessEndTurnBackoffFramesByBot[netId] = rem - 1;
+                    return true;
+                }
+                return false;
+            }
+        }
 
         private static EndTurnRepeatGuard GetP2EndTurnGuard(ulong netId)
         {
@@ -5292,12 +5330,14 @@ namespace AiTeammate
                     _p2EndTurnGuardByBot.Clear();
                     _p2EndTurnBackoffUntilByBot.Clear();
                     _p2EndTurnBackoffReportedAtByBot.Clear();
+                    _headlessEndTurnBackoffFramesByBot.Clear();
                     return;
                 }
                 EndTurnRepeatGuard guard;
                 if (_p2EndTurnGuardByBot.TryGetValue(netId, out guard)) guard.Reset();
                 _p2EndTurnBackoffUntilByBot.Remove(netId);
                 _p2EndTurnBackoffReportedAtByBot.Remove(netId);
+                _headlessEndTurnBackoffFramesByBot.Remove(netId);
             }
         }
 
@@ -5696,7 +5736,10 @@ namespace AiTeammate
                     if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2.NetId; }
                     var action = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(nextPlay.CardModel, nextPlay.TargetCreature);
                     RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(action);
-                    NativeTacticalRlEngine.MarkStepExecuted("P2");
+                    string stepActorTag = (HeadlessClimbRuntime.IsHeadlessActive && p2 != null && p2.NetId >= 2UL)
+                        ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", p2.NetId)
+                        : "P2";
+                    NativeTacticalRlEngine.MarkStepExecuted(stepActorTag);
                 }
                 catch (Exception exPlay)
                 {
@@ -6897,6 +6940,16 @@ namespace AiTeammate
                 // rejected actions in one minute, which also starved the room/map progression path
                 // because TickP2NativeCombat returns true and short-circuits TickDualAiAutoClimb.
                 botEndTurnGuard.ClearCount();
+                if (HeadlessClimbRuntime.IsHeadlessActive)
+                {
+                    lock (P2EndTurnBackoffLock)
+                    {
+                        _headlessEndTurnBackoffFramesByBot[p2.NetId] = EndTurnRepeatBackoffLimit;
+                    }
+                    LogInfo(string.Format("[AiTeammate][LocalDuo] headless-endturn-repeat-backoff turn={0} owner=P{1} repeats={2} frames={3}",
+                        endTurnNumber, p2.NetId, EndTurnRepeatBackoffLimit, EndTurnRepeatBackoffLimit));
+                    return false;
+                }
                 bool shouldLogBackoff = false;
                 lock (P2EndTurnBackoffLock)
                 {
@@ -7286,10 +7339,22 @@ namespace AiTeammate
             return false;
         }
 
+        public static bool CanAdvanceHeadlessCombatSlot(bool isPlayPhase, bool queueIsEmpty, bool executorIsRunning, int overlayScreenCount)
+        {
+            return isPlayPhase && queueIsEmpty && !executorIsRunning && overlayScreenCount <= 0;
+        }
+
         private static bool ExecuteHeadlessBotCombatStep(double now, CombatManager cm, CombatState cs, Player bot)
         {
             if (cs == null || bot == null || bot.Creature == null || !bot.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(bot)) return false;
-            if (now < GetP2EndTurnBackoffUntil(bot.NetId)) return false;
+            if (HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                if (TryConsumeHeadlessEndTurnBackoffFrame(bot.NetId)) return false;
+            }
+            else if (now < GetP2EndTurnBackoffUntil(bot.NetId))
+            {
+                return false;
+            }
 
             UpdateP2BlockedCardTracking(cs, bot);
             RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
@@ -7348,6 +7413,8 @@ namespace AiTeammate
             }
 
             if (!RunManager.Instance.ActionQueueSet.IsEmpty) return false;
+            var actionExecutor = RunManager.Instance.ActionExecutor;
+            if (actionExecutor != null && actionExecutor.IsRunning) return false;
 
             var stack = MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance;
             if (stack != null && GodotObject.IsInstanceValid(stack) && stack.ScreenCount > 0) return false;
@@ -7406,9 +7473,35 @@ namespace AiTeammate
 
             if (_headlessLastSlotRound != cs.RoundNumber || _headlessLastSlotGen != curCombatGen || _headlessLastSlotNetId != nextSlotId)
             {
+                ulong prevSlotId = _headlessLastSlotNetId;
+                int prevSlotRound = _headlessLastSlotRound;
+                int prevSlotGen = _headlessLastSlotGen;
                 _headlessLastSlotRound = cs.RoundNumber;
                 _headlessLastSlotGen = curCombatGen;
                 _headlessLastSlotNetId = nextSlotId;
+
+                // Flush previous slot's pending potion outcome (if any) before resetting shared transient tracking.
+                if (prevSlotRound == cs.RoundNumber && prevSlotGen == curCombatGen && prevSlotId != 0UL)
+                {
+                    RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+                    string prevSlotTag = (prevSlotId == 1UL)
+                        ? "P1"
+                        : string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", prevSlotId);
+                    NativeTacticalRlEngine.ClearPlanCachesForSlotSwitch(prevSlotTag);
+                }
+                else
+                {
+                    NativeTacticalRlEngine.ClearPlanCachesForSlotSwitch(null);
+                }
+                _lastDispatchedPotionBotId = 0UL;
+                _lastDispatchedPotion = null;
+                _lastDispatchedPotionRound = -1;
+                _p2LastPlayedCardInstance = null;
+                _p2LastPlayedCardRound = -1;
+                _p2LastPlayedCardTicks = 0;
+                _p2LastPotionRound = -1;
+                _p2LastPotionTicks = 0;
+                InvalidateBotCombatPlans("headless-slot-switch");
                 LogInfo(string.Format("[AiTeammate][Coord] headless-slot-pick round={0} owner=P{1}", cs.RoundNumber, nextSlotId));
             }
 
@@ -9459,6 +9552,13 @@ namespace AiTeammate
                     {
                         probe.SemanticCtx = EventRuntimeExtractor.FromLive(liveP1, liveRs, localEv, eo);
                         if (probe.WillKill) probe.SemanticCtx.WillKillPlayer = true;
+                        if (probe.SemanticCtx != null
+                            && string.IsNullOrEmpty(probe.SemanticCtx.OptionTitle)
+                            && string.IsNullOrEmpty(probe.SemanticCtx.OptionDescription)
+                            && !string.IsNullOrEmpty(probe.Text))
+                        {
+                            probe.SemanticCtx.OptionDescription = probe.Text;
+                        }
                     }
                 }
                 catch { }
@@ -9491,7 +9591,11 @@ namespace AiTeammate
             int chosenIdx = -1;
             MacroDecisionResult adAncientRes = null;
             bool isAncientEv = localEv != null && (localEv is AncientEventModel || localEv.GetType().Name.Contains("Ancient"));
-            if (AlphaDefectMacroEngine.IsActiveForPlayer(liveP1) && localEv != null && localEv.CurrentOptions != null
+            bool bypassP1ToSafeModFallback = localEv != null
+                && !isAncientEv
+                && ModTextSemanticScorer.IsThirdPartyModEntity(localEv)
+                && FlowCoordinator.UnknownModEventSafeFallback;
+            if (!bypassP1ToSafeModFallback && AlphaDefectMacroEngine.IsActiveForPlayer(liveP1) && localEv != null && localEv.CurrentOptions != null
                 && (isAncientEv || AlphaDefectSessionManager.IsEventCanaryEnabled()))
             {
                 try
@@ -14047,6 +14151,77 @@ namespace AiTeammate
             public bool HasExactNetResult;
             public int PrecomputedToken;
             public string ExpectedSource;
+            public int CombatGen;
+            public int RoundNumber;
+        }
+
+        private static void CaptureHeadlessChoiceScope(out int combatGen, out int roundNumber)
+        {
+            combatGen = 0;
+            roundNumber = -1;
+            try { combatGen = ReloadGenerationWatchdog5_262.CombatGen; } catch { }
+            try
+            {
+                CombatManager cm = CombatManager.Instance;
+                if (cm != null && cm.IsInProgress && !cm.IsOverOrEnding)
+                {
+                    CombatState cs = cm.DebugOnlyGetState();
+                    if (cs != null) roundNumber = cs.RoundNumber;
+                }
+            }
+            catch { }
+        }
+
+        public static bool IsHeadlessPendingChoiceValid(
+            bool isHeadlessActive,
+            long nowMsec,
+            long registeredAtMsec,
+            int maxAgeMsec,
+            int entryCombatGen,
+            int entryRoundNumber,
+            bool isCombatCardChoice,
+            int currentCombatGen,
+            int currentRoundNumber)
+        {
+            if (!isHeadlessActive)
+            {
+                return (nowMsec - registeredAtMsec) <= maxAgeMsec;
+            }
+            if (entryCombatGen != currentCombatGen)
+            {
+                return false;
+            }
+            if (isCombatCardChoice)
+            {
+                if (currentRoundNumber < 0) return false;
+                if (entryRoundNumber >= 0 && entryRoundNumber != currentRoundNumber) return false;
+            }
+            else if (entryRoundNumber >= 0 && currentRoundNumber >= 0 && entryRoundNumber != currentRoundNumber)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool HasValidNonCombatPendingChoiceForOwner(ulong ownerNetId, int curCombatGen, int curRound)
+        {
+            lock (_p2PendingChoiceLock)
+            {
+                for (int i = 0; i < _p2PendingChoices.Count; i++)
+                {
+                    P2PendingChoice c = _p2PendingChoices[i];
+                    if (c == null) continue;
+                    if (ownerNetId != 0UL && c.OwnerNetId != 0UL && c.OwnerNetId != ownerNetId) continue;
+                    bool isCombatCard = c.UseCardResult ||
+                        (c.HasExactNetResult && c.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                    if (isCombatCard) continue;
+                    if (IsHeadlessPendingChoiceValid(true, 0L, c.RegisteredAtMsec, P2PendingChoiceMaxAgeMsec, c.CombatGen, c.RoundNumber, false, curCombatGen, curRound))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         // #5.213: a List (not a FIFO Queue) lets the resolver pick the entry that actually
@@ -14080,6 +14255,8 @@ namespace AiTeammate
                 lock (_p2PendingChoiceLock)
                 {
                     if (_p2PendingChoices.Count >= 32) _p2PendingChoices.RemoveAt(0);
+                    int scopeGen, scopeRound;
+                    CaptureHeadlessChoiceScope(out scopeGen, out scopeRound);
                     var e = new P2PendingChoice();
                     e.Index = 0;
                     e.CardId = cardSummary ?? "exact-net-result";
@@ -14092,6 +14269,8 @@ namespace AiTeammate
                     e.ExactNetResult = netRes;
                     e.HasExactNetResult = true;
                     e.PrecomputedToken = token;
+                    e.CombatGen = scopeGen;
+                    e.RoundNumber = scopeRound;
                     _p2PendingChoices.Add(e);
                 }
                 return token;
@@ -14172,13 +14351,17 @@ namespace AiTeammate
                 lock (_p2PendingChoiceLock)
                 {
                     if (_p2PendingChoices.Count >= 8) _p2PendingChoices.RemoveAt(0);
+                    int scopeGen, scopeRound;
+                    CaptureHeadlessChoiceScope(out scopeGen, out scopeRound);
                     var e = new P2PendingChoice();
                     e.Index = index;
                     e.CardId = cardId;
                     e.Scores = scores;
                     e.Source = source;
-                    e.RegisteredAtMsec = (long)Time.GetTicksMsec();
+                    e.RegisteredAtMsec = SafeNowMsec();
                     e.OwnerNetId = netId;
+                    e.CombatGen = scopeGen;
+                    e.RoundNumber = scopeRound;
                     _p2PendingChoices.Add(e);
                 }
             }
@@ -14194,15 +14377,19 @@ namespace AiTeammate
                 lock (_p2PendingChoiceLock)
                 {
                     if (_p2PendingChoices.Count >= 8) _p2PendingChoices.RemoveAt(0);
+                    int scopeGen, scopeRound;
+                    CaptureHeadlessChoiceScope(out scopeGen, out scopeRound);
                     var e = new P2PendingChoice();
                     e.Index = index;
                     e.CardId = cards[index] != null && cards[index].Id != null ? cards[index].Id.Entry : "none";
                     e.Scores = "";
                     e.Source = source ?? "card-select:combat-hand";
-                    e.RegisteredAtMsec = (long)Time.GetTicksMsec();
+                    e.RegisteredAtMsec = SafeNowMsec();
                     e.UseCardResult = true;
                     e.Cards = new List<CardModel>(cards);
                     e.OwnerNetId = netId;
+                    e.CombatGen = scopeGen;
+                    e.RoundNumber = scopeRound;
                     _p2PendingChoices.Add(e);
                 }
             }
@@ -14224,16 +14411,19 @@ namespace AiTeammate
             try
             {
                 long now = SafeNowMsec();
+                int curCombatGen, curRound;
+                CaptureHeadlessChoiceScope(out curCombatGen, out curRound);
+                bool isHeadless = HeadlessClimbRuntime.IsHeadlessActive;
                 lock (_p2PendingChoiceLock)
                 {
                     for (int i = 0; i < _p2PendingChoices.Count; i++)
                     {
                         P2PendingChoice candidate = _p2PendingChoices[i];
                         if (candidate == null) continue;
-                        if (now - candidate.RegisteredAtMsec > P2PendingChoiceMaxAgeMsec) continue;
-                        if (ownerNetId != 0UL && candidate.OwnerNetId != 0UL && candidate.OwnerNetId != ownerNetId) continue;
                         bool candidateIsCombatCard = candidate.UseCardResult ||
                             (candidate.HasExactNetResult && candidate.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                        if (!IsHeadlessPendingChoiceValid(isHeadless, now, candidate.RegisteredAtMsec, P2PendingChoiceMaxAgeMsec, candidate.CombatGen, candidate.RoundNumber, candidateIsCombatCard, curCombatGen, curRound)) continue;
+                        if (ownerNetId != 0UL && candidate.OwnerNetId != 0UL && candidate.OwnerNetId != ownerNetId) continue;
                         if (candidateIsCombatCard == preferCombatCard)
                         {
                             choice = candidate;
@@ -14245,7 +14435,14 @@ namespace AiTeammate
                     for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)
                     {
                         P2PendingChoice stale = _p2PendingChoices[i];
-                        if (stale == null || now - stale.RegisteredAtMsec > P2PendingChoiceMaxAgeMsec)
+                        if (stale == null)
+                        {
+                            _p2PendingChoices.RemoveAt(i);
+                            continue;
+                        }
+                        bool staleIsCombatCard = stale.UseCardResult ||
+                            (stale.HasExactNetResult && stale.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                        if (!IsHeadlessPendingChoiceValid(isHeadless, now, stale.RegisteredAtMsec, P2PendingChoiceMaxAgeMsec, stale.CombatGen, stale.RoundNumber, staleIsCombatCard, curCombatGen, curRound))
                             _p2PendingChoices.RemoveAt(i);
                     }
                 }
@@ -14261,6 +14458,9 @@ namespace AiTeammate
             try
             {
                 long now = SafeNowMsec();
+                int curCombatGen, curRound;
+                CaptureHeadlessChoiceScope(out curCombatGen, out curRound);
+                bool isHeadless = HeadlessClimbRuntime.IsHeadlessActive;
                 lock (_p2PendingChoiceLock)
                 {
                     for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)
@@ -14268,9 +14468,9 @@ namespace AiTeammate
                         P2PendingChoice candidate = _p2PendingChoices[i];
                         if (candidate == null || !candidate.HasExactNetResult) continue;
                         if (candidate.OwnerNetId != ownerNetId) continue;
-                        if (now - candidate.RegisteredAtMsec > maxAgeMsec) continue;
                         if (candidate.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard)
                         {
+                            if (!IsHeadlessPendingChoiceValid(isHeadless, now, candidate.RegisteredAtMsec, maxAgeMsec, candidate.CombatGen, candidate.RoundNumber, true, curCombatGen, curRound)) continue;
                             choice = candidate;
                             _p2PendingChoices.RemoveAt(i);
                             return true;
@@ -14519,7 +14719,10 @@ namespace AiTeammate
                 RegisterP2PendingChoice(chosenIdx, chosenId, scoresStr, "card-reward:" + (source ?? "unknown"), p2.NetId);
                 // Suppress the CardSelectCmd registrar while SelectRewardForPlayer drives this grid:
                 // otherwise it would enqueue a second, competing index for the same choice.
-                _p2PendingChoiceSuppressUntilMsec = (long)Time.GetTicksMsec() + 3000;
+                if (!HeadlessClimbRuntime.IsHeadlessActive)
+                {
+                    _p2PendingChoiceSuppressUntilMsec = (long)Time.GetTicksMsec() + 3000;
+                }
                 GD.Print(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                     "[AiTeammate][LocalDuo] P2 CardReward scored rewardIndex={0} idx={1} card={2} source={3} scores={4}",
                     rewardIndex, chosenIdx, chosenId, source ?? "unknown", scoresStr ?? "none"));
@@ -14542,12 +14745,21 @@ namespace AiTeammate
             {
                 if (!IsActive || player == null || candidates == null || candidates.Count < 2) return;
                 if (BotNetId != 0 && player.NetId != BotNetId && !TurnCoordinator.IsPlayer2(player)) return;
-                long now = SafeNowMsec();
-                if (now < _p2PendingChoiceSuppressUntilMsec) return;
+                if (!HeadlessClimbRuntime.IsHeadlessActive)
+                {
+                    long now = SafeNowMsec();
+                    if (now < _p2PendingChoiceSuppressUntilMsec) return;
+                }
 
                 string purpose = ClassifyCardSelectPurpose(methodName);
                 CombatState cs = CombatManager.Instance != null && CombatManager.Instance.IsInProgress
                     ? CombatManager.Instance.DebugOnlyGetState() : null;
+                if (HeadlessClimbRuntime.IsHeadlessActive && cs == null)
+                {
+                    int curCombatGen, curRound;
+                    CaptureHeadlessChoiceScope(out curCombatGen, out curRound);
+                    if (HasValidNonCombatPendingChoiceForOwner(player.NetId, curCombatGen, curRound)) return;
+                }
                 int remEnergy = (player.PlayerCombatState != null) ? player.PlayerCombatState.Energy : 0;
 
                 int bestIdx = 0;

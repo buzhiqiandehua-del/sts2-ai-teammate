@@ -39,11 +39,23 @@ namespace AiTeammate
             return mid.IndexOf("ROCKET", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        public static int GetEnemyEnrageAmount(Creature c)
+        {
+            if (c == null || !c.IsAlive || c.CurrentHp <= 0) return 0;
+            return LearnedValueStore.GetPowerAmountExact(c, "ENRAGE_POWER", "EnragePower");
+        }
+
+        public static int GetEnemyVitalSparkAmount(Creature c)
+        {
+            if (c == null || !c.IsAlive || c.CurrentHp <= 0) return 0;
+            return LearnedValueStore.GetPowerAmountExact(c, "VITAL_SPARK_POWER", "VitalSparkPower");
+        }
+
         public static int GetEnemyVitalSparkOrEnrageAmount(Creature c)
         {
             if (c == null || !c.IsAlive || c.CurrentHp <= 0) return 0;
-            int amt = LearnedValueStore.GetPowerAmountExact(c, "VITAL_SPARK_POWER", "VitalSparkPower");
-            if (amt <= 0) amt = LearnedValueStore.GetPowerAmountExact(c, "ENRAGE_POWER", "EnragePower");
+            int amt = GetEnemyVitalSparkAmount(c);
+            if (amt <= 0) amt = GetEnemyEnrageAmount(c);
             return amt;
         }
 
@@ -103,8 +115,9 @@ namespace AiTeammate
 
             if (bothAlive && isAoe)
             {
-                // AoE strips Plating on both and avoids premature single-target CrabRage trigger.
-                adj += 14.0;
+                // AoE damages both evenly to avoid premature single-target CrabRage trigger
+                // (sts2.dll PlatingPower decays by Players.Count per turn, not on hit).
+                adj += 11.0;
             }
 
             if (appliesWeakOrStrLoss)

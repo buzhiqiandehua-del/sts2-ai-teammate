@@ -59,6 +59,11 @@ _STATS_RE = re.compile(
     r"calls=(\d+)\s+changed=(\d+)\s+rate=([\d.]+)%\s+"
     r"last_ms=([\d.]+)\s+avg_ms=([\d.]+)"
 )
+_PAIRWISE_STATS_RE = re.compile(
+    r"\[AiTeammate\]\[PairwiseReranker\]\[Summary\]\s+"
+    r"pairwise_enabled=(\d+)\s+decisions=(\d+)\s+flips=(\d+)\s+"
+    r"flip_rate=([\d.]+)%\s+guard_blocks=(\d+)\s+avg_ms=([\d.]+)"
+)
 _PERF_BEAM_RE = re.compile(r"\[AiTeammate\]\[PerfDiag\]\s+kind=BeamSearch\s+ms=([\d.]+)")
 
 
@@ -411,6 +416,10 @@ def extract_log_diagnostics(log_paths: List[str]) -> Dict[str, float]:
     total_calls = 0
     total_changed = 0
     weighted_ca_ms_sum = 0.0
+    pw_decisions = 0
+    pw_flips = 0
+    pw_guard_blocks = 0
+    weighted_pw_ms_sum = 0.0
     beam_ms_sum = 0.0
     beam_ms_cnt = 0
 
@@ -418,12 +427,16 @@ def extract_log_diagnostics(log_paths: List[str]) -> Dict[str, float]:
         if not lp or not os.path.isfile(lp):
             continue
         last_stats = None
+        last_pw_stats = None
         try:
             with open(lp, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     m = _STATS_RE.search(line)
                     if m:
                         last_stats = m
+                    mp = _PAIRWISE_STATS_RE.search(line)
+                    if mp:
+                        last_pw_stats = mp
                     mb = _PERF_BEAM_RE.search(line)
                     if mb:
                         beam_ms_sum += float(mb.group(1))
@@ -437,17 +450,37 @@ def extract_log_diagnostics(log_paths: List[str]) -> Dict[str, float]:
             total_calls += c
             total_changed += ch
             weighted_ca_ms_sum += c * avg_ms
+        if last_pw_stats:
+            dec = int(last_pw_stats.group(2))
+            flp = int(last_pw_stats.group(3))
+            gb = int(last_pw_stats.group(5))
+            p_avg_ms = float(last_pw_stats.group(6))
+            pw_decisions += dec
+            pw_flips += flp
+            pw_guard_blocks += gb
+            weighted_pw_ms_sum += dec * p_avg_ms
 
-    flip_rate = (100.0 * total_changed / total_calls) if total_calls > 0 else 0.0
-    ca_avg_ms = (weighted_ca_ms_sum / total_calls) if total_calls > 0 else 0.0
-    beam_avg_ms = (beam_ms_sum / beam_ms_cnt) if beam_ms_cnt > 0 else ca_avg_ms
+    if pw_decisions > 0:
+        eff_calls = pw_decisions
+        eff_changed = pw_flips
+        eff_avg_ms = weighted_pw_ms_sum / pw_decisions
+    else:
+        eff_calls = total_calls
+        eff_changed = total_changed
+        eff_avg_ms = (weighted_ca_ms_sum / total_calls) if total_calls > 0 else 0.0
+
+    flip_rate = (100.0 * eff_changed / eff_calls) if eff_calls > 0 else 0.0
+    beam_avg_ms = (beam_ms_sum / beam_ms_cnt) if beam_ms_cnt > 0 else eff_avg_ms
     return {
-        "calls": total_calls,
-        "changed": total_changed,
+        "calls": eff_calls,
+        "changed": eff_changed,
         "flip_rate": flip_rate,
-        "ca_avg_ms": ca_avg_ms,
+        "ca_avg_ms": eff_avg_ms,
         "decision_avg_ms": beam_avg_ms,
         "decision_samples": beam_ms_cnt,
+        "pairwise_decisions": pw_decisions,
+        "pairwise_flips": pw_flips,
+        "pairwise_guard_blocks": pw_guard_blocks,
     }
 
 
@@ -631,11 +664,21 @@ def _format_mult_env(mult: float) -> Optional[str]:
     return s if s else "0"
 
 
+def _format_optional_float_env(val: Optional[float]) -> Optional[str]:
+    if val is None:
+        return None
+    v = float(val)
+    s = f"{v:.6f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
 def build_arm_env(
     ca_path: Optional[str],
     nnue_path: Optional[str],
     ca_alpha_mult: float = 1.0,
     nnue_mult: float = 1.0,
+    pairwise_path: Optional[str] = None,
+    pairwise_alpha: Optional[float] = None,
 ) -> Dict[str, Optional[str]]:
     return {
         "AITEAMMATE_HIGH_PERF_AI": "1",
@@ -643,6 +686,8 @@ def build_arm_env(
         "AITEAMMATE_NNUE_WEIGHTS_PATH": os.path.abspath(nnue_path) if nnue_path else None,
         "AITEAMMATE_CA_ALPHA_MULT": _format_mult_env(ca_alpha_mult),
         "AITEAMMATE_NNUE_RESIDUAL_MULT": _format_mult_env(nnue_mult),
+        "AITEAMMATE_PAIRWISE_WEIGHTS_PATH": os.path.abspath(pairwise_path) if pairwise_path else None,
+        "AITEAMMATE_PAIRWISE_ALPHA": _format_optional_float_env(pairwise_alpha) if pairwise_path else None,
     }
 
 
@@ -1054,6 +1099,8 @@ def write_report_json(
             "cand_ca_alpha_mult": float(getattr(args, "cand_ca_alpha_mult", 1.0)),
             "baseline_nnue_mult": float(getattr(args, "baseline_nnue_mult", 1.0)),
             "cand_nnue_mult": float(getattr(args, "cand_nnue_mult", 1.0)),
+            "arm_b_pairwise_weights": getattr(args, "arm_b_pairwise_weights", None),
+            "arm_b_pairwise_alpha": getattr(args, "arm_b_pairwise_alpha", None),
             "tasks": tasks,
         },
         "arm_a": {"metrics": {k: v for k, v in m_a.items() if k != "records"}, "diag": d_a, "records": m_a.get("records", [])},
@@ -1086,6 +1133,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--cand-ca-alpha-mult", type=float, default=1.0, help="Arm B CrossAttn alpha multiplier (default 1.0)")
     ap.add_argument("--baseline-nnue-mult", type=float, default=1.0, help="Arm A NNUE residual multiplier (default 1.0)")
     ap.add_argument("--cand-nnue-mult", type=float, default=1.0, help="Arm B NNUE residual multiplier (default 1.0)")
+    ap.add_argument("--arm-b-pairwise-weights", default=None, help="Arm B PairwiseReranker5_315 weights JSON path (Arm A always keeps pairwise disabled)")
+    ap.add_argument("--arm-b-pairwise-alpha", type=float, default=None, help="Optional Arm B AITEAMMATE_PAIRWISE_ALPHA override (defaults to JSON alpha)")
     ap.add_argument("--lineup-mode", choices=["seed_deterministic", "fixed"], default="seed_deterministic", help="lineup resolution mode (default seed_deterministic)")
     ap.add_argument("--lineup", default=None, help="comma-separated character lineup (e.g. IRONCLAD,SILENT,DEFECT,NECROBINDER)")
     ap.add_argument("--p1", default="RANDOM", help="P1 character id or RANDOM")
@@ -1101,6 +1150,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--hp-loss-ci-upper-max", type=float, default=0.0, help="max allowed 95%% CI upper bound on paired HP loss delta (default 0.0)")
     ap.add_argument("--min-win-rate-delta", type=float, default=-2.0, help="min allowed win rate delta in percentage points (default -2.0)")
     ap.add_argument("--report-json", default=None, help="optional path to write full paired JSON report")
+    ap.add_argument("--keep-logs-dir", default=None, help="optional directory to preserve raw arm_a/arm_b worker logs instead of deleting temp dir")
     ap.add_argument("--timescale", type=float, default=10.0, help="Engine.TimeScale (default 10)")
     ap.add_argument("--max-floors", type=int, default=0, help="optional floor cap")
     ap.add_argument("--stall-timeout", type=float, default=90.0)
@@ -1147,12 +1197,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.baseline_nnue,
         ca_alpha_mult=args.baseline_ca_alpha_mult,
         nnue_mult=args.baseline_nnue_mult,
+        pairwise_path=None,
+        pairwise_alpha=None,
     )
     env_b = build_arm_env(
         args.cand_ca,
         args.cand_nnue,
         ca_alpha_mult=args.cand_ca_alpha_mult,
         nnue_mult=args.cand_nnue_mult,
+        pairwise_path=args.arm_b_pairwise_weights,
+        pairwise_alpha=args.arm_b_pairwise_alpha,
     )
 
     if args.dry_run:
@@ -1169,11 +1223,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
-    tmp = tempfile.mkdtemp(prefix="ab_weights_v13_")
+    keep_logs_dir = getattr(args, "keep_logs_dir", None)
+    tmp = None if keep_logs_dir else tempfile.mkdtemp(prefix="ab_weights_v13_")
+    work_root = os.path.abspath(keep_logs_dir) if keep_logs_dir else tmp
+    if keep_logs_dir:
+        os.makedirs(work_root, exist_ok=True)
     try:
         with AntiSleepGuard(enabled=True):
-            m_a, d_a = run_arm("Arm A (Baseline)", env_a, seeds, contiguous, args, os.path.join(tmp, "arm_a"), tasks=tasks)
-            m_b, d_b = run_arm("Arm B (Candidate)", env_b, seeds, contiguous, args, os.path.join(tmp, "arm_b"), tasks=tasks)
+            m_a, d_a = run_arm("Arm A (Baseline)", env_a, seeds, contiguous, args, os.path.join(work_root, "arm_a"), tasks=tasks)
+            m_b, d_b = run_arm("Arm B (Candidate)", env_b, seeds, contiguous, args, os.path.join(work_root, "arm_b"), tasks=tasks)
         paired = compute_paired_stats(m_a.get("records") or [], m_b.get("records") or [], d_a=d_a, d_b=d_b)
         verdict, passed, reasons = print_ab_report(
             m_a, d_a, m_b, d_b,
@@ -1183,11 +1241,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             min_win_rate_delta=args.min_win_rate_delta,
         )
         write_report_json(args.report_json, args, tasks, m_a, d_a, m_b, d_b, paired, verdict, passed, reasons)
+        if keep_logs_dir:
+            print(f"[v1.3 A/B] Preserved raw arm logs under: {work_root}")
     finally:
-        try:
-            shutil.rmtree(tmp, ignore_errors=True)
-        except Exception as exc:
-            print(f"[v1.3 A/B] warning: failed to remove temp dir {tmp}: {exc}")
+        if tmp is not None:
+            try:
+                shutil.rmtree(tmp, ignore_errors=True)
+            except Exception as exc:
+                print(f"[v1.3 A/B] warning: failed to remove temp dir {tmp}: {exc}")
     return 0
 
 

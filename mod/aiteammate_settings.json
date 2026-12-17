@@ -22,5 +22,6 @@
   "highPerformanceCombatAi": true,
   "waitForHumanFirst": false,
   "autoAdvanceUnknownModModal": false,
+  "unknownModEventSafeFallback": true,
   "enableModAdaptiveLearning": true
 }
