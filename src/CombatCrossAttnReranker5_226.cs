@@ -640,7 +640,7 @@ namespace AiTeammate
             if (sim != null)
             {
                 int addBlk = 0;
-                if (sim.SimAllyAddedBlock.TryGetValue(targetPlayer.Creature, out addBlk)) blk += Math.Max(0, addBlk);
+                if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(targetPlayer.Creature, out addBlk)) blk += Math.Max(0, addBlk);
                 blk += Math.Max(0, sim.SimTeamBlockGained);
             }
             int ostyHp = LearnedValueStore.GetActorOstyHp(targetPlayer, null);
@@ -650,7 +650,7 @@ namespace AiTeammate
 
         private static bool HasTeamBlockSynergy(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim)
         {
-            if (sim != null && (sim.SimTeamBlockGained > 0 || sim.SimBeaconOfHopeActive || (sim.SimAllyAddedBlock != null && sim.SimAllyAddedBlock.Count > 0))) return true;
+            if (sim != null && (sim.SimTeamBlockGained > 0 || sim.SimBeaconOfHopeActive || sim.HasSimAllyAddedBlock)) return true;
             try
             {
                 if (cs != null && cs.Players != null)
@@ -740,7 +740,7 @@ namespace AiTeammate
                 if (sim != null)
                 {
                     int addBlk = 0;
-                    if (sim.SimAllyAddedBlock.TryGetValue(pl.Creature, out addBlk)) allyBlk += Math.Max(0, addBlk);
+                    if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(pl.Creature, out addBlk)) allyBlk += Math.Max(0, addBlk);
                     allyBlk += Math.Max(0, sim.SimTeamBlockGained);
                 }
                 blockSum += allyBlk;
@@ -782,8 +782,8 @@ namespace AiTeammate
                     {
                         Creature e = cs.Enemies[ei];
                         if (!LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim)) continue;
-                        bool isVuln = LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.SimAddedVulnerable.Contains(e));
-                        bool isWeak = LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.SimAddedWeak.Contains(e));
+                        bool isVuln = LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e));
+                        bool isWeak = LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e));
                         int totalDoom = LearnedValueStore.GetCreatureTotalDoom(e, sim);
                         if (isVuln || isWeak || totalDoom > 0)
                         {

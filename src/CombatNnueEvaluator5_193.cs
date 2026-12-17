@@ -474,7 +474,7 @@ namespace AiTeammate
                         if (sim != null)
                         {
                             int add = 0;
-                            if (sim.SimAllyAddedBlock.TryGetValue(pl.Creature, out add)) allyBlock += Math.Max(0, add);
+                            if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(pl.Creature, out add)) allyBlock += Math.Max(0, add);
                             allyBlock += Math.Max(0, sim.SimTeamBlockGained);
                         }
                     }

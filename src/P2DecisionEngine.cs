@@ -2461,19 +2461,23 @@ namespace AiTeammate
                     }
                 }
                 catch { }
+                var rc2465 = LearnedValueStore.GetActiveBeamRootCache(cs);
                 int maxVitalSpark = 0;
-                for (int i = 0; i < cs.Enemies.Count; i++)
+                if (rc2465 == null || rc2465.HasVitalSparkOrEnrageEnemy)
                 {
-                    Creature en = cs.Enemies[i];
-                    if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
-                    int enrageAmt = Act2EliteTactics5_204.GetEnemyEnrageAmount(en);
-                    if (enrageAmt > 0)
+                    for (int i = 0; i < cs.Enemies.Count; i++)
                     {
-                        int prevS = next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
-                        next.SimEnemyStrengthDelta[en] = prevS + enrageAmt;
+                        Creature en = cs.Enemies[i];
+                        if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                        int enrageAmt = Act2EliteTactics5_204.GetEnemyEnrageAmount(en);
+                        if (enrageAmt > 0)
+                        {
+                            int prevS = next.HasSimEnemyStrengthDelta && next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
+                            next.SimEnemyStrengthDelta[en] = prevS + enrageAmt;
+                        }
+                        int vsAmt = Act2EliteTactics5_204.GetEnemyVitalSparkAmount(en);
+                        if (vsAmt > maxVitalSpark) maxVitalSpark = vsAmt;
                     }
-                    int vsAmt = Act2EliteTactics5_204.GetEnemyVitalSparkAmount(en);
-                    if (vsAmt > maxVitalSpark) maxVitalSpark = vsAmt;
                 }
                 if (hasTaintedAffliction && taintedCardAmt > 0)
                 {
@@ -2764,7 +2768,10 @@ namespace AiTeammate
             // #5.179 Task 2.2(10): WitheringPresencePower (Aeonglass) injects one `Wither` into the
             // hand every 6th card played this turn. Track the boundary in the search tree so the
             // terminal can charge the status pollution the sequence is about to eat.
-            if (LearnedValueStore.GetWitheringPresenceAmount(cs) > 0 && next.SimCardsPlayedThisTurn % 6 == 0)
+            var rcWither = LearnedValueStore.GetActiveBeamRootCache(cs);
+            if ((rcWither == null || rcWither.HasWitheringPresenceEnemy)
+                && next.SimCardsPlayedThisTurn % 6 == 0
+                && LearnedValueStore.GetWitheringPresenceAmount(cs) > 0)
             {
                 next.SimGeneratedStatuses += 1;
                 next.SimAddedWitherCount += 1;
@@ -3984,7 +3991,11 @@ namespace AiTeammate
             // Route 2 Batch 1 end-of-step invariants:
             // (1) TestSubject Phase 1/2 death: cap overflow & clear non-persistent debuffs on that phase body.
             // (2) QueenBoss + TorchHeadAmalgam death trigger: only when Amalgam drops to <= 0 while Queen survives.
-            FinalizeBossPhaseAndDeathTriggersInSim(cs, next);
+            var rcFinalize = LearnedValueStore.GetActiveBeamRootCache(cs);
+            if (rcFinalize == null || rcFinalize.HasAdaptableEnemy || rcFinalize.HasQueenEnemy)
+            {
+                FinalizeBossPhaseAndDeathTriggersInSim(cs, next);
+            }
         }
 
         private static bool IsQueenCreature5180(Creature e)
@@ -4016,11 +4027,11 @@ namespace AiTeammate
         private static int GetSimRemainingDirectHp(Creature e, LearnedValueStore.SimCombatOverlay sim)
         {
             if (e == null || !e.IsAlive || e.CurrentHp <= 0) return 0;
-            int addedBlk = (sim != null && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
+            int addedBlk = (sim != null && sim.HasSimEnemyAddedBlock && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
             int rawHp = e.CurrentHp + Math.Max(0, e.Block + addedBlk)
                 + (sim != null ? LearnedValueStore.GetSimSkittishBlock(e, sim) : 0)
                 + (sim != null ? LearnedValueStore.GetSimCrabRageBlock(e, sim) : 0);
-            int extra = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+            int extra = (sim != null && sim.HasSimExtraDamage && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
             return Math.Max(0, rawHp - extra);
         }
 
@@ -5296,10 +5307,11 @@ namespace AiTeammate
             }
             double allySupportTerm = (node.Sim != null) ? node.Sim.SimAllySupportValue : 0.0;
             int simSingleAllyBlkTotal = 0;
-            if (node.Sim != null && node.Sim.SimAllyAddedBlock != null)
+            if (node.Sim != null && node.Sim.HasSimAllyAddedBlock)
             {
                 foreach (var abKv in node.Sim.SimAllyAddedBlock) simSingleAllyBlkTotal += Math.Max(0, abKv.Value);
             }
+            var rcTerm = LearnedValueStore.GetActiveBeamRootCache(cs);
             if (node.Sim != null && (node.Sim.SimTeamBlockGained > 0 || simSingleAllyBlkTotal > 0))
             {
                 allySupportTerm += (node.Sim.SimTeamBlockGained + simSingleAllyBlkTotal) * 1.45;
@@ -5307,7 +5319,14 @@ namespace AiTeammate
                 {
                     CombatCrossAttnReranker5_226.CoopTeamSnapshot preSnap;
                     CombatCrossAttnReranker5_226.CoopTeamSnapshot postSnap;
-                    CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, null, false, out preSnap);
+                    if (rcTerm != null && rcTerm.HasPreSnap && object.ReferenceEquals(rcTerm.ActorRef, actor))
+                    {
+                        preSnap = rcTerm.PreSnap;
+                    }
+                    else
+                    {
+                        CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, null, false, out preSnap);
+                    }
                     CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, node.Sim, false, out postSnap);
                     double preventedMate = Math.Max(0.0, preSnap.AllyMaxNetIncoming - postSnap.AllyMaxNetIncoming);
                     if (preventedMate > 0.0) allySupportTerm += preventedMate * 2.2;
@@ -5315,7 +5334,7 @@ namespace AiTeammate
                 }
             }
             double queenEnragePenalty = 0.0;
-            if (node.Sim != null && node.Sim.SimQueenEnragedByAmalgam && !boardCleared && cs != null && cs.Enemies != null)
+            if ((rcTerm == null || rcTerm.HasQueenEnemy) && node.Sim != null && node.Sim.SimQueenEnragedByAmalgam && !boardCleared && cs != null && cs.Enemies != null)
             {
                 for (int qi = 0; qi < cs.Enemies.Count; qi++)
                 {
@@ -6450,7 +6469,7 @@ namespace AiTeammate
                     h = Fnv1aMixInt(h, sim.SimEnergySpentThisTurn);
                     h = Fnv1aMixInt(h, sim.SimFocusDelta);
                     h = Fnv1aMixInt(h, sim.SimOrbCapacity);
-                    if (sim.SimOrbs != null)
+                    if (sim.HasSimOrbs)
                     {
                         h = Fnv1aMixInt(h, sim.SimOrbs.Count);
                         for (int oi = 0; oi < sim.SimOrbs.Count; oi++)
@@ -6479,7 +6498,7 @@ namespace AiTeammate
                     h = Fnv1aMixInt(h, sim.SimTeamBlockGained);
                     h = Fnv1aMixInt(h, sim.SimBeaconOfHopeActive ? 1 : 0);
                     int allyBlkHashSum = 0;
-                    if (sim.SimAllyAddedBlock != null)
+                    if (sim.HasSimAllyAddedBlock)
                     {
                         foreach (var abH in sim.SimAllyAddedBlock) allyBlkHashSum += Math.Max(0, abH.Value);
                     }
@@ -6526,7 +6545,7 @@ namespace AiTeammate
                         {
                             var c = cards[i];
                             if (c == null || (node != null && node.Used != null && node.Used.Contains(c))) continue;
-                            if (sim != null && sim.SimDiscardedCards.Contains(c)) continue;
+                            if (sim != null && sim.HasSimDiscardedCards && sim.SimDiscardedCards.Contains(c)) continue;
                             ulong ch = SplitMix64(BuildSingleCardHash(c, p2));
                             handSum += ch;
                             handXor ^= ch;
@@ -6544,15 +6563,15 @@ namespace AiTeammate
                     {
                         var e = cs.Enemies[i];
                         if (e == null || !e.IsAlive) continue;
-                        int ed = sim.SimExtraDamage.ContainsKey(e) ? sim.SimExtraDamage[e] : 0;
-                        int dm = sim.SimDoomAdded.ContainsKey(e) ? sim.SimDoomAdded[e] : 0;
-                        int ps = sim.SimPoisonAdded.ContainsKey(e) ? sim.SimPoisonAdded[e] : 0;
-                        int vl = sim.SimAddedVulnerable.Contains(e) ? 1 : 0;
-                        int wk = sim.SimAddedWeak.Contains(e) ? 1 : 0;
+                        int ed = (sim.HasSimExtraDamage && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                        int dm = (sim.HasSimDoomAdded && sim.SimDoomAdded.ContainsKey(e)) ? sim.SimDoomAdded[e] : 0;
+                        int ps = (sim.HasSimPoisonAdded && sim.SimPoisonAdded.ContainsKey(e)) ? sim.SimPoisonAdded[e] : 0;
+                        int vl = (sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)) ? 1 : 0;
+                        int wk = (sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)) ? 1 : 0;
                         int artSpent = sim.GetSimArtifactSpent(e);
                         int impProg = 0;
-                        sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
-                        int impAdded = sim.SimAddedImpaled.Contains(e) ? 1 : 0;
+                        if (sim.HasSimImpaledHitProgress) sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
+                        int impAdded = (sim.HasSimAddedImpaled && sim.SimAddedImpaled.Contains(e)) ? 1 : 0;
                         h = Fnv1aMixInt(h, i);
                         h = Fnv1aMixInt(h, e.CurrentHp);
                         h = Fnv1aMixInt(h, e.Block);
@@ -6761,8 +6780,8 @@ namespace AiTeammate
                     var c = cards[i];
                     if (c == null) continue;
                     if (node != null && node.Used != null && node.Used.Contains(c)) continue;
-                    if (sim != null && sim.SimDiscardedCards.Contains(c)) continue;
-                    if (sim != null && sim.SimExhaustedCards.Contains(c)) continue;
+                    if (sim != null && sim.HasSimDiscardedCards && sim.SimDiscardedCards.Contains(c)) continue;
+                    if (sim != null && sim.HasSimExhaustedCards && sim.SimExhaustedCards.Contains(c)) continue;
                     remHand++;
                 }
             }
@@ -6784,19 +6803,19 @@ namespace AiTeammate
                 {
                     var e = cs.Enemies[i];
                     if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
-                    int addedBlk = (sim != null && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
+                    int addedBlk = (sim != null && sim.HasSimEnemyAddedBlock && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
                     int rawBlk = Math.Max(0, e.Block + addedBlk)
                         + (sim != null ? LearnedValueStore.GetSimSkittishBlock(e, sim) : 0);
-                    int dmg = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                    int dmg = (sim != null && sim.HasSimExtraDamage && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
                     int absBlk = Math.Min(rawBlk, dmg);
                     int remBlk = Math.Max(0, rawBlk - absBlk);
                     int remHp = Math.Max(0, e.CurrentHp - Math.Max(0, dmg - absBlk));
                     bool activeDebuff = LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim);
-                    int isVuln = (activeDebuff && (LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.SimAddedVulnerable.Contains(e)))) ? 1 : 0;
-                    int isWeak = (activeDebuff && (LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.SimAddedWeak.Contains(e)))) ? 1 : 0;
+                    int isVuln = (activeDebuff && (LearnedValueStore.HasPowerEntry(e, "VULNERABLE") || (sim != null && sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)))) ? 1 : 0;
+                    int isWeak = (activeDebuff && (LearnedValueStore.HasPowerEntry(e, "WEAK") || (sim != null && sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)))) ? 1 : 0;
                     int artSpent = sim != null ? sim.GetSimArtifactSpent(e) : 0;
                     int impProg = 0;
-                    if (sim != null) sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
+                    if (sim != null && sim.HasSimImpaledHitProgress) sim.SimImpaledHitProgress.TryGetValue(e, out impProg);
                     sb.Append("|E").Append(i).Append(':').Append(remHp).Append(',').Append(remBlk)
                       .Append(',').Append(isVuln).Append(',').Append(isWeak)
                       .Append(',').Append(artSpent).Append(',').Append(impProg);
@@ -6810,33 +6829,37 @@ namespace AiTeammate
             if (node == null || node.Sim == null) return 0.0;
             var sim = node.Sim;
             double score = 0.0;
-            if (cs != null && cs.Enemies != null)
+            if (cs != null && cs.Enemies != null && (sim.HasSimAddedVulnerable || sim.HasSimAddedWeak))
             {
                 for (int i = 0; i < cs.Enemies.Count; i++)
                 {
                     Creature e = cs.Enemies[i];
                     if (!LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim)) continue;
-                    if (sim.SimAddedVulnerable.Contains(e)) score += 14.0;
-                    if (sim.SimAddedWeak.Contains(e)) score += 12.0;
+                    if (sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)) score += 14.0;
+                    if (sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)) score += 12.0;
                 }
             }
-            else
+            if (sim.HasSimEnemyStunned) score += sim.SimEnemyStunned.Count * 22.0;
+            if (sim.HasSimEnemyStrengthDelta)
             {
-                score += sim.SimAddedVulnerable.Count * 14.0;
-                score += sim.SimAddedWeak.Count * 12.0;
+                foreach (var kv in sim.SimEnemyStrengthDelta)
+                {
+                    if (kv.Value < 0) score += (-kv.Value) * 4.0;
+                }
             }
-            score += sim.SimEnemyStunned.Count * 22.0;
-            foreach (var kv in sim.SimEnemyStrengthDelta)
+            if (sim.HasSimPoisonAdded)
             {
-                if (kv.Value < 0) score += (-kv.Value) * 4.0;
+                foreach (var kv in sim.SimPoisonAdded)
+                {
+                    if (kv.Value > 0) score += kv.Value * 1.2;
+                }
             }
-            foreach (var kv in sim.SimPoisonAdded)
+            if (sim.HasSimDoomAdded)
             {
-                if (kv.Value > 0) score += kv.Value * 1.2;
-            }
-            foreach (var kv in sim.SimDoomAdded)
-            {
-                if (kv.Value > 0) score += kv.Value * 1.0;
+                foreach (var kv in sim.SimDoomAdded)
+                {
+                    if (kv.Value > 0) score += kv.Value * 1.0;
+                }
             }
             return score;
         }
@@ -7856,6 +7879,9 @@ namespace AiTeammate
                 BeamNode bestComplete = beam[0];
                 // #5.169: the bare "play nothing" node, kept for the potion survival exemption.
                 BeamNode rootNode = beam[0];
+                var prevBeamRootCache = LearnedValueStore.BeginBeamRootCache(cs, p2);
+                try
+                {
                 double bestCompleteTerminal = EvaluateTerminalBeamScore(cs, p2, startEnergy, bestComplete);
                 var allCandidateNodes = new List<BeamNode>();
                 var visitedStates = new Dictionary<long, double>();
@@ -8419,6 +8445,11 @@ namespace AiTeammate
                         ConsumedSteps = 0,
                         Snapshot = capturedSnap
                     };
+                }
+                }
+                finally
+                {
+                    LearnedValueStore.EndBeamRootCache(prevBeamRootCache);
                 }
                 }
                 catch (Exception ex)
