@@ -6106,7 +6106,7 @@ namespace AiTeammate
                     handNow, snap.EndTurnHandCount,
                     starsNow, snap.EndTurnStars,
                     hasPlayable,
-                    HumanFirstTurnGate.WaitForHumanFirstEnabled,
+                    FlowCoordinator.IsSequentialBotTurnEffective(),
                     enemyVulnNow, snap.EndTurnEnemyVulnStacks,
                     hasPlayableAttack,
                     snap.P1WasReadyAtEnd, p1ReadyNow))
@@ -6480,7 +6480,7 @@ namespace AiTeammate
             if (cs == null || cs.CurrentSide != MegaCrit.Sts2.Core.Combat.CombatSide.Player)
             {
                 _playPhaseIdleSinceSec = 0.0;
-                HumanFirstTurnGate.Evaluate(HumanFirstTurnGate.WaitForHumanFirstEnabled, HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active, true, false, cs != null ? cs.RoundNumber : 0, ReloadGenerationWatchdog5_262.CombatGen, true, false);
+                HumanFirstTurnGate.Evaluate(FlowCoordinator.IsSequentialBotTurnEffective(), HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active, true, false, cs != null ? cs.RoundNumber : 0, ReloadGenerationWatchdog5_262.CombatGen, true, false);
                 return false;
             }
             int enemyWeakStacksNow = ComputeTotalEnemyWeakStacks(cs);
@@ -6517,8 +6517,9 @@ namespace AiTeammate
             bool isHeadlessOrAutoP1 = HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active;
             bool p1AliveForGate = livingHumansGate.Count > 0 || (p1Gate != null && p1Gate.Creature != null && p1Gate.Creature.IsAlive && !LocalSquadManager5_209.IsAiBot(p1Gate));
             bool p1ReadyForGate = livingHumansGate.Count > 0 ? p1DeadOrReady : (p1Gate != null && cm.IsPlayerReadyToEndTurn(p1Gate));
+            bool wasWaitingForHuman = HumanFirstTurnGate.IsWaitingForP1;
             HumanFirstTurnGate.GateState gateState = HumanFirstTurnGate.Evaluate(
-                HumanFirstTurnGate.WaitForHumanFirstEnabled,
+                FlowCoordinator.IsSequentialBotTurnEffective(),
                 isHeadlessOrAutoP1,
                 true,
                 true,
@@ -6530,6 +6531,10 @@ namespace AiTeammate
             {
                 _playPhaseIdleSinceSec = 0.0;
                 return false;
+            }
+            if (wasWaitingForHuman && gateState == HumanFirstTurnGate.GateState.ReleasedForRound)
+            {
+                _p2NativeNextActionAt = 0.0;
             }
 
             // v1.2.5 P0: Protect P1 drag/choice window from Bot enqueue preemption (with 4.0s deadlock cap).

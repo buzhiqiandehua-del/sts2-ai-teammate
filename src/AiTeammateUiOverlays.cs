@@ -233,7 +233,130 @@ namespace AiTeammate
 
 		private bool _isCollapsed = true;
 
-		public static readonly string[] SupportedToggleButtons = new string[3] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅", "协同: 同步配合/等我先手 [F10]" };
+		public static readonly string[] SupportedToggleButtons = new string[3] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅", "顺序出牌: 开/关 [F10]" };
+
+		private static double _lastEnsureInitAttemptSec = -10.0;
+
+		public static void GetControlMetrics(
+			bool isMobile,
+			out float foldWidth,
+			out float foldHeight,
+			out float btnWidth,
+			out float btnHeight,
+			out int titleFontSize,
+			out int foldFontSize,
+			out int btnFontSize)
+		{
+			if (isMobile)
+			{
+				foldWidth = 48f;
+				foldHeight = 36f;
+				btnWidth = 220f;
+				btnHeight = 40f;
+				titleFontSize = 16;
+				foldFontSize = 15;
+				btnFontSize = 15;
+			}
+			else
+			{
+				foldWidth = 26f;
+				foldHeight = 22f;
+				btnWidth = 185f;
+				btnHeight = 28f;
+				titleFontSize = 12;
+				foldFontSize = 11;
+				btnFontSize = 13;
+			}
+		}
+
+		public static void ComputeAnchoredPanelPosition(
+			float viewportWidth,
+			float viewportHeight,
+			float panelWidth,
+			float panelHeight,
+			bool isMobile,
+			float safeLeft,
+			float safeTop,
+			float safeRight,
+			float safeBottom,
+			out float posX,
+			out float posY)
+		{
+			float vw = (viewportWidth > 1f) ? viewportWidth : 1280f;
+			float vh = (viewportHeight > 1f) ? viewportHeight : 720f;
+			float pw = Math.Max(40f, panelWidth);
+			float ph = Math.Max(28f, panelHeight);
+			float effLeft = (safeLeft > 0f && safeLeft < vw * 0.45f) ? safeLeft : 0f;
+			float effTop = (safeTop > 0f && safeTop < vh * 0.45f) ? safeTop : 0f;
+			float effRight = (safeRight > effLeft + pw && safeRight <= vw) ? safeRight : vw;
+			float effBottom = (safeBottom > effTop + ph && safeBottom <= vh) ? safeBottom : vh;
+			float marginRight = isMobile ? 32f : 20f;
+			float topOffset = isMobile ? Math.Max(effTop + 88f, 96f) : Math.Max(effTop + 60f, 60f);
+			float minX = effLeft + 8f;
+			float maxX = Math.Max(minX, effRight - pw - 8f);
+			float minY = effTop + 8f;
+			float maxY = Math.Max(minY, effBottom - ph - 8f);
+			float targetX = effRight - pw - marginRight;
+			float targetY = topOffset;
+			posX = Math.Max(minX, Math.Min(targetX, maxX));
+			posY = Math.Max(minY, Math.Min(targetY, maxY));
+		}
+
+		private static void TryGetViewportSafeRect(Vector2 viewportSize, out float safeLeft, out float safeTop, out float safeRight, out float safeBottom)
+		{
+			safeLeft = 0f;
+			safeTop = 0f;
+			safeRight = viewportSize.X;
+			safeBottom = viewportSize.Y;
+			try
+			{
+				Rect2I safeArea = DisplayServer.GetDisplaySafeArea();
+				Vector2I winSize = DisplayServer.WindowGetSize();
+				if (safeArea.Size.X > 0 && safeArea.Size.Y > 0 && winSize.X > 0 && winSize.Y > 0 && viewportSize.X > 0f && viewportSize.Y > 0f)
+				{
+					float scaleX = viewportSize.X / (float)winSize.X;
+					float scaleY = viewportSize.Y / (float)winSize.Y;
+					safeLeft = Math.Max(0f, (float)safeArea.Position.X * scaleX);
+					safeTop = Math.Max(0f, (float)safeArea.Position.Y * scaleY);
+					safeRight = Math.Min(viewportSize.X, (float)(safeArea.Position.X + safeArea.Size.X) * scaleX);
+					safeBottom = Math.Min(viewportSize.Y, (float)(safeArea.Position.Y + safeArea.Size.Y) * scaleY);
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static bool EnsureInitialized()
+		{
+			try
+			{
+				if (HeadlessClimbRuntime.IsHeadlessActive)
+				{
+					return false;
+				}
+				if (_instance != null && GodotObject.IsInstanceValid(_instance))
+				{
+					if (!_instance.IsInsideTree())
+					{
+						SceneTree st = Engine.GetMainLoop() as SceneTree;
+						if (st != null && st.Root != null && _instance.GetParent() == null)
+						{
+							st.Root.CallDeferred("add_child", _instance);
+							BattleTraceRecorder.SafePrint("[AiTeammate][UI] toggle-overlay re-attached to SceneTree.Root");
+						}
+					}
+					return true;
+				}
+				Initialize();
+				return _instance != null && GodotObject.IsInstanceValid(_instance);
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][UI] EnsureInitialized error: " + ex.Message);
+				return false;
+			}
+		}
 
 		public static bool IsReviewUiDebugEnabled()
 		{
@@ -302,11 +425,21 @@ namespace AiTeammate
 				if (_instance == null || !GodotObject.IsInstanceValid(_instance))
 				{
 					SceneTree sceneTree = Engine.GetMainLoop() as SceneTree;
+					if (sceneTree == null || sceneTree.Root == null)
+					{
+						BattleTraceRecorder.SafePrint("[AiTeammate][UI] toggle-overlay deferred: SceneTree.Root not ready yet");
+						return;
+					}
 					if (sceneTree != null && sceneTree.Root != null)
 					{
+						bool isMobile = FlowCoordinator.IsMobilePlatform();
+						float foldW, foldH, btnW, btnH;
+						int titleFont, foldFont, btnFont;
+						GetControlMetrics(isMobile, out foldW, out foldH, out btnW, out btnH, out titleFont, out foldFont, out btnFont);
 						_instance = new AiTeammateUiToggleOverlay();
 						_instance.Name = "AiTeammateUiToggleOverlay";
-						_instance.Layer = 125;
+						_instance.Layer = 128;
+						_instance.FollowViewportEnabled = false;
 						_instance.Visible = true;
 						_instance._root = new Control();
 						_instance._root.Name = "RootControl";
@@ -317,34 +450,34 @@ namespace AiTeammate
 						_instance._panel.Name = "TogglePanel";
 						_instance._panel.MouseFilter = Control.MouseFilterEnum.Stop;
 						StyleBoxFlat styleBoxFlat = new StyleBoxFlat();
-						styleBoxFlat.BgColor = new Color(0.08f, 0.1f, 0.16f, 0.65f);
+						styleBoxFlat.BgColor = new Color(0.08f, 0.1f, 0.16f, isMobile ? 0.82f : 0.65f);
 						styleBoxFlat.BorderColor = new Color(0.35f, 0.45f, 0.65f, 0.9f);
-						styleBoxFlat.SetBorderWidthAll(1);
-						styleBoxFlat.SetCornerRadiusAll(6);
-						styleBoxFlat.ContentMarginLeft = 8f;
-						styleBoxFlat.ContentMarginRight = 8f;
-						styleBoxFlat.ContentMarginTop = 6f;
-						styleBoxFlat.ContentMarginBottom = 6f;
+						styleBoxFlat.SetBorderWidthAll(isMobile ? 2 : 1);
+						styleBoxFlat.SetCornerRadiusAll(8);
+						styleBoxFlat.ContentMarginLeft = isMobile ? 10f : 8f;
+						styleBoxFlat.ContentMarginRight = isMobile ? 10f : 8f;
+						styleBoxFlat.ContentMarginTop = isMobile ? 8f : 6f;
+						styleBoxFlat.ContentMarginBottom = isMobile ? 8f : 6f;
 						_instance._panelStyle = styleBoxFlat;
 						_instance._panel.AddThemeStyleboxOverride("panel", styleBoxFlat);
 						_instance._vbox = new VBoxContainer();
-						_instance._vbox.AddThemeConstantOverride("separation", 4);
+						_instance._vbox.AddThemeConstantOverride("separation", isMobile ? 8 : 4);
 						_instance._vbox.MouseFilter = Control.MouseFilterEnum.Pass;
 						_instance._panel.AddChild(_instance._vbox, false, InternalMode.Disabled);
 						_instance._header = new HBoxContainer();
-						_instance._header.AddThemeConstantOverride("separation", 6);
+						_instance._header.AddThemeConstantOverride("separation", isMobile ? 8 : 6);
 						_instance._header.MouseFilter = Control.MouseFilterEnum.Pass;
 						_instance._titleLabel = new Label();
 						_instance._titleLabel.Text = "AI";
-						_instance._titleLabel.AddThemeFontSizeOverride("font_size", 12);
+						_instance._titleLabel.AddThemeFontSizeOverride("font_size", titleFont);
 						_instance._titleLabel.AddThemeColorOverride("font_color", new Color(0.85f, 0.9f, 1f, 0.95f));
 						_instance._titleLabel.MouseFilter = Control.MouseFilterEnum.Pass;
 						_instance._titleLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
 						_instance._header.AddChild(_instance._titleLabel, false, InternalMode.Disabled);
 						_instance._btnFold = new Button();
 						_instance._btnFold.Text = "[+]";
-						_instance._btnFold.CustomMinimumSize = new Vector2(26f, 22f);
-						_instance._btnFold.AddThemeFontSizeOverride("font_size", 11);
+						_instance._btnFold.CustomMinimumSize = new Vector2(foldW, foldH);
+						_instance._btnFold.AddThemeFontSizeOverride("font_size", foldFont);
 						_instance._btnFold.FocusMode = Control.FocusModeEnum.None;
 						_instance._btnFold.Pressed += _instance.OnFoldPressed;
 						_instance._header.AddChild(_instance._btnFold, false, InternalMode.Disabled);
@@ -353,8 +486,8 @@ namespace AiTeammate
 						if (debugSearchTree)
 						{
 							_instance._btnSearchTree = new Button();
-							_instance._btnSearchTree.CustomMinimumSize = new Vector2(175f, 28f);
-							_instance._btnSearchTree.AddThemeFontSizeOverride("font_size", 12);
+							_instance._btnSearchTree.CustomMinimumSize = new Vector2(btnW, btnH);
+							_instance._btnSearchTree.AddThemeFontSizeOverride("font_size", btnFont);
 							_instance._btnSearchTree.FocusMode = Control.FocusModeEnum.None;
 							_instance._btnSearchTree.TooltipText = "切换 AiTeammate 搜索树透视面板 (F6)";
 							_instance._btnSearchTree.Pressed += OnSearchTreePressed;
@@ -363,8 +496,8 @@ namespace AiTeammate
 						if (IsReviewUiDebugEnabled())
 						{
 							_instance._btnReviewPause = new Button();
-							_instance._btnReviewPause.CustomMinimumSize = new Vector2(185f, 28f);
-							_instance._btnReviewPause.AddThemeFontSizeOverride("font_size", 13);
+							_instance._btnReviewPause.CustomMinimumSize = new Vector2(btnW, btnH);
+							_instance._btnReviewPause.AddThemeFontSizeOverride("font_size", btnFont);
 							_instance._btnReviewPause.FocusMode = Control.FocusModeEnum.None;
 							_instance._btnReviewPause.TooltipText = "测试审阅三档开关：关(默认) / 首回合 / 每回合逐轮暂停审阅";
 							_instance._btnReviewPause.Pressed += OnReviewPausePressed;
@@ -375,38 +508,38 @@ namespace AiTeammate
 							FlowCoordinator.CurrentReviewMode = FlowCoordinator.CombatReviewMode.Off;
 						}
 						_instance._btnHoldKill = new Button();
-						_instance._btnHoldKill.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnHoldKill.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnHoldKill.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnHoldKill.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnHoldKill.FocusMode = Control.FocusModeEnum.None;
 						_instance._btnHoldKill.TooltipText = "当前战斗禁杀开关：开启后 AI 不抢人头，战斗结束自动复位 (F9)";
 						_instance._btnHoldKill.Pressed += OnHoldKillPressed;
 						_instance._vbox.AddChild(_instance._btnHoldKill, false, InternalMode.Disabled);
 						_instance._btnPerfMode = new Button();
-						_instance._btnPerfMode.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnPerfMode.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnPerfMode.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnPerfMode.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnPerfMode.FocusMode = Control.FocusModeEnum.None;
 						_instance._btnPerfMode.TooltipText = "战斗算力模式：高性能(CrossAttn精排) / 流畅(低配省电，跳过精排并收紧40%搜索上限)";
 						_instance._btnPerfMode.Pressed += OnPerfModePressed;
 						_instance._vbox.AddChild(_instance._btnPerfMode, false, InternalMode.Disabled);
 						_instance._btnCoopSyncMode = new Button();
-						_instance._btnCoopSyncMode.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnCoopSyncMode.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnCoopSyncMode.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnCoopSyncMode.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnCoopSyncMode.FocusMode = Control.FocusModeEnum.None;
-						_instance._btnCoopSyncMode.TooltipText = "协同节奏：同步配合 / 等我先手（每回合等人类打完或按 F7 / 结束回合再放行 AI）(F10)";
+						_instance._btnCoopSyncMode.TooltipText = "顺序出牌模式：开启后等真人玩家点击结束回合再由 AI 顺序出牌，零抢帧不卡顿 (F10)";
 						_instance._btnCoopSyncMode.Pressed += OnCoopSyncModePressed;
 						_instance._vbox.AddChild(_instance._btnCoopSyncMode, false, InternalMode.Disabled);
 						_instance._btnReleaseAiTurn = new Button();
-						_instance._btnReleaseAiTurn.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnReleaseAiTurn.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnReleaseAiTurn.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnReleaseAiTurn.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnReleaseAiTurn.FocusMode = Control.FocusModeEnum.None;
-						_instance._btnReleaseAiTurn.Text = "放行 AI 行动 [F7]";
-						_instance._btnReleaseAiTurn.TooltipText = "在『等我先手』模式下立即放行全体 AI 队友执行本回合操作 (F7)";
+						_instance._btnReleaseAiTurn.Text = isMobile ? "放行 AI 行动" : "放行 AI 行动 [F7]";
+						_instance._btnReleaseAiTurn.TooltipText = "在『顺序出牌』模式下立即放行全体 AI 队友执行本回合操作 (F7)";
 						_instance._btnReleaseAiTurn.Visible = false;
 						_instance._btnReleaseAiTurn.Pressed += OnReleaseAiTurnPressed;
 						_instance._vbox.AddChild(_instance._btnReleaseAiTurn, false, InternalMode.Disabled);
 						_instance._btnLocalRoomRestart = new Button();
-						_instance._btnLocalRoomRestart.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnLocalRoomRestart.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnLocalRoomRestart.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnLocalRoomRestart.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnLocalRoomRestart.FocusMode = Control.FocusModeEnum.None;
 						_instance._btnLocalRoomRestart.Text = LocalRoomRestartSlController.LabelIdle;
 						_instance._btnLocalRoomRestart.TooltipText = "重载本房间入口存档并自动重连本地 AI 队友（需 2.5 秒内二次点击确认；仅本地 AI 联机生效）";
@@ -414,8 +547,8 @@ namespace AiTeammate
 						_instance._btnLocalRoomRestart.Pressed += OnLocalRoomRestartPressed;
 						_instance._vbox.AddChild(_instance._btnLocalRoomRestart, false, InternalMode.Disabled);
 						_instance._btnForceTreasurePick = new Button();
-						_instance._btnForceTreasurePick.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnForceTreasurePick.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnForceTreasurePick.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnForceTreasurePick.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnForceTreasurePick.FocusMode = Control.FocusModeEnum.None;
 						_instance._btnForceTreasurePick.Text = "强制AI选遗物";
 						_instance._btnForceTreasurePick.TooltipText = "检测到宝箱房 AI 超过 3 秒未完成选遗物：点击立即强制所有未投票 AI 选定遗物并推进";
@@ -424,10 +557,10 @@ namespace AiTeammate
 						_instance._btnForceTreasurePick.Pressed += OnForceTreasurePickPressed;
 						_instance._vbox.AddChild(_instance._btnForceTreasurePick, false, InternalMode.Disabled);
 						_instance._btnExportBugReport = new Button();
-						_instance._btnExportBugReport.CustomMinimumSize = new Vector2(185f, 28f);
-						_instance._btnExportBugReport.AddThemeFontSizeOverride("font_size", 13);
+						_instance._btnExportBugReport.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnExportBugReport.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnExportBugReport.FocusMode = Control.FocusModeEnum.None;
-						_instance._btnExportBugReport.Text = "打包排障日志 [F11]";
+						_instance._btnExportBugReport.Text = isMobile ? "打包排障日志" : "打包排障日志 [F11]";
 						_instance._btnExportBugReport.TooltipText = "一键将当前 godot.log + 房间/Mod/权重快照打包到桌面（黑屏时直接按 F11 同样生效）";
 						_instance._btnExportBugReport.Visible = false;
 						_instance._btnExportBugReport.Pressed += OnExportBugReportPressed;
@@ -540,11 +673,14 @@ namespace AiTeammate
 						_instance._root.AddChild(_instance._panel, false, InternalMode.Disabled);
 						sceneTree.Root.CallDeferred("add_child", _instance);
 						Vector2 size = sceneTree.Root.GetVisibleRect().Size;
-						float x = ((size.X > 300f) ? (size.X - 220f) : 10f);
-						_instance._panel.Position = new Vector2(x, 60f);
+						float safeL, safeT, safeR, safeB;
+						TryGetViewportSafeRect(size, out safeL, out safeT, out safeR, out safeB);
+						float initX, initY;
+						ComputeAnchoredPanelPosition(size.X, size.Y, isMobile ? 120f : 80f, isMobile ? 52f : 36f, isMobile, safeL, safeT, safeR, safeB, out initX, out initY);
+						_instance._panel.Position = new Vector2(initX, initY);
 						RegisterHotkeys();
 						UpdateButtons();
-						GD.Print("[AiTeammate][UI] toggle-overlay-ready (CanvasLayer Layer=125, always-visible)");
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] toggle-overlay-ready (CanvasLayer Layer=128, mobile={0}, pos={1:F0},{2:F0})", isMobile, initX, initY));
 					}
 				}
 			}
@@ -627,14 +763,69 @@ namespace AiTeammate
 			if (inputEventMouseMotion != null && _isDragging)
 			{
 				Vector2 position = inputEventMouseMotion.GlobalPosition - _dragOffset;
-				Vector2 vector = ((_root != null) ? _root.GetViewportRect().Size : Vector2.Zero);
-				if (vector.X > 0f && vector.Y > 0f)
-				{
-					position.X = Math.Max(0f, Math.Min(position.X, vector.X - _panel.Size.X));
-					position.Y = Math.Max(0f, Math.Min(position.Y, vector.Y - _panel.Size.Y));
-				}
-				_panel.Position = position;
+				ClampPanelPositionToViewport(position);
 			}
+			InputEventScreenTouch touch = @event as InputEventScreenTouch;
+			if (touch != null)
+			{
+				if (touch.Pressed)
+				{
+					_isDragging = true;
+					_hasUserDragged = true;
+					_dragOffset = touch.Position - _panel.Position;
+				}
+				else
+				{
+					_isDragging = false;
+				}
+			}
+			InputEventScreenDrag drag = @event as InputEventScreenDrag;
+			if (drag != null && _isDragging)
+			{
+				Vector2 position = drag.Position - _dragOffset;
+				ClampPanelPositionToViewport(position);
+			}
+		}
+
+		private void ClampPanelPositionToViewport(Vector2 position)
+		{
+			if (_panel == null) return;
+			Vector2 vector = ((_root != null) ? _root.GetViewportRect().Size : Vector2.Zero);
+			if (vector.X > 0f && vector.Y > 0f)
+			{
+				position.X = Math.Max(0f, Math.Min(position.X, Math.Max(0f, vector.X - _panel.Size.X)));
+				position.Y = Math.Max(0f, Math.Min(position.Y, Math.Max(0f, vector.Y - _panel.Size.Y)));
+			}
+			_panel.Position = position;
+		}
+
+		private void RepositionPanelAnchored()
+		{
+			if (_hasUserDragged || _root == null || _panel == null)
+			{
+				return;
+			}
+			Vector2 size = _root.GetViewportRect().Size;
+			if (size.X <= 100f || size.Y <= 100f)
+			{
+				return;
+			}
+			bool isMobile = FlowCoordinator.IsMobilePlatform();
+			float safeL, safeT, safeR, safeB;
+			TryGetViewportSafeRect(size, out safeL, out safeT, out safeR, out safeB);
+			float panelW = (_panel.Size.X > 10f) ? _panel.Size.X : (isMobile ? 120f : 80f);
+			float panelH = (_panel.Size.Y > 10f) ? _panel.Size.Y : (isMobile ? 52f : 36f);
+			float targetX, targetY;
+			ComputeAnchoredPanelPosition(size.X, size.Y, panelW, panelH, isMobile, safeL, safeT, safeR, safeB, out targetX, out targetY);
+			if (Math.Abs(_panel.Position.X - targetX) > 4f || Math.Abs(_panel.Position.Y - targetY) > 4f)
+			{
+				_panel.Position = new Vector2(targetX, targetY);
+			}
+		}
+
+		public override void _Ready()
+		{
+			RepositionPanelAnchored();
 		}
 
 		private void ApplyCollapsedState()
@@ -846,9 +1037,12 @@ namespace AiTeammate
 			}
 			if (_instance._btnCoopSyncMode != null)
 			{
-				bool waitFirst = FlowCoordinator.WaitForHumanFirst;
-				_instance._btnCoopSyncMode.Text = (waitFirst ? "协同: 等我先手 [F10]" : "协同: 同步配合 [F10]");
-				_instance._btnCoopSyncMode.AddThemeColorOverride("font_color", waitFirst ? new Color(1f, 0.82f, 0.35f) : new Color(0.75f, 0.9f, 1f, 0.95f));
+				bool seqOn = FlowCoordinator.SequentialBotTurn;
+				bool isMobileUi = FlowCoordinator.IsMobilePlatform();
+				_instance._btnCoopSyncMode.Text = isMobileUi
+					? (seqOn ? "顺序出牌: 开" : "顺序出牌: 关")
+					: (seqOn ? "顺序出牌: 开 [F10]" : "顺序出牌: 关 [F10]");
+				_instance._btnCoopSyncMode.AddThemeColorOverride("font_color", seqOn ? new Color(1f, 0.82f, 0.35f) : new Color(0.75f, 0.9f, 1f, 0.95f));
 			}
 			if (_instance._btnReleaseAiTurn != null)
 			{
@@ -1602,8 +1796,16 @@ namespace AiTeammate
 			try
 			{
 				if (HeadlessClimbRuntime.IsHeadlessActive) return;
-				if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
 				double slNowSec = LocalRoomRestartSlController.NowSeconds();
+				if (_instance == null || !GodotObject.IsInstanceValid(_instance) || !_instance.IsInsideTree())
+				{
+					if ((slNowSec - _lastEnsureInitAttemptSec) >= 0.5)
+					{
+						_lastEnsureInitAttemptSec = slNowSec;
+						EnsureInitialized();
+					}
+					if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
+				}
 				if (_lastLiveUiSyncAtSec >= 0.0 && (slNowSec - _lastLiveUiSyncAtSec) < 0.1) return;
 				_lastLiveUiSyncAtSec = slNowSec;
 				bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
@@ -1673,19 +1875,7 @@ namespace AiTeammate
 				return;
 			}
 			_uiStatePollAccumSec = 0.0;
-			if (!_hasUserDragged && _root != null && _panel != null)
-			{
-				Vector2 size = _root.GetViewportRect().Size;
-				if (size.X > 400f && size.Y > 300f)
-				{
-					float num = size.X - _panel.Size.X - 20f;
-					float num2 = 60f;
-					if (Math.Abs(_panel.Position.X - num) > 20f || Math.Abs(_panel.Position.Y - num2) > 20f)
-					{
-						_panel.Position = new Vector2(num, num2);
-					}
-				}
-			}
+			RepositionPanelAnchored();
 			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
 			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
 			double slNowSec = LocalRoomRestartSlController.NowSeconds();
