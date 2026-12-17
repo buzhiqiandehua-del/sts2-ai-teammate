@@ -8,13 +8,14 @@ Two-stage decoupled, resumable pipeline reusing headless_climb_runner.py & run_a
       flushing results to scratch/exp_v13/phase2/baseline_cache.jsonl.
       Applies stomp throttling (team_hp_loss == 0 and turns <= 2 and win) <= 15%.
   - Stage B (Parallel Counterfactual Expansion):
-      Selects up to 4 high-leverage, diverse branch points per snapshot using real
-      (turn, actor_net_id, decision_seq) from baseline trace, expands candRank=1
-      (and candRank=2 when margin(0,2) <= 25 and distinct from rank1) via
-      AITEAMMATE_FORCE_BRANCH=turn:actor:seq:rank across 4 isolated workers.
-      Idempotently deduplicates on (snapshot_id, decision_id, cand_rank_b), flushes
-      every completed rollout immediately to raw_rollouts.jsonl, and writes filtered
-      pairs (abs(delta_cost) > 1) to clean_pairs_v13.jsonl and pairs_v13.jsonl.
+      Selects dynamic per-snapshot expansion budgets (1/2/4/6 by baseline HP loss,
+      deaths, or defeat) using real (turn, actor_net_id, decision_seq) from baseline
+      trace, tightening rank1 margin_top1_top2 <= 15.0 and rank2 real score gap
+      (base_score_a - base_score_b) <= 15.0 via AITEAMMATE_FORCE_BRANCH=turn:actor:seq:rank
+      across 4 isolated workers. Idempotently deduplicates on
+      (snapshot_id, decision_id, cand_rank_b), flushes every completed rollout
+      immediately to raw_rollouts.jsonl, and writes filtered pairs (abs(delta_cost) > 1)
+      to clean_pairs_v13.jsonl and pairs_v13.jsonl.
 """
 
 from __future__ import annotations
@@ -45,11 +46,14 @@ import collect_train_snapshots_v13 as step1  # noqa: E402
 
 DEFAULT_SNAPSHOT_DIR = r"F:\dev\AiTeammate\scratch\exp_v13\train_snapshots_act2"
 DEFAULT_OUT_DIR = r"F:\dev\AiTeammate\scratch\exp_v13\phase2"
+DEFAULT_FULL_OUT_DIR = r"F:\dev\AiTeammate\scratch\exp_v13\phase2_full"
 
 COST_DEAD_ALLY_WEIGHT = 40.0
 COST_DEFEAT_PENALTY = 150.0
 CLEAN_DELTA_COST_MIN = 1.0
 STOMP_MAX_RATIO = 0.15
+DEFAULT_MARGIN_MAX = 15.0
+RANK2_BASE_SCORE_GAP_MAX = 15.0
 
 # PostSimCandidateFeatures5_313.cs exact feature indices (39-dim cf)
 CF_IDX_POST_BLOCK = 0
@@ -271,7 +275,7 @@ def compute_branch_priority_score(
         swap_penalty = 2.0
 
     # 4. Narrow margin bonus (closer to 0 = higher priority)
-    narrow_w = 1.5 * max(0.0, 1.0 - min(max(0.0, float(margin)), 25.0) / 25.0)
+    narrow_w = 1.5 * max(0.0, 1.0 - min(max(0.0, float(margin)), DEFAULT_MARGIN_MAX) / DEFAULT_MARGIN_MAX)
 
     total = turn_w + dmg_w + tactical_diff + target_switch_bonus + narrow_w - swap_penalty
     return {
@@ -409,13 +413,44 @@ def parse_trace_summary(trace_path: Path) -> Dict[str, Any]:
     }
 
 
+def compute_snapshot_branch_budget(trace_info: Dict[str, Any]) -> Tuple[int, bool]:
+    """Allocate per-snapshot expansion budget and rank2 eligibility by baseline combat pressure.
+
+    Returns (max_expansions, allow_rank2_fallback):
+      - team_hp_loss >= 25 or dead_allies > 0 or defeat -> (6, True)
+      - team_hp_loss == 0 and turns <= 2               -> (1, False)
+      - team_hp_loss <= 10                             -> (2, False)
+      - 10 < team_hp_loss < 25                         -> (4, True)
+    """
+    if "team_hp_loss" not in trace_info:
+        return (4, True)
+
+    hp_loss = int(trace_info.get("team_hp_loss", 0) or 0)
+    turns = int(trace_info.get("turns", 0) or 0)
+    dead_allies = int(trace_info.get("dead_allies", 0) or 0)
+    win = bool(trace_info.get("win", True))
+
+    if dead_allies > 0 or (not win) or hp_loss >= 25:
+        return (6, True)
+    if hp_loss == 0 and turns <= 2:
+        return (1, False)
+    if hp_loss <= 10:
+        return (2, False)
+    return (4, True)
+
+
 def select_branch_candidates_from_trace(
     trace_info: Dict[str, Any],
-    max_branches: int = 4,
-    margin_max: float = 25.0,
+    max_branches: Optional[int] = None,
+    margin_max: float = DEFAULT_MARGIN_MAX,
     require_first_step_diff: bool = True,
 ) -> List[Dict[str, Any]]:
     """Filter & prioritize high-leverage branch decisions from a parsed baseline trace."""
+    dyn_budget, allow_rank2 = compute_snapshot_branch_budget(trace_info)
+    budget = dyn_budget if max_branches is None else int(max_branches)
+    if budget <= 0:
+        return []
+
     beam_events = trace_info.get("beam_events") or []
     scored_points: List[Dict[str, Any]] = []
 
@@ -483,39 +518,49 @@ def select_branch_candidates_from_trace(
             max_ally_net_incoming=ally_inc,
         )
 
+        base_score_a = float(rank0.get("base_score", 0.0) or 0.0)
+        base_score_b1 = float(rank1.get("base_score", 0.0) or 0.0)
         expansions: List[Dict[str, Any]] = [
             {
                 "cand_rank_b": 1,
                 "steps_b": steps1,
-                "base_score_b": float(rank1.get("base_score", 0.0) or 0.0),
+                "base_score_b": base_score_b1,
+                "pair_score_gap": round(base_score_a - base_score_b1, 4),
                 "cf_b": [float(x) for x in cf1],
                 "cf_l1_diff": round(compute_cf_l1_diff(cf0, cf1), 6),
             }
         ]
 
-        # Optionally supplement candRank=2 iff margin(rank0, rank2) <= 25 and rank2 clearly differs from rank1
-        if len(by_pre) >= 3:
+        # Prepare optional candRank=2 fallback (used only when distinct rank1 decision points < budget)
+        rank2_candidate: Optional[Dict[str, Any]] = None
+        if allow_rank2 and len(by_pre) >= 3:
             rank2 = by_pre[2]
             cf2 = rank2.get("cf")
             steps2 = list(rank2.get("steps") or [])
             if isinstance(cf2, list) and len(cf2) == 39 and steps2 and steps2 != steps0:
                 margin_02 = float(rank0.get("final_score", 0.0) or 0.0) - float(rank2.get("final_score", 0.0) or 0.0)
+                base_score_b2 = float(rank2.get("base_score", 0.0) or 0.0)
+                score_gap_02 = base_score_a - base_score_b2
                 first_diff_ok = (not require_first_step_diff) or (steps2[0] != steps0[0])
                 distinct_from_r1 = (
                     steps2 != steps1
                     and steps2[0] != steps1[0]
                     and (compute_tactical_cf_diff(cf1, cf2) >= 0.10 or compute_cf_l1_diff(cf1, cf2) >= 0.15)
                 )
-                if 0.0 < margin_02 <= float(margin_max) and first_diff_ok and distinct_from_r1:
-                    expansions.append(
-                        {
-                            "cand_rank_b": 2,
-                            "steps_b": steps2,
-                            "base_score_b": float(rank2.get("base_score", 0.0) or 0.0),
-                            "cf_b": [float(x) for x in cf2],
-                            "cf_l1_diff": round(compute_cf_l1_diff(cf0, cf2), 6),
-                        }
-                    )
+                if (
+                    0.0 < margin_02 <= float(margin_max)
+                    and score_gap_02 <= RANK2_BASE_SCORE_GAP_MAX
+                    and first_diff_ok
+                    and distinct_from_r1
+                ):
+                    rank2_candidate = {
+                        "cand_rank_b": 2,
+                        "steps_b": steps2,
+                        "base_score_b": base_score_b2,
+                        "pair_score_gap": round(score_gap_02, 4),
+                        "cf_b": [float(x) for x in cf2],
+                        "cf_l1_diff": round(compute_cf_l1_diff(cf0, cf2), 6),
+                    }
 
         scored_points.append(
             {
@@ -527,25 +572,26 @@ def select_branch_candidates_from_trace(
                 "margin": round(margin, 4),
                 "ctx_f": [float(x) for x in ctx_f],
                 "steps_a": steps0,
-                "base_score_a": float(rank0.get("base_score", 0.0) or 0.0),
+                "base_score_a": base_score_a,
                 "cf_a": [float(x) for x in cf0],
                 "priority_score": prio["total"],
                 "priority_breakdown": prio,
                 "expansions": expansions,
+                "_rank2_candidate": rank2_candidate,
             }
         )
 
-    if not scored_points or max_branches <= 0:
+    if not scored_points:
         return []
 
-    # Greedy diversity-aware selection spreading across turns and actors
+    # Greedy diversity-aware selection spreading across turns and actors (rank1 first)
     remaining = list(scored_points)
     selected: List[Dict[str, Any]] = []
     seen_turns: Set[int] = set()
     seen_actors: Set[int] = set()
     seen_pairs: Set[Tuple[int, int]] = set()
 
-    while remaining and len(selected) < int(max_branches):
+    while remaining and len(selected) < budget:
         best_idx = 0
         best_val = -1e18
         for idx, pt in enumerate(remaining):
@@ -567,6 +613,20 @@ def select_branch_candidates_from_trace(
         seen_turns.add(int(chosen["turn"]))
         seen_actors.add(int(chosen["actor_net_id"]))
         seen_pairs.add((int(chosen["turn"]), int(chosen["actor_net_id"])))
+
+    # Fallback: supplement rank2 only if distinct rank1 decision points < budget and allow_rank2 is True
+    total_expansions = sum(len(pt["expansions"]) for pt in selected)
+    if allow_rank2 and total_expansions < budget:
+        for pt in selected:
+            if total_expansions >= budget:
+                break
+            r2 = pt.get("_rank2_candidate")
+            if r2 is not None:
+                pt["expansions"].append(r2)
+                total_expansions += 1
+
+    for pt in selected:
+        pt.pop("_rank2_candidate", None)
 
     return selected
 
@@ -642,6 +702,9 @@ def build_pair_record(
     cost_b = compute_team_cost(hp_loss_b, dead_b, not win_b)
     delta_cost = round(cost_b - cost_a, 4)
 
+    base_score_a = float(branch["base_score_a"])
+    base_score_b = float(exp["base_score_b"])
+
     return {
         "snapshot_id": baseline["snapshot_id"],
         "seed": int(baseline["seed"]),
@@ -654,8 +717,9 @@ def build_pair_record(
         "cand_rank_b": int(exp["cand_rank_b"]),
         "steps_a": branch["steps_a"],
         "steps_b": exp["steps_b"],
-        "base_score_a": float(branch["base_score_a"]),
-        "base_score_b": float(exp["base_score_b"]),
+        "base_score_a": base_score_a,
+        "base_score_b": base_score_b,
+        "pair_score_gap": round(base_score_a - base_score_b, 4),
         "margin": float(branch["margin"]),
         "ctx_f": branch["ctx_f"],
         "cf_a": branch["cf_a"],
@@ -1047,6 +1111,7 @@ def run_stage_b(
     kept_baselines: List[Dict[str, Any]],
     out_dir: Path,
     args: argparse.Namespace,
+    cache_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Stage B: expand counterfactual branches in parallel and flush raw/clean/pairs JSONL."""
     raw_path = out_dir / "raw_rollouts.jsonl"
@@ -1158,7 +1223,13 @@ def run_stage_b(
 
         _execute_parallel_rollouts(tasks, args, _on_cf_done, label="stageB")
 
-    return summarize_phase2_outputs(raw_path, clean_path, failed_path, stats)
+    return summarize_phase2_outputs(
+        raw_path,
+        clean_path,
+        failed_path,
+        stats,
+        cache_path=cache_path or (out_dir / "baseline_cache.jsonl"),
+    )
 
 
 def summarize_phase2_outputs(
@@ -1166,10 +1237,20 @@ def summarize_phase2_outputs(
     clean_path: Path,
     failed_path: Path,
     run_stats: Optional[Dict[str, Any]] = None,
+    cache_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    raw_recs = read_jsonl_records(raw_path)
-    clean_recs = read_jsonl_records(clean_path)
-    failed_recs = read_jsonl_records(failed_path)
+    raw_path_abs = Path(raw_path).resolve()
+    clean_path_abs = Path(clean_path).resolve()
+    failed_path_abs = Path(failed_path).resolve()
+    cache_path_abs = (
+        Path(cache_path).resolve()
+        if cache_path is not None
+        else (raw_path_abs.parent / "baseline_cache.jsonl").resolve()
+    )
+
+    raw_recs = read_jsonl_records(raw_path_abs)
+    clean_recs = read_jsonl_records(clean_path_abs)
+    failed_recs = read_jsonl_records(failed_path_abs)
 
     total_attempts = len(raw_recs) + len(failed_recs)
     hit_ok = sum(1 for r in raw_recs if int(r.get("forced_hit_count", 0)) == 1) + sum(
@@ -1179,6 +1260,11 @@ def summarize_phase2_outputs(
 
     neg_cnt = sum(1 for r in clean_recs if float(r.get("delta_cost", 0.0)) < -CLEAN_DELTA_COST_MIN)
     pos_cnt = sum(1 for r in clean_recs if float(r.get("delta_cost", 0.0)) > CLEAN_DELTA_COST_MIN)
+    clean_total = len(clean_recs)
+    unique_clean_snapshots = len({str(r["snapshot_id"]) for r in clean_recs if r.get("snapshot_id")})
+    neg_pct = (100.0 * neg_cnt / clean_total) if clean_total > 0 else 0.0
+    pos_pct = (100.0 * pos_cnt / clean_total) if clean_total > 0 else 0.0
+    neg_pos_dist = f"neg={neg_cnt} ({neg_pct:.1f}%), pos={pos_cnt} ({pos_pct:.1f}%)"
     win_flips = sum(1 for r in clean_recs if bool(r.get("win_flip")))
 
     wall_vals = [float(r.get("wall_sec", 0.0)) for r in raw_recs if float(r.get("wall_sec", 0.0)) > 0]
@@ -1187,10 +1273,14 @@ def summarize_phase2_outputs(
     avg_wall = (sum(wall_vals) / len(wall_vals)) if wall_vals else 0.0
     est_4w_per_hr = (4.0 * 3600.0 / avg_wall) if avg_wall > 0 else 0.0
 
-    clean_ratio = (100.0 * len(clean_recs) / len(raw_recs)) if raw_recs else 0.0
+    clean_ratio = (100.0 * clean_total / len(raw_recs)) if raw_recs else 0.0
     return {
+        "baseline_cache_path": str(cache_path_abs),
+        "raw_rollouts_path": str(raw_path_abs),
+        "clean_pairs_path": str(clean_path_abs),
         "raw_total": len(raw_recs),
-        "clean_total": len(clean_recs),
+        "clean_total": clean_total,
+        "unique_clean_snapshots": unique_clean_snapshots,
         "failed_total": len(failed_recs),
         "forced_hit_ok": hit_ok,
         "forced_hit_attempts": total_attempts,
@@ -1198,6 +1288,7 @@ def summarize_phase2_outputs(
         "clean_ratio_pct": round(clean_ratio, 2),
         "delta_cost_neg_rank_k_wins": neg_cnt,
         "delta_cost_pos_rank0_wins": pos_cnt,
+        "clean_neg_pos_dist": neg_pos_dist,
         "win_flips": win_flips,
         "avg_rollout_sec": round(avg_wall, 2),
         "est_4worker_rollouts_per_hour": round(est_4w_per_hr, 1),
@@ -1207,7 +1298,6 @@ def summarize_phase2_outputs(
 def run_pipeline(args: argparse.Namespace) -> int:
     snap_dir = Path(args.snapshot_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
     cache_path = out_dir / "baseline_cache.jsonl"
 
     valid_snaps, _ = step1.scan_valid_snapshots(snap_dir, party_size=4)
@@ -1220,6 +1310,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             f"workers={args.workers} timescale={args.timescale} out_dir={out_dir}"
         )
         return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     if not valid_snaps:
         print(f"[phase2] ERROR: no valid 4P Act 2 snapshots found in {snap_dir}")
@@ -1258,7 +1350,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             kept_baselines = kept_baselines[:limit]
         print(f"[phase2] Stomp throttle: {stomp_stats}")
 
-        summary = run_stage_b(kept_baselines, out_dir, args)
+        summary = run_stage_b(kept_baselines, out_dir, args, cache_path=cache_path)
 
     print("\n" + "=" * 72)
     print("PHASE 2 COUNTERFACTUAL ROLLOUT SUMMARY")
@@ -1275,17 +1367,20 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     mode_grp.add_argument("--pilot", action="store_true", help="pilot calibration mode (5 snapshots, ~15-20 rollouts)")
     mode_grp.add_argument("--full", action="store_true", help="full overnight collection mode (all snapshots)")
     ap.add_argument("--snapshot-dir", default=DEFAULT_SNAPSHOT_DIR, help="training Act 2 snapshots dir")
-    ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="output directory for Phase 2 JSONL files")
+    ap.add_argument("--out-dir", default=None, help="output directory for Phase 2 JSONL files (default: phase2 for pilot, phase2_full for full)")
     ap.add_argument("--workers", type=int, default=4, help="parallel workers (default 4)")
     ap.add_argument("--timescale", type=float, default=15.0, help="Engine.TimeScale (default 15.0)")
     ap.add_argument("--limit-snapshots", type=int, default=None, help="override max snapshots to process")
-    ap.add_argument("--max-branches-per-snap", type=int, default=4, help="max decision points per snapshot (default 4)")
-    ap.add_argument("--margin-max", type=float, default=25.0, help="max margin_top1_top2 filter (default 25.0)")
+    ap.add_argument("--max-branches-per-snap", type=int, default=None, help="override dynamic expansion budget per snapshot (default: dynamic 1/2/4/6)")
+    ap.add_argument("--margin-max", type=float, default=DEFAULT_MARGIN_MAX, help=f"max margin_top1_top2 filter (default {DEFAULT_MARGIN_MAX})")
     ap.add_argument("--max-wall-sec", type=float, default=300.0, help="hard per-rollout wall timeout seconds (default 300)")
     ap.add_argument("--stall-timeout", type=float, default=90.0, help="in-process stall timeout seconds (default 90)")
     ap.add_argument("--sts2-root", default=None, help="Slay the Spire 2 install directory")
     ap.add_argument("--dry-run", action="store_true", help="print plan without launching STS2")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.out_dir is None:
+        args.out_dir = DEFAULT_FULL_OUT_DIR if args.full else DEFAULT_OUT_DIR
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:

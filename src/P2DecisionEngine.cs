@@ -7705,8 +7705,7 @@ namespace AiTeammate
                 }
                 else if (FlowCoordinator.IsHighPerformanceCombatAiEffective() && !potionSaveUsed5226)
                 {
-                    CombatCrossAttnReranker5_226.MaybeReload();
-                    if (CombatCrossAttnReranker5_226.IsLoaded)
+                    if (PairwiseReranker5_315.IsEnabled())
                     {
                         List<double> topKScores;
                         var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
@@ -7717,13 +7716,37 @@ namespace AiTeammate
                             {
                                 xrayTopKCands = topKCands;
                                 xrayTopKScores = topKScores;
-                                rerankedWinner = CombatCrossAttnReranker5_226.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
+                                rerankedWinner = PairwiseReranker5_315.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
                             }
                             else
                             {
-                                rerankedWinner = CombatCrossAttnReranker5_226.RerankTopK(cs, p2, topKCands, topKScores);
+                                rerankedWinner = PairwiseReranker5_315.RerankTopK(cs, p2, topKCands, topKScores);
                             }
                             if (rerankedWinner != null) bestComplete = rerankedWinner;
+                        }
+                    }
+                    else
+                    {
+                        CombatCrossAttnReranker5_226.MaybeReload();
+                        if (CombatCrossAttnReranker5_226.IsLoaded)
+                        {
+                            List<double> topKScores;
+                            var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
+                            if (topKCands.Count > 0)
+                            {
+                                BeamNode rerankedWinner;
+                                if (xrayEnabled || traceCandidatesActive)
+                                {
+                                    xrayTopKCands = topKCands;
+                                    xrayTopKScores = topKScores;
+                                    rerankedWinner = CombatCrossAttnReranker5_226.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
+                                }
+                                else
+                                {
+                                    rerankedWinner = CombatCrossAttnReranker5_226.RerankTopK(cs, p2, topKCands, topKScores);
+                                }
+                                if (rerankedWinner != null) bestComplete = rerankedWinner;
+                            }
                         }
                     }
                 }
@@ -8392,7 +8415,7 @@ namespace AiTeammate
             int baseBlk = Math.Max(0, actor.Creature.Block);
             bool hiPerf = FlowCoordinator.IsHighPerformanceCombatAiEffective();
             bool nnueOn = CombatNnueEvaluator5_193.IsLoaded;
-            bool rerankOn = rerankTrace != null && CombatCrossAttnReranker5_226.IsLoaded;
+            bool rerankOn = rerankTrace != null && (CombatCrossAttnReranker5_226.IsLoaded || PairwiseReranker5_315.IsLoaded);
             string modeStr = TurnCoordinator.UseNativeCombatEngine ? "Native" : "Fallback";
 
             BattleTraceRecorder.SafePrint(string.Format(
