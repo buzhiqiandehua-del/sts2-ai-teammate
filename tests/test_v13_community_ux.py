@@ -250,24 +250,7 @@ class TestV13CommunityUxRunner
             FlowCoordinator.UnknownModEventSafeFallback = oldFallback;
         }
 
-        // ---- Task 3: Official Source Notice & Mobile/PC Safe-Area Layout ----
-        string notice = AiTeammateUiToggleOverlay.OfficialSourceNoticeText;
-        Check(!string.IsNullOrEmpty(notice)
-            && notice.Contains("免费开源")
-            && notice.Contains("严禁")
-            && notice.Contains("GitHub")
-            && notice.Contains("B 站")
-            && notice.Contains("@不值钱的画"),
-            "OfficialSourceNoticeText contains all required non-empty fields");
-
-        float pcMinW, mobMinW;
-        int pcFont, mobFont;
-        bool pcWrap, mobWrap;
-        AiTeammateUiToggleOverlay.GetOfficialNoticeLayoutMetrics(false, out pcMinW, out pcFont, out pcWrap);
-        AiTeammateUiToggleOverlay.GetOfficialNoticeLayoutMetrics(true, out mobMinW, out mobFont, out mobWrap);
-        Check(pcWrap && mobWrap && pcMinW >= 180f && mobMinW >= 220f && mobFont >= pcFont,
-            "GetOfficialNoticeLayoutMetrics enables WordSmart autowrap and mobile-friendly sizing");
-
+        // ---- Task 3: Mobile/PC Safe-Area Layout ----
         // Expanded panel position fits inside 16:9 PC (1280x720) and 20:9 / 21:9 mobile (2400x1080) safe area
         float pcX, pcY, mobX, mobY;
         float expandedH = 440f;
@@ -352,8 +335,11 @@ def main() -> int:
     ui_src = (REPO / "src" / "AiTeammateUiOverlays.cs").read_text(encoding="utf-8")
     check("Mod事件兜底: 开" in ui_src and "Mod事件兜底: 关" in ui_src,
           "AiTeammateUiOverlays exposes Mod事件兜底 toggle")
-    check("_officialSourceNoticeLabel" in ui_src and "TextServer.AutowrapMode.WordSmart" in ui_src and "ClipText = false" in ui_src,
-          "AiTeammateUiOverlays configures official source notice label with WordSmart autowrap and ClipText=false")
+    check("_officialSourceNoticeLabel" not in ui_src and "OfficialSourceNoticeText" not in ui_src,
+          "AiTeammateUiOverlays has removed official source notice label")
+    readme_src = (REPO / "README.md").read_text(encoding="utf-8")
+    check("@不值钱的画" not in readme_src and "严禁任何形式倒卖" not in readme_src,
+          "README.md has removed official source notice")
     check("RepositionPanelAnchored();" in ui_src,
           "AiTeammateUiOverlays re-clamps anchored position after expand/collapse")
 

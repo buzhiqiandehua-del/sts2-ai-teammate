@@ -169,8 +169,6 @@ namespace AiTeammate
 
 		private Label _modCompatHintLabel;
 
-		private Label _officialSourceNoticeLabel;
-
 		private bool _lastWaitingForP1Ui = false;
 
 		private string _lastModCompatNoticeUi = "";
@@ -238,19 +236,6 @@ namespace AiTeammate
 		private bool _isCollapsed = true;
 
 		public static readonly string[] SupportedToggleButtons = new string[3] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅", "顺序出牌: 开/关 [F10]" };
-
-		public const string OfficialSourceNoticeText = "免费开源项目，严禁任何形式倒卖/付费打包。\n唯一官方发布源：GitHub 与 B 站 @不值钱的画";
-
-		public static void GetOfficialNoticeLayoutMetrics(
-			bool isMobile,
-			out float minWidth,
-			out int fontSize,
-			out bool autowrapWordSmart)
-		{
-			minWidth = isMobile ? 220f : 185f;
-			fontSize = isMobile ? 12 : 10;
-			autowrapWordSmart = true;
-		}
 
 		private static double _lastEnsureInitAttemptSec = -10.0;
 
@@ -597,21 +582,6 @@ namespace AiTeammate
 						_instance._modCompatHintLabel.CustomMinimumSize = new Vector2(185f, 0f);
 						_instance._modCompatHintLabel.Visible = false;
 						_instance._vbox.AddChild(_instance._modCompatHintLabel, false, InternalMode.Disabled);
-						float noticeMinW;
-						int noticeFont;
-						bool noticeAutowrap;
-						GetOfficialNoticeLayoutMetrics(isMobile, out noticeMinW, out noticeFont, out noticeAutowrap);
-						_instance._officialSourceNoticeLabel = new Label();
-						_instance._officialSourceNoticeLabel.Text = OfficialSourceNoticeText;
-						_instance._officialSourceNoticeLabel.AddThemeFontSizeOverride("font_size", noticeFont);
-						_instance._officialSourceNoticeLabel.AddThemeColorOverride("font_color", new Color(0.72f, 0.82f, 0.96f, 0.88f));
-						_instance._officialSourceNoticeLabel.MouseFilter = Control.MouseFilterEnum.Ignore;
-						_instance._officialSourceNoticeLabel.AutowrapMode = noticeAutowrap ? TextServer.AutowrapMode.WordSmart : TextServer.AutowrapMode.Off;
-						_instance._officialSourceNoticeLabel.ClipText = false;
-						_instance._officialSourceNoticeLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-						_instance._officialSourceNoticeLabel.CustomMinimumSize = new Vector2(noticeMinW, 0f);
-						_instance._officialSourceNoticeLabel.Visible = false;
-						_instance._vbox.AddChild(_instance._officialSourceNoticeLabel, false, InternalMode.Disabled);
 						_instance.ApplyCollapsedState();
 						if (debugSearchTree)
 						{
@@ -928,10 +898,6 @@ namespace AiTeammate
 			{
 				_modCompatHintLabel.Text = compatNotice;
 				_modCompatHintLabel.Visible = !string.IsNullOrEmpty(compatNotice);
-			}
-			if (_officialSourceNoticeLabel != null)
-			{
-				_officialSourceNoticeLabel.Visible = !_isCollapsed;
 			}
 			if (_panel != null)
 			{
