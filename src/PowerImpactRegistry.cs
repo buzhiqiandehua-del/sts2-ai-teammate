@@ -117,6 +117,7 @@ namespace AiTeammate
             Add("DANSE_MACABRE", PowerImpactTier.A, 18.0, false, false, "Damage-on-play engine.");
             Add("DEVOUR_LIFE", PowerImpactTier.A, 22.0, false, false, "Lifesteal / sustain engine.");
             Add("ECSTASY", PowerImpactTier.A, 16.0, false, false, "Tempo burst engine.");
+            Add("ENCORE", PowerImpactTier.B, 10.0, false, false, "Replay / card budget engine.");
             Add("ENNUI", PowerImpactTier.A, 14.0, false, false, "Slow / stall engine.");
             Add("ENTROPY", PowerImpactTier.A, 14.0, false, false, "Randomised value engine.");
             Add("ETERNAL_ARMOR", PowerImpactTier.A, 22.0, false, true, "Permanent armour.");
@@ -137,6 +138,7 @@ namespace AiTeammate
             Add("ITERATION", PowerImpactTier.A, 16.0, false, false, "Draw engine.");
             Add("JUGGERNAUT", PowerImpactTier.A, 24.0, false, false, "6 (8) damage per Block gain.");
             Add("JUGGLING", PowerImpactTier.A, 16.0, false, false, "Hand / draw engine.");
+            Add("KI_VERSE", PowerImpactTier.A, 18.0, false, false, "Double-plays Wah/Cho melody cards.");
             Add("LETHALITY", PowerImpactTier.A, 20.0, true, false, "Ethereal damage amplifier.");
             Add("LOOP", PowerImpactTier.A, 18.0, false, false, "Extra orb passive each turn.");
             Add("MACHINE_LEARNING", PowerImpactTier.A, 18.0, false, false, "+1 card every turn.");

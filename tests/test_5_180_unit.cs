@@ -595,8 +595,8 @@ public static class Test5180Unit
                 "T2.53 GlobeHead's GalvanicPower taxes Power cards");
             AssertEq(GloryMechanics.GalvanicSelfDamage(2, false), 0.0,
                 "T2.54 ... and only Power cards");
-            AssertGt(GloryMechanics.PlatingStripBonus(3, 15), 0.0,
-                "T2.55 multi-hit strips FrogKnight's Plating for free");
+            AssertEq(GloryMechanics.PlatingStripBonus(3, 15), 0.0,
+                "T2.55 FrogKnight Plating decays by turn (no multi-hit strip bonus)");
             AssertGt(GloryMechanics.StockFinishBonus(true, true, 40), 0.0,
                 "T2.56 finishing an Axebot burns its Stock stacks");
             AssertGt(GloryMechanics.SlimedFloodUrgency(10), 0.0,

@@ -47,7 +47,16 @@ namespace AiTeammate
                 || normToken == "SERRATED_ARROWS" || normToken == "STRETCH"
                 || normToken == "TAKE_AIM" || normToken == "AIM"
                 || normToken == "OPTIMISM" || normToken == "RECALL"
-                || normToken == "TWIN_SHOT" || normToken == "GROWTH";
+                || normToken == "TWIN_SHOT" || normToken == "GROWTH"
+                || normToken == "YOGA" || normToken == "ENRAPTURE"
+                || normToken == "LOCKED_IN" || normToken == "BLOT_OUT_THE_SKY"
+                || normToken == "WHISTLING_ARROWS" || normToken == "FLORESCENCE"
+                || normToken == "ENCORE" || normToken == "KI_VERSE"
+                || normToken == "ALL_IS_WELL" || normToken == "MOTIF"
+                || normToken == "TUNE" || normToken == "HIDDEN_ROOTS"
+                || normToken == "ECSTASY" || normToken == "SIMPLETON"
+                || normToken == "MYTHIC_FORM" || normToken == "ENNUI"
+                || normToken == "QUIETUS" || normToken == "DISLIKE_YOU";
         }
 
         /// <summary>
@@ -183,6 +192,50 @@ namespace AiTeammate
                 if (pl.Creature.IsAlive && pl.Creature.CurrentHp > 0) cnt++;
             }
             return cnt;
+        }
+
+        /// <summary>
+        /// Evaluates Yoga (AllAllies Stretch) and Enrapture (AnyAlly Stretch + Vigor) teammate synergy.
+        /// Stretch amplifies each teammate's next Block skill; Vigor adds flat attack damage if mate can still act.
+        /// </summary>
+        public static double EstimateAllyStretchSynergyValue(
+            CombatState cs,
+            Player actor,
+            Creature targetAlly,
+            int stretchGain,
+            bool allAllies,
+            int vigorGain)
+        {
+            if (cs == null || cs.Players == null || (stretchGain <= 0 && vigorGain <= 0)) return 0.0;
+            double total = 0.0;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player pl = cs.Players[i];
+                if (pl == null || object.ReferenceEquals(pl, actor) || pl.Creature == null) continue;
+                if (!pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                if (!allAllies && targetAlly != null && !object.ReferenceEquals(pl.Creature, targetAlly)) continue;
+
+                bool canAct = !LearnedValueStore.IsMateReadyToEndTurn(pl);
+                int handBlockSkills = 0;
+                try
+                {
+                    if (pl.PlayerCombatState != null && pl.PlayerCombatState.Hand != null && pl.PlayerCombatState.Hand.Cards != null)
+                    {
+                        var h = pl.PlayerCombatState.Hand.Cards;
+                        for (int hi = 0; hi < h.Count; hi++)
+                        {
+                            CardModel hc = h[hi];
+                            if (hc != null && hc.Type == CardType.Skill && hc.GainsBlock) handBlockSkills++;
+                        }
+                    }
+                }
+                catch { }
+                double mateFactor = canAct ? (handBlockSkills > 0 ? 1.0 : 0.75) : 0.35;
+                if (stretchGain > 0) total += stretchGain * 2.8 * mateFactor;
+                if (vigorGain > 0) total += vigorGain * (canAct ? 2.4 : 0.5);
+                if (!allAllies) break;
+            }
+            return total;
         }
 
         /// <summary>

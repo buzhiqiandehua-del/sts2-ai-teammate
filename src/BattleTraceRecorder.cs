@@ -5414,7 +5414,18 @@ namespace AiTeammate
             public int SimRingingCardsPlayedThisTurn;
             public int SimThornsSelfDamage;
             public readonly HashSet<Creature> SimRavenousBuffed = new HashSet<Creature>();
-            public readonly HashSet<Creature> SimArtifactSpent = new HashSet<Creature>();
+            public readonly Dictionary<Creature, int> SimArtifactSpent = new Dictionary<Creature, int>();
+            public int GetSimArtifactSpent(Creature c)
+            {
+                if (c == null) return 0;
+                int v = 0;
+                return SimArtifactSpent.TryGetValue(c, out v) ? v : 0;
+            }
+            public void SpendSimArtifact(Creature c, int count)
+            {
+                if (c == null || count <= 0) return;
+                SimArtifactSpent[c] = GetSimArtifactSpent(c) + count;
+            }
             // #5.145 Hive (Act 2) bosses:
             //   SimCrabRageBlock / SimCrabRageStrength = surviving arm gains +99 Block & +6 Strength on partner death
             //   SimSandpitDelta = FranticEscape plays adding +1 turn to SandpitPower countdown
@@ -5625,6 +5636,16 @@ namespace AiTeammate
             public int SimReactiveEnemyBuff;
             public int SimReactiveEnergyGain;
             public int SimGeneratedStatuses;
+            public int SimAddedWitherCount;
+            public readonly Dictionary<Creature, int> SimImpaledHitProgress = new Dictionary<Creature, int>();
+            public int SimSerratedArrowsDelta;
+            public int SimExplosiveArrowsDelta;
+            public int SimAllIsWellDelta;
+            public int SimYahDelta;
+            public int SimMotifDelta;
+            public bool SimMotifProccd;
+            public int SimLostLuteDelta;
+            public bool SimLostLuteProccd;
             // #5.159: one-shot enchantment tracking within the simulated turn
             public readonly HashSet<CardModel> SimConsumedEnchantments = new HashSet<CardModel>();
 
@@ -5720,7 +5741,7 @@ namespace AiTeammate
                 c.SimRingingCardsPlayedThisTurn = SimRingingCardsPlayedThisTurn;
                 c.SimThornsSelfDamage = SimThornsSelfDamage;
                 foreach (var cr in SimRavenousBuffed) c.SimRavenousBuffed.Add(cr);
-                foreach (var cr in SimArtifactSpent) c.SimArtifactSpent.Add(cr);
+                foreach (var kvArtSpent in SimArtifactSpent) c.SimArtifactSpent[kvArtSpent.Key] = kvArtSpent.Value;
                 foreach (var kv in SimCrabRageBlock) c.SimCrabRageBlock[kv.Key] = kv.Value;
                 foreach (var kv in SimCrabRageStrength) c.SimCrabRageStrength[kv.Key] = kv.Value;
                 c.SimSandpitDelta = SimSandpitDelta;
@@ -5836,6 +5857,16 @@ namespace AiTeammate
                 c.SimReactiveEnemyBuff = SimReactiveEnemyBuff;
                 c.SimReactiveEnergyGain = SimReactiveEnergyGain;
                 c.SimGeneratedStatuses = SimGeneratedStatuses;
+                c.SimAddedWitherCount = SimAddedWitherCount;
+                foreach (var kvImp in SimImpaledHitProgress) c.SimImpaledHitProgress[kvImp.Key] = kvImp.Value;
+                c.SimSerratedArrowsDelta = SimSerratedArrowsDelta;
+                c.SimExplosiveArrowsDelta = SimExplosiveArrowsDelta;
+                c.SimAllIsWellDelta = SimAllIsWellDelta;
+                c.SimYahDelta = SimYahDelta;
+                c.SimMotifDelta = SimMotifDelta;
+                c.SimMotifProccd = SimMotifProccd;
+                c.SimLostLuteDelta = SimLostLuteDelta;
+                c.SimLostLuteProccd = SimLostLuteProccd;
                 c.SimFocusDelta = SimFocusDelta;
                 c.SimOrbCapacity = SimOrbCapacity;
                 for (int i = 0; i < SimOrbs.Count; i++)
@@ -6838,7 +6869,9 @@ namespace AiTeammate
             List<Creature> playerCreatures,
             Creature enemy,
             bool simWeak,
-            bool allowVigorProbe = true)
+            bool allowVigorProbe = true,
+            bool ignoreBackAttack = false,
+            bool forceBackAttack = false)
         {
             if (ai == null || enemy == null) return 0.0;
             int d = ai.GetSingleDamage(playerCreatures, enemy);
@@ -6885,8 +6918,15 @@ namespace AiTeammate
             // #5.177 Task 2.2.9: SURROUNDED_POWER - an arm carrying BackAttackLeft/RightPower is
             // behind the player, so its hits land for 1.5x until we turn to face it. sts2 applies the
             // multiplier per damage instance, so floor before multiplying by the hit count.
-            double backMul = Act2HiveSemantics.GetBackAttackMultiplier(enemy);
-            if (backMul > 1.0) perHit = Math.Floor(perHit * backMul);
+            if (forceBackAttack)
+            {
+                perHit = Math.Floor(perHit * HiveMechanics.BackAttackIncomingFactor(true));
+            }
+            else if (!ignoreBackAttack)
+            {
+                double backMul = Act2HiveSemantics.GetBackAttackMultiplier(enemy);
+                if (backMul > 1.0) perHit = Math.Floor(perHit * backMul);
+            }
             return Math.Max(0.0, perHit) * hits;
         }
 
@@ -6902,7 +6942,9 @@ namespace AiTeammate
             CombatState cs,
             Creature enemy,
             bool simWeak,
-            bool allowVigorProbe = true)
+            bool allowVigorProbe = true,
+            bool ignoreBackAttack = false,
+            bool forceBackAttack = false)
         {
             if (ai == null || enemy == null) return 0.0;
             List<Creature> targets;
@@ -6921,14 +6963,14 @@ namespace AiTeammate
                 try
                 {
                     MegaCrit.Sts2.Core.Context.LocalContext.NetId = actor.NetId;
-                    return ComputeEnemyAttackIntentDamage(ai, targets, enemy, simWeak, allowVigorProbe);
+                    return ComputeEnemyAttackIntentDamage(ai, targets, enemy, simWeak, allowVigorProbe, ignoreBackAttack, forceBackAttack);
                 }
                 finally
                 {
                     MegaCrit.Sts2.Core.Context.LocalContext.NetId = prevNetId;
                 }
             }
-            return ComputeEnemyAttackIntentDamage(ai, targets, enemy, simWeak, allowVigorProbe);
+            return ComputeEnemyAttackIntentDamage(ai, targets, enemy, simWeak, allowVigorProbe, ignoreBackAttack, forceBackAttack);
         }
 
         /// <summary>
@@ -8010,7 +8052,8 @@ namespace AiTeammate
 
                 if (target != null && (HasPowerEntry(target, "IMPALED") || (sim != null && sim.SimAddedImpaled.Contains(target))))
                 {
-                    int sa = GetPowerAmountExact(dealer, "SERRATED_ARROWS_POWER", "SerratedArrowsPower");
+                    int sa = GetPowerAmountExact(dealer, "SERRATED_ARROWS_POWER", "SerratedArrowsPower")
+                        + (sim != null ? sim.SimSerratedArrowsDelta : 0);
                     if (sa > 0) mult *= (1.0 + sa / 100.0);
                 }
             }
@@ -8104,13 +8147,20 @@ namespace AiTeammate
             {
                 if (sim != null && sim.SimBoundCardPlayed) return false;
             }
-            int encoreAmt = GetPowerAmountExact(owner, "ENCORE_POWER", "EncorePower");
-            if (encoreAmt > 0)
+            if (sim != null && sim.SimEncoreBudgetLeft >= 0)
             {
-                var enc = FindPowerExact(owner, "EncorePower");
-                int playsRemaining = enc != null ? (int)ReadPowerDynamicDouble(enc, "PlaysRemaining", encoreAmt) : encoreAmt;
-                int simCards = sim != null ? sim.SimCardsPlayedThisTurn : 0;
-                if (simCards >= playsRemaining) return false;
+                if (sim.SimEncoreBudgetLeft == 0) return false;
+            }
+            else
+            {
+                int encoreAmt = GetPowerAmountExact(owner, "ENCORE_POWER", "EncorePower");
+                if (encoreAmt > 0)
+                {
+                    var enc = FindPowerExact(owner, "EncorePower");
+                    int playsRemaining = enc != null ? (int)ReadPowerDynamicDouble(enc, "PlaysRemaining", encoreAmt) : encoreAmt;
+                    int simCards = sim != null ? sim.SimCardsPlayedThisTurn : 0;
+                    if (simCards >= playsRemaining) return false;
+                }
             }
             return true;
         }
@@ -8128,6 +8178,8 @@ namespace AiTeammate
             {
                 try
                 {
+                    var fTags = FoolCardClassifier.Classify(card);
+                    if (fTags.HasWah || fTags.HasCho) return 1;
                     if (card.Tags != null)
                     {
                         foreach (var t in card.Tags)
@@ -9493,6 +9545,10 @@ namespace AiTeammate
             }
             catch { }
             string u = card.Id != null ? card.Id.Entry.ToUpperInvariant() : "";
+            if (u.Contains("RHYTHM_STRIKE"))
+            {
+                hits = Math.Max(hits, FoolSemantics5_196.GetRhythmStrikeHitCount(card, sim));
+            }
             if (u.Contains("BARRAGE"))
             {
                 hits = GetOrbCount(actor, sim);
@@ -13889,7 +13945,8 @@ namespace AiTeammate
             int artifactStacks = GetArtifactStacks(target);
             if (artifactStacks > 0)
             {
-                bool artifactAlreadySpent = sim != null && target != null && sim.SimArtifactSpent.Contains(target);
+                int spentArt = (sim != null && target != null) ? sim.GetSimArtifactSpent(target) : 0;
+                bool artifactAlreadySpent = (artifactStacks - spentArt) <= 0;
                 bool isPurePoisonSkill = card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill &&
                     (idUpper.Contains("DEADLY_POISON") || idUpper.Contains("BUBBLE_BUBBLE") || idUpper.Contains("SNAKEBITE") || idUpper.Contains("BOUNCING_FLASK"));
                 if (!artifactAlreadySpent && (cardAppliesWeak || cardAppliesVulnerable || isPurePoisonSkill)) score -= 26.0;

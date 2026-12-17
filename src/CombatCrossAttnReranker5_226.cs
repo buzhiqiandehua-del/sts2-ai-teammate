@@ -1192,7 +1192,7 @@ namespace AiTeammate
                         bool isWeak = existingWeak || (sim != null && sim.SimAddedWeak.Contains(e));
                         int eStr = LearnedValueStore.GetPowerAmount(e, "STRENGTH") + simStrGain + simCrabStr;
                         int eThorns = LearnedValueStore.GetThornsAmount(e) + LearnedValueStore.GetFlameBarrierAmount(e) + LearnedValueStore.GetSharpHideAmount(e);
-                        int eArt = Math.Max(0, LearnedValueStore.GetArtifactStacks(e) - ((sim != null && sim.SimArtifactSpent.Contains(e)) ? 1 : 0));
+                        int eArt = Math.Max(0, LearnedValueStore.GetArtifactStacks(e) - (sim != null ? sim.GetSimArtifactSpent(e) : 0));
                         bool dyingSoon = (remHp <= Math.Max(1, (int)(eMaxHp * 0.20))) || ((totalDoom + totalPoison) * 2 >= remHp);
                         bool isScaling = LearnedValueStore.GetPowerAmountExact(e, "RITUAL_POWER", "RitualPower") > 0
                             || LearnedValueStore.GetPowerAmountExact(e, "TERRITORIAL_POWER", "TerritorialPower") > 0

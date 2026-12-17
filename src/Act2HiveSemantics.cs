@@ -717,6 +717,59 @@ namespace AiTeammate
             catch { return 1.0; }
         }
 
+        /// <summary>
+        /// Resolves KaiserCrab Surrounded flip state for one enemy:
+        /// when SimSurroundedFlipped is true, the arm that originally had BackAttackLeft/RightPower
+        /// is now in front (ignoreBackAttack=true), while the other living arm is now behind us
+        /// (forceBackAttack=true) if two or more enemies remain alive.
+        /// </summary>
+        public static void ResolveSimBackAttackFlags(
+            MegaCrit.Sts2.Core.Combat.CombatState cs,
+            Player actor,
+            Creature enemy,
+            LearnedValueStore.SimCombatOverlay sim,
+            out bool ignoreBackAttack,
+            out bool forceBackAttack)
+        {
+            ignoreBackAttack = false;
+            forceBackAttack = false;
+            if (sim == null || !sim.SimSurroundedFlipped || enemy == null) return;
+            if (GetBackAttackMultiplier(enemy) > 1.0)
+            {
+                ignoreBackAttack = true;
+                return;
+            }
+            try
+            {
+                bool otherHasBackPower = false;
+                int aliveAfterSim = 0;
+                if (cs != null && cs.Enemies != null)
+                {
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        Creature e = cs.Enemies[i];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        int extra = 0;
+                        if (sim.SimExtraDamage != null) sim.SimExtraDamage.TryGetValue(e, out extra);
+                        int remHp = e.CurrentHp + Math.Max(0, e.Block) - extra;
+                        if (remHp <= 0) continue;
+                        aliveAfterSim++;
+                        if (!object.ReferenceEquals(e, enemy) && GetBackAttackMultiplier(e) > 1.0)
+                        {
+                            otherHasBackPower = true;
+                        }
+                    }
+                }
+                bool actorSurrounded = actor != null && actor.Creature != null
+                    && LearnedValueStore.HasPowerExact(actor.Creature, "SURROUNDED_POWER", "SurroundedPower");
+                if (otherHasBackPower || (actorSurrounded && aliveAfterSim >= 2))
+                {
+                    forceBackAttack = true;
+                }
+            }
+            catch { }
+        }
+
         private static bool IsTenderTurn(Player actor)
         {
             try

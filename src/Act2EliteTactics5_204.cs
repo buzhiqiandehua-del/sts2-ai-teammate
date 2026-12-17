@@ -115,8 +115,9 @@ namespace AiTeammate
 
             if (bothAlive && isAoe)
             {
-                // AoE strips Plating on both and avoids premature single-target CrabRage trigger.
-                adj += 14.0;
+                // AoE damages both evenly to avoid premature single-target CrabRage trigger
+                // (sts2.dll PlatingPower decays by Players.Count per turn, not on hit).
+                adj += 11.0;
             }
 
             if (appliesWeakOrStrLoss)
