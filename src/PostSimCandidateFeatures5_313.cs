@@ -478,7 +478,7 @@ namespace AiTeammate
                     if (safeRemHp < remMinHpClamped) remMinHpClamped = safeRemHp;
                     remTotalBlockClamped += safeRemBlk;
 
-                    if (sim != null)
+                    if (sim != null && LearnedValueStore.IsEnemyDebuffActiveAfterSim(cs, e, sim))
                     {
                         if (sim.SimAddedVulnerable.Contains(e)) addedVulnCnt++;
                         if (sim.SimAddedWeak.Contains(e)) addedWeakCnt++;

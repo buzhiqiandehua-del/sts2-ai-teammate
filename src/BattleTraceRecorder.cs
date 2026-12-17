@@ -4606,8 +4606,12 @@ namespace AiTeammate
                     return null;
                 }
                 coopTargetBonus += isMpOnly ? 16.0 : 8.0;
+                bool isBlockHealAlly = MatchesAnyCardId(idUpper, CoopBlockHealCards)
+                    || idUpper.Contains("DEMONIC_SHIELD") || idUpper.Contains("LIFT");
+                try { if (!isBlockHealAlly && card.GainsBlock) isBlockHealAlly = true; }
+                catch { }
                 if (MatchesAnyCardId(idUpper, CoopEnergyDrawCards)) coopTargetBonus += 22.0;
-                else if (MatchesAnyCardId(idUpper, CoopBlockHealCards)) coopTargetBonus += 14.0;
+                else if (isBlockHealAlly) coopTargetBonus += 14.0;
                 // #5.169: BLAZE / COORDINATE are only worth it when the TEAMMATE converts Strength.
                 if (IroncladCardClassifier.IsAllyStrengthBuffCard(idUpper))
                 {
@@ -4618,6 +4622,48 @@ namespace AiTeammate
                         return null;
                     }
                     coopTargetBonus += Math.Min(26.0, allyBuffVal * 0.22);
+                }
+                if (isBlockHealAlly && cs.Players != null && cs.Players.Count > 2)
+                {
+                    Player bestSaveMate = aliveTeammate;
+                    double bestScore = double.MinValue;
+                    for (int pi = 0; pi < cs.Players.Count; pi++)
+                    {
+                        Player pl = cs.Players[pi];
+                        if (pl == null || pl == actor || pl.Creature == null || !pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                        double mateInc = 0.0;
+                        try
+                        {
+                            if (cs.Enemies != null)
+                            {
+                                var oneTarget = new List<Creature>(1);
+                                oneTarget.Add(pl.Creature);
+                                for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                                {
+                                    Creature en = cs.Enemies[ei];
+                                    if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                                    if (en.Monster == null || en.Monster.NextMove == null || en.Monster.NextMove.Intents == null) continue;
+                                    foreach (var intent in en.Monster.NextMove.Intents)
+                                    {
+                                        var ai = intent as MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent;
+                                        if (ai == null) continue;
+                                        mateInc += ComputeEnemyAttackIntentDamage(ai, oneTarget, en, false, false);
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                        double unblockedThreat = Math.Max(0.0, mateInc - Math.Max(0, pl.Creature.Block));
+                        double hpMissing = 1.0 - Math.Min(1.0, (double)pl.Creature.CurrentHp / Math.Max(1, pl.Creature.MaxHp));
+                        double candScore = unblockedThreat * 4.0 + hpMissing * 25.0;
+                        if (unblockedThreat >= pl.Creature.CurrentHp) candScore += 200.0;
+                        if (candScore > bestScore)
+                        {
+                            bestScore = candScore;
+                            bestSaveMate = pl;
+                        }
+                    }
+                    if (bestSaveMate != null && bestSaveMate.Creature != null) return bestSaveMate.Creature;
                 }
                 return aliveTeammate.Creature;
             }
@@ -5609,6 +5655,21 @@ namespace AiTeammate
             public double SimAllySupportValue;
             public int SimAllyStrengthDelta;
             public readonly HashSet<Creature> SimEnemyShrunk = new HashSet<Creature>();
+            // v1.3.0 Route 2 Batch 1:
+            //   SimActorTaintedAdded     = TaintedPower stacks added to actor on Tainted Skill play (InfestedPrism)
+            //   SimQueenEnragedByAmalgam = TorchHeadAmalgam died while Queen survived -> +2 Str & EnragedState
+            //   SimQuietusAmount         = active QuietusPower multiplier granted inside sequence
+            //   SimAddedDislikeYou       = Fool DislikeYouPower % added onto enemy target for next Arrow hit
+            //   SimDislikeYouConsumed    = targets whose DislikeYouPower was consumed by an Arrow hit
+            //   SimBeaconOfHopeActive    = BeaconOfHopePower played in sequence (shares floor(blk * 0.5) to mates)
+            //   SimAllyAddedBlock        = single-ally targeted Block ONLY (DemonicShield/Lift); never mix w/ SimTeamBlockGained
+            public int SimActorTaintedAdded;
+            public bool SimQueenEnragedByAmalgam;
+            public int SimQuietusAmount;
+            public readonly Dictionary<Creature, int> SimAddedDislikeYou = new Dictionary<Creature, int>();
+            public readonly HashSet<Creature> SimDislikeYouConsumed = new HashSet<Creature>();
+            public bool SimBeaconOfHopeActive;
+            public readonly Dictionary<Creature, int> SimAllyAddedBlock = new Dictionary<Creature, int>();
 
             public SimCombatOverlay Clone()
             {
@@ -5799,6 +5860,13 @@ namespace AiTeammate
                 c.SimAllySupportValue = SimAllySupportValue;
                 c.SimAllyStrengthDelta = SimAllyStrengthDelta;
                 foreach (var ce2 in SimEnemyShrunk) c.SimEnemyShrunk.Add(ce2);
+                c.SimActorTaintedAdded = SimActorTaintedAdded;
+                c.SimQueenEnragedByAmalgam = SimQueenEnragedByAmalgam;
+                c.SimQuietusAmount = SimQuietusAmount;
+                foreach (var dlKv in SimAddedDislikeYou) c.SimAddedDislikeYou[dlKv.Key] = dlKv.Value;
+                foreach (var dlC in SimDislikeYouConsumed) c.SimDislikeYouConsumed.Add(dlC);
+                c.SimBeaconOfHopeActive = SimBeaconOfHopeActive;
+                foreach (var abKv in SimAllyAddedBlock) c.SimAllyAddedBlock[abKv.Key] = abKv.Value;
                 return c;
             }
         }
@@ -6896,29 +6964,48 @@ namespace AiTeammate
             int actorHardToKill,
             bool baseAlreadyIncludesExistingWeak)
         {
+            return ApplyCombatAttackIntentModifiers(
+                baseTotalDamage, hits, simStrDelta, applyWeak, existingWeak,
+                simShrunk, actorIntangible, actorHardToKill, baseAlreadyIncludesExistingWeak, 0);
+        }
+
+        public static double ApplyCombatAttackIntentModifiers(
+            double baseTotalDamage,
+            int hits,
+            int simStrDelta,
+            bool applyWeak,
+            bool existingWeak,
+            bool simShrunk,
+            bool actorIntangible,
+            int actorHardToKill,
+            bool baseAlreadyIncludesExistingWeak,
+            int actorTaintedAdded)
+        {
             int hCount = Math.Max(1, hits);
+            int taintedAdd = (baseTotalDamage > 0.0 && actorTaintedAdded > 0) ? actorTaintedAdded : 0;
             double perHit = Math.Max(0.0, baseTotalDamage) / hCount;
             if (existingWeak)
             {
                 if (baseAlreadyIncludesExistingWeak)
                 {
-                    if (simStrDelta != 0)
+                    int effectiveAdd = simStrDelta + taintedAdd;
+                    if (effectiveAdd != 0)
                     {
-                        double scaledDelta = simStrDelta >= 0
-                            ? Math.Floor(simStrDelta * 0.75)
-                            : -Math.Floor((-simStrDelta) * 0.75);
+                        double scaledDelta = effectiveAdd >= 0
+                            ? Math.Floor(effectiveAdd * 0.75)
+                            : -Math.Floor((-effectiveAdd) * 0.75);
                         perHit = Math.Max(0.0, perHit + scaledDelta);
                     }
                 }
                 else
                 {
-                    perHit = Math.Max(0.0, perHit + simStrDelta);
+                    perHit = Math.Max(0.0, perHit + simStrDelta + taintedAdd);
                     perHit = Math.Floor(perHit * 0.75);
                 }
             }
             else
             {
-                perHit = Math.Max(0.0, perHit + simStrDelta);
+                perHit = Math.Max(0.0, perHit + simStrDelta + taintedAdd);
                 if (applyWeak) perHit = Math.Floor(perHit * 0.75);
             }
             if (simShrunk) perHit = Math.Floor(perHit * 0.7);
@@ -7758,25 +7845,170 @@ namespace AiTeammate
             return null;
         }
 
+        public static bool IsArrowAttackCard(CardModel card)
+        {
+            if (card == null || card.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack) return false;
+            try
+            {
+                if (card.Tags != null)
+                {
+                    foreach (var t in card.Tags)
+                    {
+                        if (t == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Shoot) return true;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                var ft = FoolCardClassifier.Classify(card);
+                if (ft != null && ft.IsArcheryShot) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static readonly object _adaptableReflectLock = new object();
+        private static bool _adaptableReflectInit;
+        private static PropertyInfo _adaptableIsRevivingProp;
+        private static MethodInfo _adaptableShouldAllowHittingMethod;
+        private static MethodInfo _powerGetInternalDataMethod;
+        private static FieldInfo _adaptableDataIsRevivingField;
+
+        private static void EnsureAdaptableReflectionInit(Type adaptType)
+        {
+            if (_adaptableReflectInit || adaptType == null) return;
+            lock (_adaptableReflectLock)
+            {
+                if (_adaptableReflectInit) return;
+                try
+                {
+                    _adaptableIsRevivingProp = adaptType.GetProperty("IsReviving",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                }
+                catch { }
+                try
+                {
+                    _adaptableShouldAllowHittingMethod = adaptType.GetMethod("ShouldAllowHitting",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, new Type[] { typeof(Creature) }, null);
+                }
+                catch { }
+                try
+                {
+                    var dataType = adaptType.GetNestedType("Data", BindingFlags.Public | BindingFlags.NonPublic);
+                    if (dataType != null)
+                    {
+                        _adaptableDataIsRevivingField = dataType.GetField("isReviving",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        MethodInfo genericGet = typeof(PowerModel).GetMethod("GetInternalData",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        if (genericGet != null && genericGet.IsGenericMethodDefinition)
+                        {
+                            _powerGetInternalDataMethod = genericGet.MakeGenericMethod(dataType);
+                        }
+                    }
+                }
+                catch { }
+                _adaptableReflectInit = true;
+            }
+        }
+
+        public static bool IsAdaptableReviving(Creature c)
+        {
+            if (c == null) return false;
+            try
+            {
+                var ad = FindPowerExact(c, "AdaptablePower");
+                if (ad == null) return false;
+                EnsureAdaptableReflectionInit(ad.GetType());
+                if (_adaptableDataIsRevivingField != null && _powerGetInternalDataMethod != null)
+                {
+                    try
+                    {
+                        object dataObj = _powerGetInternalDataMethod.Invoke(ad, null);
+                        if (dataObj != null)
+                        {
+                            object v = _adaptableDataIsRevivingField.GetValue(dataObj);
+                            if (v is bool) return (bool)v;
+                        }
+                    }
+                    catch { }
+                }
+                if (_adaptableIsRevivingProp != null)
+                {
+                    try
+                    {
+                        object v = _adaptableIsRevivingProp.GetValue(ad, null);
+                        if (v is bool) return (bool)v;
+                    }
+                    catch { }
+                }
+                if (_adaptableShouldAllowHittingMethod != null)
+                {
+                    try
+                    {
+                        object allow = _adaptableShouldAllowHittingMethod.Invoke(ad, new object[] { c });
+                        if (allow is bool) return !((bool)allow);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasAdaptablePhaseRevive(Creature c)
+        {
+            if (c == null) return false;
+            if (!HasPowerExact(c, "ADAPTABLE_POWER", "AdaptablePower")) return false;
+            return ReadMonsterInt(c, "_respawns", 0) < 2;
+        }
+
+        public static bool IsEnemyDebuffActiveAfterSim(CombatState cs, Creature e, SimCombatOverlay sim)
+        {
+            if (e == null || !e.IsAlive || e.CurrentHp <= 0) return false;
+            if (IsAdaptableReviving(e)) return false;
+            int addedSimBlk = (sim != null && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
+            int rawHp = e.CurrentHp + Math.Max(0, e.Block + addedSimBlk)
+                + (sim != null ? GetSimSkittishBlock(e, sim) : 0)
+                + (sim != null ? GetSimCrabRageBlock(e, sim) : 0);
+            int shellRem = GetHardenedShellRemaining(e, sim);
+            if (shellRem >= 0 && shellRem < 900 && e.CurrentHp > shellRem) rawHp = 4096;
+            int extraDmg = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+            int remHp = rawHp - extraDmg;
+            if (remHp <= 0) return false;
+            int totalDoom = GetCreatureTotalDoom(e, sim);
+            int totalPoison = EstimatePoisonDamageNextTurn(e, sim);
+            if (totalDoom + totalPoison > 0 && remHp <= totalDoom + totalPoison)
+            {
+                return false;
+            }
+            return true;
+        }
+
         public static double EvaluatePowerDamageMultiplier(Creature dealer, Creature target, CardModel card, SimCombatOverlay sim)
         {
             double mult = 1.0;
             bool isAttack = card != null && card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack;
+            bool isArrowAtk = isAttack && IsArrowAttackCard(card);
             if (dealer != null)
             {
                 if (isAttack && (sim == null || !sim.SimGigantificationUsed) && HasPowerExact(dealer, "GIGANTIFICATION_POWER", "GigantificationPower"))
                 {
                     mult *= 3.0;
                 }
-                if (isAttack && (sim == null || !sim.SimQuietusUsed))
+                if (isArrowAtk && (sim == null || !sim.SimQuietusUsed))
                 {
-                    int qAmt = GetPowerAmountExact(dealer, "QUIETUS_POWER", "QuietusPower");
+                    int qAmt = Math.Max(
+                        GetPowerAmountExact(dealer, "QUIETUS_POWER", "QuietusPower"),
+                        sim != null ? sim.SimQuietusAmount : 0);
                     if (qAmt > 0) mult *= qAmt;
                 }
                 int honing = GetPowerAmountExact(dealer, "HONING_POWER", "HoningPower");
                 if (honing > 0) mult *= (1.0 + honing / 100.0);
 
-                if (target != null && HasPowerEntry(target, "IMPALED"))
+                if (target != null && (HasPowerEntry(target, "IMPALED") || (sim != null && sim.SimAddedImpaled.Contains(target))))
                 {
                     int sa = GetPowerAmountExact(dealer, "SERRATED_ARROWS_POWER", "SerratedArrowsPower");
                     if (sa > 0) mult *= (1.0 + sa / 100.0);
@@ -7790,8 +8022,16 @@ namespace AiTeammate
                 var soar = FindPowerExact(target, "SoarPower");
                 if (soar != null) mult *= (ReadPowerDynamicDouble(soar, "DamageDecrease", 50.0) / 100.0);
 
-                int dislike = GetPowerAmountExact(target, "DISLIKE_YOU_POWER", "DislikeYouPower");
-                if (dislike > 0) mult *= (1.0 + dislike / 100.0);
+                if (isArrowAtk && (sim == null || !sim.SimDislikeYouConsumed.Contains(target)))
+                {
+                    int dislike = GetPowerAmountExact(target, "DISLIKE_YOU_POWER", "DislikeYouPower");
+                    int addedDislike = 0;
+                    if (sim != null && sim.SimAddedDislikeYou.TryGetValue(target, out addedDislike))
+                    {
+                        dislike += Math.Max(0, addedDislike);
+                    }
+                    if (dislike > 0) mult *= (1.0 + dislike / 100.0);
+                }
 
                 var kd = FindPowerExact(target, "KnockdownPower");
                 if (kd != null && kd.Amount > 0 && (kd.Applier == null || kd.Applier == dealer))
@@ -14339,9 +14579,9 @@ namespace AiTeammate
                 }
 
                 // Rule C: Musical Note accumulation & consumer synergy
-                if (foolCardTags.NoteKind != FoolNoteKind.None)
+                if (foolCardTags.HasAnyNote)
                 {
-                    score += 10.0;
+                    score += 10.0 * foolCardTags.NoteTagCount;
                     if (handHasNoteConsumer) score += 24.0;
                 }
                 if (foolCardTags.ConsumesNotes)
@@ -14396,11 +14636,11 @@ namespace AiTeammate
                 {
                     score += Math.Min(5, curNoteTotal) * 11.0;
                 }
-                if (foolCardTags.NoteKind == FoolNoteKind.Cho && curWah > 0 && handHasWahBlast) score += 34.0;
-                if (foolCardTags.NoteKind == FoolNoteKind.Ki && curCho > 0 && handHasWahBlast) score += 34.0;
-                if (foolCardTags.NoteKind == FoolNoteKind.Wah && curKi > 0 && handHasChoLimbs) score += 30.0;
-                if (foolCardTags.NoteKind == FoolNoteKind.Ki && curWah > 0 && handHasChoLimbs) score += 30.0;
-                if (handHasCoda && foolCardTags.NoteKind != FoolNoteKind.None) score += 14.0;
+                if (foolCardTags.HasCho && curWah > 0 && handHasWahBlast) score += 34.0;
+                if (foolCardTags.HasKi && curCho > 0 && handHasWahBlast) score += 34.0;
+                if (foolCardTags.HasWah && curKi > 0 && handHasChoLimbs) score += 30.0;
+                if (foolCardTags.HasKi && curWah > 0 && handHasChoLimbs) score += 30.0;
+                if (handHasCoda && foolCardTags.HasAnyNote) score += 14.0 * foolCardTags.NoteTagCount;
 
                 // Rule F (#5.163): Aim / Stretch setup before their payoffs, impale-dependent cards.
                 if (foolCardTags.GrantsAim && handHasHeavyShot) score += 26.0;
@@ -21041,6 +21281,21 @@ namespace AiTeammate
         public bool GrantsExtraArrow;
         public bool DestroysArrow;
         public FoolNoteKind NoteKind = FoolNoteKind.None;
+        public bool HasWah;
+        public bool HasCho;
+        public bool HasKi;
+        public bool HasAnyNote
+        {
+            get { return HasWah || HasCho || HasKi || NoteKind != FoolNoteKind.None; }
+        }
+        public int NoteTagCount
+        {
+            get
+            {
+                int c = (HasWah ? 1 : 0) + (HasCho ? 1 : 0) + (HasKi ? 1 : 0);
+                return c > 0 ? c : (NoteKind != FoolNoteKind.None ? 1 : 0);
+            }
+        }
         public bool ConsumesNotes;
         public bool CreatesSorrow;
         public bool ConvertsSorrowToJoy;
@@ -21165,6 +21420,9 @@ namespace AiTeammate
             // CanonicalTags (CardTag.Wah=6, Cho=7, Ki=8, Shoot=9). These outrank every ID/description
             // guess, so a card is never mislabelled by a translated or stale description.
             FoolNoteKind liveNote = FoolNoteKind.None;
+            bool liveHasWah = false;
+            bool liveHasCho = false;
+            bool liveHasKi = false;
             bool liveShoot = false;
             try
             {
@@ -21182,30 +21440,30 @@ namespace AiTeammate
                 {
                     foreach (var tg in canonical)
                     {
-                        if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Wah) liveNote = FoolNoteKind.Wah;
-                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Cho && liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Cho;
-                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Ki && liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Ki;
+                        if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Wah) { liveHasWah = true; if (liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Wah; }
+                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Cho) { liveHasCho = true; if (liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Cho; }
+                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Ki) { liveHasKi = true; if (liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Ki; }
                         else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Shoot) liveShoot = true;
                     }
                 }
-                if (liveNote == FoolNoteKind.None || !liveShoot)
+                var extraTags = card.Tags;
+                if (extraTags != null)
                 {
-                    var extraTags = card.Tags;
-                    if (extraTags != null)
+                    foreach (var tg in extraTags)
                     {
-                        foreach (var tg in extraTags)
-                        {
-                            if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Wah) liveNote = FoolNoteKind.Wah;
-                            else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Cho && liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Cho;
-                            else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Ki && liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Ki;
-                            else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Shoot) liveShoot = true;
-                        }
+                        if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Wah) { liveHasWah = true; if (liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Wah; }
+                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Cho) { liveHasCho = true; if (liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Cho; }
+                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Ki) { liveHasKi = true; if (liveNote == FoolNoteKind.None) liveNote = FoolNoteKind.Ki; }
+                        else if (tg == MegaCrit.Sts2.Core.Entities.Cards.CardTag.Shoot) liveShoot = true;
                     }
                 }
             }
             catch { }
 
             var tags = ClassifyFromMetadata(normId, title, desc, dynKeys, card.Type, liveNote, liveShoot);
+            if (liveHasWah) tags.HasWah = true;
+            if (liveHasCho) tags.HasCho = true;
+            if (liveHasKi) tags.HasKi = true;
 
             if (!string.IsNullOrEmpty(normId))
             {
@@ -21291,20 +21549,44 @@ namespace AiTeammate
                 || dL.Contains("射箭") || dL.Contains("发射箭") || dL.Contains("shoot an arrow") || dL.Contains("fire an arrow")
                 || (cardType == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && (dL.Contains("扎穿") || dL.Contains("impale"))));
 
-            // 3. Musical notes. Real sts2.dll ids (CardTag.Wah/Cho/Ki) come first; the ID fallbacks
-            // mirror the actual FoolCardPool (Cho*, Ki*, Wah*) and deliberately never look for the
-            // old invented "CHIRP"/"SQUEAK" placeholder words.
+            // 3. Musical notes. Real sts2.dll ids (CardTag.Wah/Cho/Ki) come first; multi-note cards
+            // (WAH_CHO, WAH_KI, CHO_KI, WAH_CHO_KI) populate all matching flags simultaneously.
             tags.NoteKind = liveNoteKind;
+            tags.HasWah = (liveNoteKind == FoolNoteKind.Wah);
+            tags.HasCho = (liveNoteKind == FoolNoteKind.Cho);
+            tags.HasKi = (liveNoteKind == FoolNoteKind.Ki);
+            if (idU == "WAH_CHO_KI")
+            {
+                tags.HasWah = true; tags.HasCho = true; tags.HasKi = true;
+            }
+            else if (idU == "WAH_CHO")
+            {
+                tags.HasWah = true; tags.HasCho = true;
+            }
+            else if (idU == "WAH_KI")
+            {
+                tags.HasWah = true; tags.HasKi = true;
+            }
+            else if (idU == "CHO_KI")
+            {
+                tags.HasCho = true; tags.HasKi = true;
+            }
+            else if (!tags.HasAnyNote)
+            {
+                if (idU == "WAH_BLAST" || idU == "WAH_SWEEP"
+                    || idU == "WAH_HAMMER" || idU == "WAH_TOUCH" || idU == "WAH_SYMPHONY"
+                    || idU.StartsWith("WAH_", StringComparison.Ordinal)) tags.HasWah = true;
+                else if (idU == "CHO_BARBS" || idU == "CHO_CHORUS" || idU == "CHO_FIRM"
+                    || idU == "CHO_LIMBS" || idU == "CHO_READY"
+                    || idU.StartsWith("CHO_", StringComparison.Ordinal)) tags.HasCho = true;
+                else if (idU == "KI_CHANT" || idU == "KI_HOP" || idU == "KI_REST" || idU == "KI_VERSE"
+                    || idU == "KI_WHIP" || idU.StartsWith("KI_", StringComparison.Ordinal)) tags.HasKi = true;
+            }
             if (tags.NoteKind == FoolNoteKind.None)
             {
-                if (idU == "WAH_BLAST" || idU == "WAH_CHO" || idU == "WAH_KI" || idU == "WAH_SWEEP"
-                    || idU == "WAH_HAMMER" || idU == "WAH_TOUCH" || idU == "WAH_SYMPHONY"
-                    || idU.StartsWith("WAH_", StringComparison.Ordinal)) tags.NoteKind = FoolNoteKind.Wah;
-                else if (idU == "CHO_BARBS" || idU == "CHO_CHORUS" || idU == "CHO_FIRM" || idU == "CHO_KI"
-                    || idU == "CHO_LIMBS" || idU == "CHO_READY"
-                    || idU.StartsWith("CHO_", StringComparison.Ordinal)) tags.NoteKind = FoolNoteKind.Cho;
-                else if (idU == "KI_CHANT" || idU == "KI_HOP" || idU == "KI_REST" || idU == "KI_VERSE"
-                    || idU == "KI_WHIP" || idU.StartsWith("KI_", StringComparison.Ordinal)) tags.NoteKind = FoolNoteKind.Ki;
+                if (tags.HasWah) tags.NoteKind = FoolNoteKind.Wah;
+                else if (tags.HasCho) tags.NoteKind = FoolNoteKind.Cho;
+                else if (tags.HasKi) tags.NoteKind = FoolNoteKind.Ki;
             }
             // A real CardTag.Shoot - or the genuine FoolCardPool shooter ids - is the authoritative
             // arrow-shot signal (replaces the loose "Shoot an arrow" description heuristic).
@@ -21566,15 +21848,27 @@ namespace AiTeammate
                         }
                     }
 
-                    if (tags.NoteKind != FoolNoteKind.None)
+                    if (tags.HasAnyNote)
                     {
-                        if (tags.NoteKind == FoolNoteKind.Wah) _state.WahCount++;
-                        else if (tags.NoteKind == FoolNoteKind.Cho) _state.ChoCount++;
-                        else if (tags.NoteKind == FoolNoteKind.Ki) _state.KiCount++;
-                        // Real MelodyCmd.MelodiesThisTurn counts all three note kinds.
-                        _state.MelodiesThisTurn++;
-                        _state.RecentNotes.Add(tags.NoteKind.ToString());
-                        if (_state.RecentNotes.Count > 12) _state.RecentNotes.RemoveAt(0);
+                        if (tags.HasWah)
+                        {
+                            _state.WahCount++;
+                            _state.MelodiesThisTurn++;
+                            _state.RecentNotes.Add("Wah");
+                        }
+                        if (tags.HasCho)
+                        {
+                            _state.ChoCount++;
+                            _state.MelodiesThisTurn++;
+                            _state.RecentNotes.Add("Cho");
+                        }
+                        if (tags.HasKi)
+                        {
+                            _state.KiCount++;
+                            _state.MelodiesThisTurn++;
+                            _state.RecentNotes.Add("Ki");
+                        }
+                        while (_state.RecentNotes.Count > 12) _state.RecentNotes.RemoveAt(0);
                     }
                 }
                 else if (tgtKilled && preTgtHadImpaled && _state.IsActive)
