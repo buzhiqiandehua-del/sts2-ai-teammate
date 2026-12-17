@@ -314,8 +314,9 @@ namespace AiTeammate
             bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
             string simWorkerVal = isMobileNonHeadless ? "false" : "true";
             string hiPerfVal = isMobileNonHeadless ? "false" : "true";
+            string seqTurnVal = isMobileNonHeadless ? "true" : "false";
             string migratedVal = isMobileNonHeadless ? "true" : "false";
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": false,\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + "\n}";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + "\n}";
         }
 
         public static void LoadSettings()
@@ -430,10 +431,13 @@ namespace AiTeammate
                  bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
                  bool defaultHighPerf = !isMobileNonHeadless;
                  bool defaultSimWorker = !isMobileNonHeadless;
+                 bool defaultSequentialBotTurn = isMobileNonHeadless;
                  bool needMobileMigrationPersist = false;
                  FlowCoordinator.HighPerformanceCombatAi = defaultHighPerf;
                  FlowCoordinator.HighPerformanceCombatAiExplicitlySet = false;
                  FlowCoordinator.MobilePerfMigrated = isMobileNonHeadless;
+                 FlowCoordinator.SequentialBotTurn = defaultSequentialBotTurn;
+                 FlowCoordinator.MobileSequentialTurnMigrated = isMobileNonHeadless;
                  SimWorkerServer.Enabled = defaultSimWorker;
                  SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
 
@@ -476,7 +480,22 @@ namespace AiTeammate
                      FlowCoordinator.HighPerformanceCombatAiExplicitlySet = hasExplicitHighPerf;
                      FlowCoordinator.HighPerformanceCombatAi = ParseBoolSetting(content, "highPerformanceCombatAi", defaultHighPerf);
                      FlowCoordinator.DecisionXrayLog = ParseBoolSetting(content, "decisionXrayLog", false);
-                     FlowCoordinator.WaitForHumanFirst = ParseBoolSetting(content, "waitForHumanFirst", false);
+                     bool hasExplicitSequentialBotTurn = content != null && content.IndexOf("\"sequentialBotTurn\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                     bool hasExplicitWaitForHumanFirst = content != null && content.IndexOf("\"waitForHumanFirst\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                     bool mobileSeqMigrated = ParseBoolSetting(content, "mobileSequentialTurnMigrated", false);
+                     FlowCoordinator.MobileSequentialTurnMigrated = mobileSeqMigrated;
+                     if (hasExplicitSequentialBotTurn)
+                     {
+                         FlowCoordinator.SequentialBotTurn = ParseBoolSetting(content, "sequentialBotTurn", defaultSequentialBotTurn);
+                     }
+                     else if (hasExplicitWaitForHumanFirst)
+                     {
+                         FlowCoordinator.SequentialBotTurn = ParseBoolSetting(content, "waitForHumanFirst", defaultSequentialBotTurn);
+                     }
+                     else
+                     {
+                         FlowCoordinator.SequentialBotTurn = defaultSequentialBotTurn;
+                     }
                      FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
@@ -503,6 +522,19 @@ namespace AiTeammate
                          SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
                          FlowCoordinator.MobilePerfMigrated = true;
                          needMobileMigrationPersist = true;
+                     }
+                     if (isMobileNonHeadless && !mobileSeqMigrated)
+                     {
+                         if (!hasExplicitSequentialBotTurn)
+                         {
+                             FlowCoordinator.SequentialBotTurn = true;
+                         }
+                         FlowCoordinator.MobileSequentialTurnMigrated = true;
+                         needMobileMigrationPersist = true;
+                     }
+                     if (HeadlessClimbRuntime.IsHeadlessActive)
+                     {
+                         FlowCoordinator.SequentialBotTurn = false;
                      }
 
                 }

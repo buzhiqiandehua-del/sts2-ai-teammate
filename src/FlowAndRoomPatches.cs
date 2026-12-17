@@ -279,6 +279,23 @@ namespace AiTeammate
 			set { HumanFirstTurnGate.WaitForHumanFirstEnabled = value; }
 		}
 
+		public static bool SequentialBotTurn
+		{
+			get { return HumanFirstTurnGate.WaitForHumanFirstEnabled; }
+			set { HumanFirstTurnGate.WaitForHumanFirstEnabled = value; }
+		}
+
+		public static bool MobileSequentialTurnMigrated = false;
+
+		public static bool IsSequentialBotTurnEffective()
+		{
+			if (HeadlessClimbRuntime.IsHeadlessActive)
+			{
+				return false;
+			}
+			return SequentialBotTurn;
+		}
+
 		public static bool AutoAdvanceUnknownModModal
 		{
 			get { return ModCompatModalAndVoteGuard.AutoAdvanceUnknownModModal; }
@@ -744,7 +761,7 @@ namespace AiTeammate
 				{
 					return;
 				}
-				string text = (merchantRoom.Id.HasValue ? merchantRoom.Id.Value.ToString() : RuntimeHelpers.GetHashCode(merchantRoom).ToString());
+				string text = ResolveMerchantVisitId(obj as IRunState, merchantRoom);
 				string text2 = CurrentRunGeneration();
 				if (!string.Equals(LastShopRunGeneration, text2, StringComparison.Ordinal))
 				{
@@ -2384,7 +2401,7 @@ namespace AiTeammate
 						path = candidates[0];
 					}
 				}
-				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"autoAdvanceUnknownModModal\": {23},\n  \"enableModAdaptiveLearning\": {24},\n  \"decisionXrayLog\": {25},\n  \"mobilePerfMigrated\": {26},\n  \"observerOnlyMode\": {27},\n  \"autoObserverInRemoteMultiplayer\": {28}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false", MobilePerfMigrated ? "true" : "false", ObserverMode.ObserverOnlyModeRaw ? "true" : "false", ObserverMode.AutoObserverInRemoteMultiplayer ? "true" : "false");
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"sequentialBotTurn\": {23},\n  \"autoAdvanceUnknownModModal\": {24},\n  \"enableModAdaptiveLearning\": {25},\n  \"decisionXrayLog\": {26},\n  \"mobilePerfMigrated\": {27},\n  \"mobileSequentialTurnMigrated\": {28},\n  \"observerOnlyMode\": {29},\n  \"autoObserverInRemoteMultiplayer\": {30}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", SequentialBotTurn ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false", MobilePerfMigrated ? "true" : "false", MobileSequentialTurnMigrated ? "true" : "false", ObserverMode.ObserverOnlyModeRaw ? "true" : "false", ObserverMode.AutoObserverInRemoteMultiplayer ? "true" : "false");
 				File.WriteAllText(path, contents);
 				BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
 			}
@@ -4008,6 +4025,7 @@ namespace AiTeammate
 			}
 			if (ShouldBypassLocalRewardGateInSyncAction(HybridRoomRoster.HasHybridRealMultiplayerBots()))
 			{
+				EnsureHybridRoomExitSyncedOnMove("BeforeMoveToMapCoord");
 				return true;
 			}
 			// M2.12 T3.3: NEVER swallow the map move here. If a residual shop coroutine / pending bot
@@ -4015,7 +4033,7 @@ namespace AiTeammate
 			// having left the merchant, and let the vanilla room transition run.
 			if (LocalDuoHost.IsLocalDuoHostActive && IsCurrentRoomMerchant() && IsShopVisitGateActive())
 			{
-				GD.Print("[AiTeammate][Flow] shop-gate-move-forced-release destination=" + text);
+				BattleTraceRecorder.SafePrint("[AiTeammate][Flow] shop-gate-move-forced-release destination=" + text);
 				try
 				{
 					ResolveAllPendingManagedBotChoices("loopback-shop-move-release");
@@ -4023,9 +4041,20 @@ namespace AiTeammate
 				}
 				catch (Exception exShopRelease)
 				{
-					GD.PrintErr("[AiTeammate][Flow] shop-gate-move-release exception: " + exShopRelease.Message);
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] shop-gate-move-release exception: " + exShopRelease.Message);
 				}
 				return true;
+			}
+			if (LocalDuoHost.IsLocalDuoHostActive && IsCurrentRoomRestSite())
+			{
+				try
+				{
+					EnsureAllManagedBotsRestSiteCompletedOnExit("BeforeMoveToMapCoord");
+				}
+				catch (Exception exRestRelease)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Rest] loopback-rest-move-release exception: " + exRestRelease.Message);
+				}
 			}
 			if (IsRewardGateActive())
 			{
@@ -4498,14 +4527,323 @@ namespace AiTeammate
 			}
 		}
 
+		public static bool IsCurrentRoomRestSite()
+		{
+			try
+			{
+				IRunState runState = GetRunState();
+				return runState != null && runState.CurrentRoom is RestSiteRoom;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		public static string FormatShopVisitRoomId(int totalFloor, int roomCount, string roomId, int instanceHash)
+		{
+			string idPart = string.IsNullOrEmpty(roomId) ? "none" : roomId;
+			return string.Format("f{0}:r{1}:id{2}:h{3}", totalFloor, roomCount, idPart, instanceHash);
+		}
+
+		public static string ResolveMerchantVisitId(IRunState runState, MerchantRoom merchantRoom)
+		{
+			int totalFloor = 0;
+			int roomCount = 0;
+			if (runState != null)
+			{
+				try { totalFloor = runState.TotalFloor; } catch { totalFloor = 0; }
+				try { roomCount = runState.CurrentRoomCount; } catch { roomCount = 0; }
+			}
+			string roomId = "none";
+			int instanceHash = 0;
+			if (merchantRoom != null)
+			{
+				try
+				{
+					if (merchantRoom.Id.HasValue)
+					{
+						roomId = merchantRoom.Id.Value.ToString();
+					}
+				}
+				catch
+				{
+				}
+				instanceHash = RuntimeHelpers.GetHashCode(merchantRoom);
+			}
+			return FormatShopVisitRoomId(totalFloor, roomCount, roomId, instanceHash);
+		}
+
+		public static string ResolveMerchantVisitIdFromObjects(object runStateObj, object merchantRoomObj)
+		{
+			IRunState typedState = runStateObj as IRunState;
+			MerchantRoom typedRoom = merchantRoomObj as MerchantRoom;
+			if (typedRoom != null)
+			{
+				return ResolveMerchantVisitId(typedState, typedRoom);
+			}
+			int totalFloor = 0;
+			int roomCount = 0;
+			if (typedState != null)
+			{
+				try { totalFloor = typedState.TotalFloor; } catch { totalFloor = 0; }
+				try { roomCount = typedState.CurrentRoomCount; } catch { roomCount = 0; }
+			}
+			else if (runStateObj != null)
+			{
+				try
+				{
+					object tf = GetMember(runStateObj, "TotalFloor");
+					if (tf != null) totalFloor = Convert.ToInt32(tf);
+				}
+				catch { }
+				try
+				{
+					object rc = GetMember(runStateObj, "CurrentRoomCount");
+					if (rc != null) roomCount = Convert.ToInt32(rc);
+				}
+				catch { }
+			}
+			string roomId = "none";
+			if (merchantRoomObj != null)
+			{
+				try
+				{
+					PropertyInfo propId = merchantRoomObj.GetType().GetProperty("Id");
+					if (propId != null)
+					{
+						object val = propId.GetValue(merchantRoomObj, null);
+						if (val != null) roomId = val.ToString();
+					}
+				}
+				catch { }
+			}
+			int instanceHash = (merchantRoomObj != null) ? RuntimeHelpers.GetHashCode(merchantRoomObj) : 0;
+			return FormatShopVisitRoomId(totalFloor, roomCount, roomId, instanceHash);
+		}
+
 		public static string FormatFallbackShopBarrierRoomId(int totalFloor, int roomCount, string locationText)
 		{
 			string locPart = string.IsNullOrEmpty(locationText) ? "loc-none" : locationText;
 			return "no-shop-room:f" + totalFloor.ToString() + ":r" + roomCount.ToString() + ":" + locPart;
 		}
 
+		public static string FormatRestVisitRoomId(int totalFloor, int roomCount, string roomId, int instanceHash)
+		{
+			string idPart = string.IsNullOrEmpty(roomId) ? "none" : roomId;
+			return string.Format("f{0}:r{1}:id{2}:h{3}", totalFloor, roomCount, idPart, instanceHash);
+		}
+
+		public static string ResolveRestVisitId(IRunState runState, RestSiteRoom restRoom)
+		{
+			int totalFloor = 0;
+			int roomCount = 0;
+			if (runState != null)
+			{
+				try { totalFloor = runState.TotalFloor; } catch { totalFloor = 0; }
+				try { roomCount = runState.CurrentRoomCount; } catch { roomCount = 0; }
+			}
+			string roomId = "none";
+			int instanceHash = 0;
+			if (restRoom != null)
+			{
+				try
+				{
+					if (restRoom.Id.HasValue)
+					{
+						roomId = restRoom.Id.Value.ToString();
+					}
+				}
+				catch
+				{
+				}
+				instanceHash = RuntimeHelpers.GetHashCode(restRoom);
+			}
+			return FormatRestVisitRoomId(totalFloor, roomCount, roomId, instanceHash);
+		}
+
+		public static string FormatFallbackRestBarrierRoomId(int totalFloor, int roomCount, string locationText)
+		{
+			string locPart = string.IsNullOrEmpty(locationText) ? "loc-none" : locationText;
+			return "no-rest-room:f" + totalFloor.ToString() + ":r" + roomCount.ToString() + ":" + locPart;
+		}
+
+		private static FieldInfo _cachedMerchantPlayersLeavingField = null;
+		private static bool _cachedMerchantPlayersLeavingResolved = false;
+
+		public static bool IsManagedBotMerchantExitIncomplete(MerchantSynchronizer synchronizer, ulong botNetId)
+		{
+			try
+			{
+				if (synchronizer == null || botNetId == 0UL)
+				{
+					return false;
+				}
+				if (!_cachedMerchantPlayersLeavingResolved)
+				{
+					_cachedMerchantPlayersLeavingField = AccessTools.Field(typeof(MerchantSynchronizer), "_playersLeaving");
+					_cachedMerchantPlayersLeavingResolved = true;
+				}
+				if (_cachedMerchantPlayersLeavingField == null)
+				{
+					return true;
+				}
+				IDictionary dict = _cachedMerchantPlayersLeavingField.GetValue(synchronizer) as IDictionary;
+				if (dict == null)
+				{
+					return true;
+				}
+				if (!dict.Contains(botNetId))
+				{
+					return true;
+				}
+				object entry = dict[botNetId];
+				TaskCompletionSource tcs = entry as TaskCompletionSource;
+				if (tcs != null)
+				{
+					return !tcs.Task.IsCompleted;
+				}
+				if (entry != null)
+				{
+					PropertyInfo taskProp = entry.GetType().GetProperty("Task");
+					Task t = (taskProp != null) ? (taskProp.GetValue(entry, null) as Task) : null;
+					if (t != null)
+					{
+						return !t.IsCompleted;
+					}
+				}
+				return false;
+			}
+			catch
+			{
+				return true;
+			}
+		}
+
+		public static bool ShouldSyncHybridRoomExitOnMove(bool isHybridRoom, bool isMerchantRoom, bool isRestRoom, bool hasPendingBotExit)
+		{
+			return isHybridRoom && (isMerchantRoom || isRestRoom) && hasPendingBotExit;
+		}
+
 		/// <summary>
-		/// M2.12: stable per-visit id for the shop-exit barrier dedupe key (runGen|roomId|shop-exit).
+		/// v1.2.7: Hybrid room exit self-healing before MoveToMapCoordAction passes through.
+		/// Covers both MerchantRoom and RestSiteRoom so no managed bot can leave an incomplete
+		/// synchronizer TCS that causes a black screen on room transition. Strictly synchronous
+		/// and fully wrapped in try/catch; never blocks or throws into map movement.
+		/// </summary>
+		public static void EnsureHybridRoomExitSyncedOnMove(string reason)
+		{
+			try
+			{
+				if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+				{
+					return;
+				}
+				bool isHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
+				if (!isHybrid)
+				{
+					return;
+				}
+				IRunState runState = GetRunState();
+				if (runState == null)
+				{
+					return;
+				}
+				bool isMerchant = runState.CurrentRoom is MerchantRoom;
+				bool isRest = runState.CurrentRoom is RestSiteRoom;
+				if (!isMerchant && !isRest)
+				{
+					return;
+				}
+				List<Player> bots = LocalSquadManager5_209.GetManagedBotPlayers(runState);
+				if (bots == null || bots.Count == 0)
+				{
+					return;
+				}
+				string tag = string.IsNullOrEmpty(reason) ? "BeforeMoveToMapCoord" : reason;
+				if (isMerchant)
+				{
+					MerchantSynchronizer merchSync = (RunManager.Instance != null) ? RunManager.Instance.MerchantSynchronizer : null;
+					bool hasPendingMerchant = false;
+					if (merchSync != null)
+					{
+						string generation = CurrentRunGeneration();
+						string roomId = GetShopRoomIdForBarrier(runState);
+						string baseKey = generation + "|" + roomId + "|shop-exit";
+						for (int i = 0; i < bots.Count; i++)
+						{
+							Player bot = bots[i];
+							if (bot == null || bot.NetId == 0UL) continue;
+							bool keyMarked = false;
+							lock (ShopExitBarrierSync)
+							{
+								keyMarked = string.Equals(ShopExitBarrierRunGen, generation, StringComparison.Ordinal)
+									&& ShopExitMarkedKeys.Contains(baseKey + "|P" + bot.NetId);
+							}
+							if (!keyMarked || IsManagedBotMerchantExitIncomplete(merchSync, bot.NetId))
+							{
+								hasPendingMerchant = true;
+								break;
+							}
+						}
+					}
+					if (ShouldSyncHybridRoomExitOnMove(isHybrid, true, false, hasPendingMerchant))
+					{
+						BattleTraceRecorder.SafePrint("[AiTeammate][Shop] hybrid-move-exit-self-heal triggering MarkAllManagedBotsLeaving reason=" + tag);
+						try { ResolveAllPendingManagedBotChoices("hybrid-move-shop-exit"); } catch { }
+						MarkAllManagedBotsLeaving(tag);
+					}
+				}
+				if (isRest)
+				{
+					object restSync = FindRestSiteSynchronizer();
+					List<Player> incompleteBots = new List<Player>();
+					if (restSync != null)
+					{
+						for (int i = 0; i < bots.Count; i++)
+						{
+							Player bot = bots[i];
+							if (bot == null || bot.NetId == 0UL) continue;
+							if (IsManagedBotRestSiteIncomplete(restSync, bot))
+							{
+								incompleteBots.Add(bot);
+							}
+						}
+					}
+					if (ShouldSyncHybridRoomExitOnMove(isHybrid, false, true, incompleteBots.Count > 0))
+					{
+						BattleTraceRecorder.SafePrint(string.Format(
+							"[AiTeammate][Rest] hybrid-move-exit-self-heal pendingBots={0} reason={1}",
+							incompleteBots.Count, tag));
+						try { ResolveAllPendingManagedBotChoices("hybrid-move-rest-exit"); } catch { }
+						NetHostGameService hostSvc = HybridRoomRoster.GetActiveHostService();
+						RunLocation loc = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
+						for (int i = 0; i < incompleteBots.Count; i++)
+						{
+							Player bot = incompleteBots[i];
+							try
+							{
+								HybridMultiplayerHostBridge.TryReplyRestSiteSkippedForVirtualBot(hostSvc, bot.NetId, loc);
+							}
+							catch (Exception exBotRest)
+							{
+								BattleTraceRecorder.SafePrintErr(string.Format(
+									"[AiTeammate][Rest] hybrid-move-exit-self-heal failed owner=P{0}: {1}",
+									bot.NetId, exBotRest.Message));
+							}
+						}
+						try { HybridVirtualPeerPump.FlushHighPriorityBarrierMessagesNow(16, "rest-exit-move-self-heal"); } catch { }
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] EnsureHybridRoomExitSyncedOnMove exception: " + ex.Message);
+			}
+		}
+
+		/// <summary>
+		/// M2.12 / v1.2.7: stable per-visit id for the shop-exit barrier dedupe key (runGen|roomId|shop-exit).
 		/// </summary>
 		public static string GetShopRoomIdForBarrier(IRunState runState)
 		{
@@ -4521,11 +4859,7 @@ namespace AiTeammate
 					}
 					return "no-shop-room:no-state";
 				}
-				if (merchantRoom.Id.HasValue)
-				{
-					return merchantRoom.Id.Value.ToString();
-				}
-				return "hash=" + RuntimeHelpers.GetHashCode(merchantRoom).ToString();
+				return ResolveMerchantVisitId(runState, merchantRoom);
 			}
 			catch
 			{
@@ -4809,7 +5143,7 @@ namespace AiTeammate
 			}
 		}
 
-		/// <summary>M2.13: stable per-visit id for the rest-exit dedupe key (runGen|roomId|bot).</summary>
+		/// <summary>M2.13 / v1.2.7: stable per-visit id for the rest-exit dedupe key (runGen|roomId|bot).</summary>
 		public static string GetRestRoomIdForBarrier(IRunState runState)
 		{
 			try
@@ -4818,13 +5152,13 @@ namespace AiTeammate
 				RestSiteRoom restRoom = room as RestSiteRoom;
 				if (restRoom == null)
 				{
+					if (runState != null)
+					{
+						return FormatFallbackRestBarrierRoomId(runState.TotalFloor, runState.CurrentRoomCount, runState.RunLocation.ToString());
+					}
 					return "no-rest-room";
 				}
-				if (restRoom.Id.HasValue)
-				{
-					return restRoom.Id.Value.ToString();
-				}
-				return "hash=" + RuntimeHelpers.GetHashCode(restRoom).ToString();
+				return ResolveRestVisitId(runState, restRoom);
 			}
 			catch
 			{
@@ -7789,29 +8123,7 @@ namespace AiTeammate
 				{
 					return false;
 				}
-				string text = "";
-				try
-				{
-					if (obj2 != null)
-					{
-						PropertyInfo property2 = obj2.GetType().GetProperty("Id");
-						if (property2 != null)
-						{
-							object value = property2.GetValue(obj2, null);
-							if (value != null)
-							{
-								text = value.ToString();
-							}
-						}
-					}
-				}
-				catch
-				{
-				}
-				if (string.IsNullOrEmpty(text))
-				{
-					text = RuntimeHelpers.GetHashCode((obj2 != null) ? obj2 : p2).ToString();
-				}
+				string text = ResolveMerchantVisitIdFromObjects(obj, obj2 != null ? obj2 : (object)p2);
 				object obj4 = explicitInventory;
 				if (obj4 == null && obj2 != null)
 				{
@@ -9485,7 +9797,8 @@ namespace AiTeammate
 				IRunState runState = GetRunState();
 				int num = ((runState != null) ? runState.TotalFloor : 0);
 				string text = CurrentRunGeneration();
-				string text2 = text + "|floor=" + num + "|p" + p2.NetId;
+				string restVisitId = GetRestRoomIdForBarrier(runState);
+				string text2 = text + "|rest=" + restVisitId + "|p" + p2.NetId;
 				if (ResolvedRestSiteKeys.Contains(text2))
 				{
 					RestProbeSkipped(text2, "already-resolved");
