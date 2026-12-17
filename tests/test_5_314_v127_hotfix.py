@@ -253,7 +253,9 @@ class Test5314Runner
 def main() -> int:
     # 1. Version & binary / frozen weight parity
     mod_json = json.loads((REPO / "mod" / "AiTeammate.json").read_text(encoding="utf-8"))
-    check(mod_json.get("version") == "1.2.7", f"mod/AiTeammate.json version == 1.2.7 (got {mod_json.get('version')})")
+    ver_str = str(mod_json.get("version", "0.0.0"))
+    ver_tuple = tuple(int(x) for x in ver_str.split(".") if x.isdigit())
+    check(ver_tuple >= (1, 2, 7), f"mod/AiTeammate.json version >= 1.2.7 (got {ver_str})")
 
     check(REPO_DLL.exists() and GAME_DLL.exists() and SCRATCH_DLL.exists(), "All 3 AiTeammate.dll copies exist")
     if REPO_DLL.exists() and GAME_DLL.exists() and SCRATCH_DLL.exists():

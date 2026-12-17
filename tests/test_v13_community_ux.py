@@ -279,6 +279,8 @@ class TestV13CommunityUxRunner
         Check(mobX >= 120f && mobX + 244f <= 2280f && mobY >= 88f && mobY + expandedH <= 1040f,
             "20:9/21:9 mobile expanded panel fits inside safe area: (" + mobX + "," + mobY + ")");
 
+        Check(!PairwiseReranker5_315.IsEnabled(), "PairwiseReranker5_315 is strictly OFF by default when env unset");
+
         Console.WriteLine("[C# SUMMARY] PASS=" + _pass + " FAIL=" + _fail);
         return _fail == 0 ? 0 : 1;
     }
@@ -308,7 +310,10 @@ class TestV13CommunityUxRunner
 
 
 def main() -> int:
-    # 1. Binary & frozen weight parity
+    # 1. Version, binary & frozen weight parity
+    mod_json = json.loads((REPO / "mod" / "AiTeammate.json").read_text(encoding="utf-8"))
+    check(mod_json.get("version") == "1.3.0", f"mod/AiTeammate.json version == 1.3.0 (got {mod_json.get('version')})")
+
     check(REPO_DLL.exists() and GAME_DLL.exists() and SCRATCH_DLL.exists(), "All 3 AiTeammate.dll copies exist")
     if REPO_DLL.exists() and GAME_DLL.exists() and SCRATCH_DLL.exists():
         h1, h2, h3 = sha256_file(REPO_DLL), sha256_file(GAME_DLL), sha256_file(SCRATCH_DLL)
@@ -341,6 +346,8 @@ def main() -> int:
     mod_src = (REPO / "src" / "AiTeammateMod.cs").read_text(encoding="utf-8")
     check('\\"unknownModEventSafeFallback\\": true' in mod_src,
           "AiTeammateMod.GetDefaultSettingsJson includes unknownModEventSafeFallback=true")
+    check("Build Fingerprint: v1.3.0" in mod_src,
+          "AiTeammateMod Build Fingerprint updated to v1.3.0")
 
     ui_src = (REPO / "src" / "AiTeammateUiOverlays.cs").read_text(encoding="utf-8")
     check("Mod事件兜底: 开" in ui_src and "Mod事件兜底: 关" in ui_src,
