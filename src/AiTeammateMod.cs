@@ -3043,7 +3043,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     GD.Print(string.Format("[AiTeammate][Coord] native-phase-before-endturn phase={0} owner=P{1} p2Ready={2}", phaseBefore, __instance.OwnerId, readyBefore));
 
                     // Directive #5.48 Priority 1 & #5.57: Pass __instance so gate excludes it from in-flight check
-                    if (botEnd != null && !TurnCoordinator.CheckP2EndTurnGate(botEnd, "EndPlayerTurnAction.ExecuteAction", __instance))
+                    if (!HeadlessClimbRuntime.IsHeadlessActive && botEnd != null && !TurnCoordinator.CheckP2EndTurnGate(botEnd, "EndPlayerTurnAction.ExecuteAction", __instance))
                     {
                         __result = Task.CompletedTask;
                         return false;
@@ -3052,7 +3052,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
                 // #5.26: keep the solver's empty-plan EndPlayerTurnAction behind
                 // the one-shot retry/fallback, but never block the same turn forever.
-                if (!TurnCoordinator.ShouldUseMultiBotSerialEngine() &&
+                if (!HeadlessClimbRuntime.IsHeadlessActive &&
+                    !TurnCoordinator.ShouldUseMultiBotSerialEngine() &&
                     __instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
                     TurnCoordinator.P2FallbackActionEnqueuedThisTurn && !TurnCoordinator.P2FallbackActionExecutedThisTurn)
                 {
@@ -3068,7 +3069,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     GD.PrintErr("[AiTeammate][Coord] p2-end-turn-fail-open reason=fallback-not-executed-after-one-block turn=" + TurnCoordinator.TurnNumber);
                 }
 
-                if (__instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
+                if (!HeadlessClimbRuntime.IsHeadlessActive &&
+                    __instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
                     !TurnCoordinator.P2ZeroActionProtectionFinalizedThisTurn && TurnCoordinator.P2PlayedCardsThisTurn == 0)
                 {
                     Player p2ForGuard = FlowCoordinator.GetPlayer2();
@@ -4368,7 +4370,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             {
 
-                if (!TurnCoordinator.IsDeploying)
+                if (!TurnCoordinator.IsDeploying && !HeadlessClimbRuntime.IsHeadlessActive)
 
                 {
 
@@ -4420,6 +4422,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static void EnergyCounterProcessPostfix()
 
         {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            if (HeadlessClimbRuntime.IsHeadlessActive) return;
 
 
             try
@@ -5225,7 +5228,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static bool IsCombatUiPresent(){try{SceneTree tree=Engine.GetMainLoop() as SceneTree;return tree!=null&&FindCombatUi(tree.Root);}catch{return false;}}
         static bool FindCombatUi(Node n){if(n==null)return false;string t=n.GetType().Name;if(t.IndexOf("NCombatUi",StringComparison.OrdinalIgnoreCase)>=0||t.IndexOf("CombatUi",StringComparison.OrdinalIgnoreCase)>=0)return true;foreach(Node c in n.GetChildren())if(FindCombatUi(c))return true;return false;}
         static bool Active(){return IsP1TurnActive();}
-        public static bool Submit(string source){try{if(!Active())return true;DateTime n=DateTime.UtcNow;if((n-LastRequest).TotalMilliseconds<150)return false;LastRequest=n;PlayerCmd.EndTurn(FlowCoordinator.GetPlayer1(),false,null);GD.Print("[AiTeammate][Coord] endturn-recorded source="+source);return false;}catch(Exception ex){BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] endturn-handler-fail-open: "+ex.Message);return true;}}
+        public static bool Submit(string source){try{if(!Active())return true;if(!HeadlessClimbRuntime.IsHeadlessActive){DateTime n=DateTime.UtcNow;if((n-LastRequest).TotalMilliseconds<150)return false;LastRequest=n;}PlayerCmd.EndTurn(FlowCoordinator.GetPlayer1(),false,null);GD.Print("[AiTeammate][Coord] endturn-recorded source="+source);return false;}catch(Exception ex){BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] endturn-handler-fail-open: "+ex.Message);return true;}}
         public static bool ButtonPrefix(object __instance, object[] __args, MethodBase __originalMethod){    if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
 EndTurnR1Telemetry.ButtonMethodPrefix(__instance, __args, __originalMethod); return true;}
         public static bool InputPrefix(object __instance, object[] __args){    if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion

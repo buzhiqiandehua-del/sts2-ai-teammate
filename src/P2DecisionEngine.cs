@@ -764,6 +764,21 @@ namespace AiTeammate
             System.Threading.Interlocked.Increment(ref SnapshotVersion);
         }
 
+        public static void ClearPlanCachesForSlotSwitch(string prevActorTag)
+        {
+            if (string.IsNullOrEmpty(prevActorTag))
+            {
+                _cachedPlansByActor.Clear();
+                _lastPreviewFingerprintByActor.Clear();
+            }
+            else
+            {
+                _cachedPlansByActor.Remove(prevActorTag);
+                _lastPreviewFingerprintByActor.Remove(prevActorTag);
+            }
+            System.Threading.Interlocked.Increment(ref SnapshotVersion);
+        }
+
         public static void ResetExecutedStepsForTurn()
         {
             ExecutedStepsThisTurnByPlayer.Clear();
@@ -4509,10 +4524,23 @@ namespace AiTeammate
             double ravenousTerm = 0.0;
             if (node.Sim != null && node.Sim.SimRavenousBuffed.Count > 0)
             {
-                foreach (var fed in node.Sim.SimRavenousBuffed)
+                if (HeadlessClimbRuntime.IsHeadlessActive && cs != null && cs.Enemies != null)
                 {
-                    if (fed == null || !fed.IsAlive || fed.CurrentHp <= 0) continue;
-                    ravenousTerm += 6.0 + 1.5 * LearnedValueStore.GetRavenousAmount(fed);
+                    for (int ri = 0; ri < cs.Enemies.Count; ri++)
+                    {
+                        Creature fed = cs.Enemies[ri];
+                        if (fed == null || !fed.IsAlive || fed.CurrentHp <= 0) continue;
+                        if (!node.Sim.SimRavenousBuffed.Contains(fed)) continue;
+                        ravenousTerm += 6.0 + 1.5 * LearnedValueStore.GetRavenousAmount(fed);
+                    }
+                }
+                else
+                {
+                    foreach (var fed in node.Sim.SimRavenousBuffed)
+                    {
+                        if (fed == null || !fed.IsAlive || fed.CurrentHp <= 0) continue;
+                        ravenousTerm += 6.0 + 1.5 * LearnedValueStore.GetRavenousAmount(fed);
+                    }
                 }
             }
 
@@ -4790,7 +4818,23 @@ namespace AiTeammate
             {
                 silentSetupTerm += node.Sim.SimConcoctPower * 3.0;
                 if (node.Sim.SimShadowmeld) silentSetupTerm += 6.0;
-                foreach (var kv in node.Sim.SimAddedFlanking) silentSetupTerm += Math.Max(0, kv.Value) * 9.0;
+                if (HeadlessClimbRuntime.IsHeadlessActive && cs != null && cs.Enemies != null)
+                {
+                    for (int fi = 0; fi < cs.Enemies.Count; fi++)
+                    {
+                        Creature fkEnemy = cs.Enemies[fi];
+                        if (fkEnemy == null) continue;
+                        int fkVal;
+                        if (node.Sim.SimAddedFlanking.TryGetValue(fkEnemy, out fkVal))
+                        {
+                            silentSetupTerm += Math.Max(0, fkVal) * 9.0;
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var kv in node.Sim.SimAddedFlanking) silentSetupTerm += Math.Max(0, kv.Value) * 9.0;
+                }
             }
             double allySupportTerm = (node.Sim != null) ? node.Sim.SimAllySupportValue : 0.0;
             if (node.Sim != null && node.Sim.SimTeamBlockGained > 0) allySupportTerm += node.Sim.SimTeamBlockGained * 1.45;
@@ -5672,6 +5716,16 @@ namespace AiTeammate
             catch { }
         }
 
+        public static string ResolveBotActorTag(bool isHeadlessActive, ulong netId)
+        {
+            if (netId == 1UL) return "P1";
+            if (isHeadlessActive && netId >= 2UL)
+            {
+                return string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", netId);
+            }
+            return "P2";
+        }
+
         private static string ResolveActorTag(CombatState cs, Player actor)
         {
             if (cs != null && cs.Players != null)
@@ -5679,8 +5733,7 @@ namespace AiTeammate
                 if (cs.Players.Count >= 2 && cs.Players[0] == actor) return "P1";
                 if (cs.Players.Count == 1 && cs.Players[0] == actor && actor != null && actor.NetId != 2UL) return "P1";
             }
-            if (actor != null && actor.NetId == 1UL) return "P1";
-            return "P2";
+            return ResolveBotActorTag(HeadlessClimbRuntime.IsHeadlessActive, actor != null ? actor.NetId : 0UL);
         }
 
         private static string BuildSingleCardKey(CardModel c, Player p2)
@@ -7567,7 +7620,61 @@ namespace AiTeammate
                 List<double> xrayTopKScores = null;
                 bool traceCandidatesActive = !isReadOnlyPreview && BattleTraceRecorder.IsRecording;
                 bool xrayEnabled = !isReadOnlyPreview && FlowCoordinator.IsDecisionXrayLogEffective();
-                if (!anySurvivingSequence)
+                int decisionSeq = -1;
+                if (!isReadOnlyPreview && (traceCandidatesActive || HeadlessClimbRuntime.IsHeadlessActive))
+                {
+                    decisionSeq = NextDecisionSeqForTraceOrHeadless(cs, p2 != null ? p2.NetId : 0UL);
+                }
+
+                bool counterfactualForced = false;
+                if (!isReadOnlyPreview && HeadlessClimbRuntime.IsHeadlessActive)
+                {
+                    string forceRaw = null;
+                    try { forceRaw = System.Environment.GetEnvironmentVariable(EnvForceBranch); }
+                    catch { forceRaw = null; }
+                    if (!string.IsNullOrEmpty(forceRaw))
+                    {
+                        CounterfactualBranchSpec forceSpec;
+                        int curTurn = cs != null ? cs.RoundNumber : 0;
+                        ulong curActorId = p2 != null ? p2.NetId : 0UL;
+                        if (TryParseForceBranchSpec(forceRaw, out forceSpec)
+                            && forceSpec.Turn == curTurn
+                            && forceSpec.ActorNetId == curActorId
+                            && forceSpec.DecisionSeq == decisionSeq)
+                        {
+                            List<double> cfScores;
+                            int needK = Math.Max(12, forceSpec.CandRank + 1);
+                            var cfCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out cfScores, needK);
+                            BeamNode forcedNode;
+                            int forcedRank;
+                            if (TryMatchAndSelectCounterfactualBranch(
+                                true, forceRaw, curTurn, curActorId, decisionSeq, cfCands, out forcedNode, out forcedRank))
+                            {
+                                bestComplete = forcedNode;
+                                counterfactualForced = true;
+                                if (xrayEnabled || traceCandidatesActive)
+                                {
+                                    xrayTopKCands = cfCands;
+                                    xrayTopKScores = cfScores;
+                                }
+                                try
+                                {
+                                    BattleTraceRecorder.SafePrint(string.Format(
+                                        System.Globalization.CultureInfo.InvariantCulture,
+                                        "[AiTeammate][Counterfactual] forced branch turn={0} actor={1} rank={2} chosen_steps={3} seq={4}",
+                                        curTurn, curActorId, forcedRank, FormatBeamStepsForLog(cs, forcedNode), decisionSeq));
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (counterfactualForced)
+                {
+                    // Counterfactual branch override selected; skip LastStand and CrossAttn rerank.
+                }
+                else if (!anySurvivingSequence)
                 {
                     BeamNode lastStandBest = bestComplete;
                     double lastStandBestScore = EvaluateLastStandBeamScore(cs, p2, startEnergy, bestComplete);
@@ -7626,7 +7733,7 @@ namespace AiTeammate
                     try
                     {
                         EmitBeamCandidatesToTrace(cs, p2, startEnergy, nodesEvaluated, sw.ElapsedMilliseconds,
-                            bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode);
+                            bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode, decisionSeq);
                     }
                     catch (Exception exTrace)
                     {
@@ -7986,6 +8093,154 @@ namespace AiTeammate
             }
         }
 
+        public const string EnvForceBranch = "AITEAMMATE_FORCE_BRANCH";
+
+        public struct CounterfactualBranchSpec
+        {
+            public int Turn;
+            public ulong ActorNetId;
+            public int DecisionSeq;
+            public int CandRank;
+        }
+
+        private static readonly object _decisionSeqLock = new object();
+        private static CombatState _lastDecisionSeqCombatRef;
+        private static int _lastDecisionSeqRound = -1;
+        private static readonly Dictionary<ulong, int> _decisionSeqByActor = new Dictionary<ulong, int>();
+
+        public static void ResetDecisionSeqForTests()
+        {
+            lock (_decisionSeqLock)
+            {
+                _lastDecisionSeqCombatRef = null;
+                _lastDecisionSeqRound = -1;
+                _decisionSeqByActor.Clear();
+            }
+        }
+
+        internal static int NextDecisionSeqForTraceOrHeadless(CombatState cs, ulong actorNetId)
+        {
+            int round = cs != null ? cs.RoundNumber : 0;
+            lock (_decisionSeqLock)
+            {
+                if (!object.ReferenceEquals(_lastDecisionSeqCombatRef, cs) || _lastDecisionSeqRound != round)
+                {
+                    _lastDecisionSeqCombatRef = cs;
+                    _lastDecisionSeqRound = round;
+                    _decisionSeqByActor.Clear();
+                }
+                int seq = 0;
+                if (_decisionSeqByActor.TryGetValue(actorNetId, out seq))
+                {
+                    _decisionSeqByActor[actorNetId] = seq + 1;
+                    return seq;
+                }
+                _decisionSeqByActor[actorNetId] = 1;
+                return 0;
+            }
+        }
+
+        public static bool TryParseForceBranchSpec(string raw, out CounterfactualBranchSpec spec)
+        {
+            spec = default(CounterfactualBranchSpec);
+            if (string.IsNullOrEmpty(raw)) return false;
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0) return false;
+            string[] parts = trimmed.Split(':');
+            if (parts.Length != 3 && parts.Length != 4) return false;
+            var ic = System.Globalization.CultureInfo.InvariantCulture;
+            int turn;
+            ulong actorNetId;
+            int decisionSeq = 0;
+            int candRank;
+            if (!int.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Integer, ic, out turn) || turn < 1) return false;
+            if (!ulong.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Integer, ic, out actorNetId)) return false;
+            if (parts.Length == 4)
+            {
+                if (!int.TryParse(parts[2].Trim(), System.Globalization.NumberStyles.Integer, ic, out decisionSeq) || decisionSeq < 0) return false;
+                if (!int.TryParse(parts[3].Trim(), System.Globalization.NumberStyles.Integer, ic, out candRank) || candRank < 0) return false;
+            }
+            else
+            {
+                if (!int.TryParse(parts[2].Trim(), System.Globalization.NumberStyles.Integer, ic, out candRank) || candRank < 0) return false;
+            }
+            spec.Turn = turn;
+            spec.ActorNetId = actorNetId;
+            spec.DecisionSeq = decisionSeq;
+            spec.CandRank = candRank;
+            return true;
+        }
+
+        public static bool TryMatchAndSelectCounterfactualBranch(
+            bool isHeadlessActive,
+            string rawEnv,
+            int turn,
+            ulong actorNetId,
+            int decisionSeq,
+            IList<BeamNode> candidates,
+            out BeamNode forcedNode,
+            out int forcedRank)
+        {
+            forcedNode = null;
+            forcedRank = -1;
+            if (!isHeadlessActive) return false;
+            CounterfactualBranchSpec spec;
+            if (!TryParseForceBranchSpec(rawEnv, out spec)) return false;
+            if (spec.Turn != turn || spec.ActorNetId != actorNetId || spec.DecisionSeq != decisionSeq) return false;
+            if (candidates == null || spec.CandRank < 0 || spec.CandRank >= candidates.Count) return false;
+            BeamNode chosen = candidates[spec.CandRank];
+            if (chosen == null) return false;
+            forcedNode = chosen;
+            forcedRank = spec.CandRank;
+            return true;
+        }
+
+        private static string FormatStepTokenWithTarget(CombatState cs, NativePlannedAction st)
+        {
+            if (st == null || st.Action == null) return "";
+            int tgt = st.Action.Tgt;
+            if (tgt < 0 && st.TargetCreature != null && cs != null && cs.Enemies != null)
+            {
+                for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                {
+                    if (object.ReferenceEquals(cs.Enemies[ei], st.TargetCreature))
+                    {
+                        tgt = ei;
+                        break;
+                    }
+                }
+            }
+            string baseName;
+            if (st.Action.Kind == "use_potion")
+            {
+                string pid = (st.PotionModel != null && st.PotionModel.Id != null) ? st.PotionModel.Id.Entry : "POTION";
+                baseName = "POT:" + pid;
+            }
+            else
+            {
+                baseName = (st.CardModel != null && st.CardModel.Id != null) ? st.CardModel.Id.Entry : (st.Action.Card ?? "CARD");
+            }
+            if (tgt >= 0)
+            {
+                return baseName + "@" + tgt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return baseName;
+        }
+
+        private static string FormatBeamStepsForLog(CombatState cs, BeamNode node)
+        {
+            if (node == null || node.Steps == null || node.Steps.Count == 0) return "END_TURN";
+            var sb = new System.Text.StringBuilder(64);
+            for (int i = 0; i < node.Steps.Count; i++)
+            {
+                string tok = FormatStepTokenWithTarget(cs, node.Steps[i]);
+                if (string.IsNullOrEmpty(tok)) continue;
+                if (sb.Length > 0) sb.Append("->");
+                sb.Append(tok);
+            }
+            return sb.Length > 0 ? sb.ToString() : "END_TURN";
+        }
+
         private static void EmitBeamCandidatesToTrace(
             CombatState cs,
             Player actor,
@@ -7997,33 +8252,33 @@ namespace AiTeammate
             List<double> rerankScores,
             CombatCrossAttnReranker5_226.RerankTraceSummary rerankTrace,
             List<BeamNode> allCandidateNodes,
-            BeamNode rootNode)
+            BeamNode rootNode,
+            int decisionSeq)
         {
             if (cs == null || actor == null || !BattleTraceRecorder.IsRecording) return;
             List<BeamNode> cands = rerankCands;
             List<double> scores = rerankScores;
             if (cands == null || cands.Count == 0)
             {
-                cands = SelectTopKDiverseCandidates(cs, actor, startEnergy, allCandidateNodes, rootNode, out scores, 6);
+                cands = SelectTopKDiverseCandidates(cs, actor, startEnergy, allCandidateNodes, rootNode, out scores, 8);
             }
             if (cands == null || cands.Count == 0) return;
 
-            int cap = Math.Min(6, cands.Count);
+            int cap = Math.Min(8, cands.Count);
             var items = new List<BattleTraceRecorder.BeamCandidateTraceItem>(cap);
             bool nnueOn = CombatNnueEvaluator5_193.IsLoaded;
+
+            float[] ctxFeat = new float[PostSimCandidateFeatures5_313.CtxFeatureDim];
+            PostSimCandidateFeatures5_313.ExtractContextFeatures(cs, actor, ctxFeat);
 
             for (int i = 0; i < cap; i++)
             {
                 BeamNode cand = cands[i];
                 if (cand == null) continue;
-                double candInc, candNet, candDmg;
-                bool candFatal;
-                int candKills, candBlk;
-                ComputeActorCombatOutcomeSummary(cs, actor, cand.Sim,
-                    out candInc, out candNet, out candFatal, out candDmg, out candKills, out candBlk);
 
-                CombatCrossAttnReranker5_226.CoopTeamSnapshot coopSnap;
-                CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, cand.Sim, false, out coopSnap);
+                float[] candFeat = new float[PostSimCandidateFeatures5_313.CandFeatureDim];
+                PostSimCandidateFeatures5_313.PostSimCandidateSummary psSummary;
+                PostSimCandidateFeatures5_313.ExtractCandidateFeatures(cs, actor, cand, candFeat, out psSummary);
 
                 double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : EvaluateTerminalBeamScore(cs, actor, startEnergy, cand);
                 double nnueRaw = 0.0;
@@ -8032,8 +8287,9 @@ namespace AiTeammate
                 {
                     int selfLoss = (cand.Sim != null) ? cand.Sim.SimSelfHpLossFromCards : 0;
                     CombatNnueEvaluator5_193.TryComputeXrayBreakdown(
-                        cs, actor, cand.Sim, cand.Energy, candNet + selfLoss, candInc + selfLoss,
-                        false, candKills > 0, preTotalScore, out nnueRaw, out nnueW);
+                        cs, actor, cand.Sim, cand.Energy,
+                        psSummary.SelfNetLoss + selfLoss, psSummary.RemainingIncomingRaw + selfLoss,
+                        psSummary.BoardCleared, psSummary.Kills > 0, preTotalScore, out nnueRaw, out nnueW);
                 }
                 double rerankRes = 0.0;
                 double finalScore = preTotalScore;
@@ -8047,31 +8303,25 @@ namespace AiTeammate
                 {
                     Rank = i,
                     BaseScore = preTotalScore - nnueW,
+                    PreTotalScore = preTotalScore,
+                    HasPreTotalScore = true,
                     NnueRes = nnueW,
                     RerankRes = rerankRes,
                     FinalScore = finalScore,
-                    SelfNetLoss = candNet,
-                    AllyMaxNetLoss = coopSnap.AllyMaxNetIncoming,
-                    EnemyDmgTotal = candDmg,
-                    Kills = candKills
+                    SelfNetLoss = psSummary.SelfNetLoss,
+                    AllyMaxNetLoss = psSummary.CoopSnap.AllyMaxNetIncoming,
+                    EnemyDmgTotal = psSummary.EnemyDmgTotal,
+                    Kills = psSummary.Kills,
+                    CandFeatures = candFeat
                 };
                 if (cand.Steps != null && cand.Steps.Count > 0)
                 {
                     for (int si = 0; si < cand.Steps.Count; si++)
                     {
-                        var st = cand.Steps[si];
-                        if (st == null || st.Action == null) continue;
-                        if (st.Action.Kind == "use_potion")
-                        {
-                            string pid = (st.PotionModel != null && st.PotionModel.Id != null) ? st.PotionModel.Id.Entry : "POTION";
-                            item.Steps.Add("POT:" + pid);
-                        }
-                        else
-                        {
-                            string cid = (st.CardModel != null && st.CardModel.Id != null) ? st.CardModel.Id.Entry : (st.Action.Card ?? "CARD");
-                            item.Steps.Add(cid);
-                        }
+                        string tok = FormatStepTokenWithTarget(cs, cand.Steps[si]);
+                        if (!string.IsNullOrEmpty(tok)) item.Steps.Add(tok);
                     }
+                    if (item.Steps.Count == 0) item.Steps.Add("END_TURN");
                 }
                 else
                 {
@@ -8107,9 +8357,11 @@ namespace AiTeammate
             string actorChar = (actor.Character != null && actor.Character.Id != null)
                 ? (actor.Character.Id.Entry ?? actor.Character.Id.ToString())
                 : "UNKNOWN";
+            bool isRerankFlipped = (rerankTrace != null && rerankTrace.WinnerBeforeRank > 0);
 
             BattleTraceRecorder.RecordBeamCandidates(
-                cs.RoundNumber, actor.NetId, actorChar, chosenRank, margin, nodesEvaluated, elapsedMs, items);
+                cs.RoundNumber, actor.NetId, actorChar, chosenRank, margin, nodesEvaluated, elapsedMs, items,
+                decisionSeq, isRerankFlipped, ctxFeat, PostSimCandidateFeatures5_313.FeatureSchemaVersion);
         }
 
         private static void EmitDecisionXrayLog(

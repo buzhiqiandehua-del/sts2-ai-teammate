@@ -1167,6 +1167,8 @@ namespace AiTeammate
             public int Rank;
             public readonly List<string> Steps = new List<string>();
             public double BaseScore;
+            public double PreTotalScore;
+            public bool HasPreTotalScore;
             public double NnueRes;
             public double RerankRes;
             public double FinalScore;
@@ -1174,6 +1176,26 @@ namespace AiTeammate
             public double AllyMaxNetLoss;
             public double EnemyDmgTotal;
             public int Kills;
+            public float[] CandFeatures;
+        }
+
+        private static void AppendCompactFloatArray(StringBuilder sb, float[] arr, System.Globalization.CultureInfo ic)
+        {
+            sb.Append("[");
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    if (i > 0) sb.Append(",");
+                    float v = arr[i];
+                    if (float.IsNaN(v) || float.IsInfinity(v)) v = 0f;
+                    // Round to 3 decimals and normalize -0 to 0 to keep trace compact and clean
+                    double r = Math.Round((double)v, 3, MidpointRounding.AwayFromZero);
+                    if (r == 0.0) r = 0.0;
+                    sb.Append(r.ToString("0.###", ic));
+                }
+            }
+            sb.Append("]");
         }
 
         public static string BuildBeamCandidatesJson(
@@ -1186,23 +1208,60 @@ namespace AiTeammate
             long elapsedMs,
             IList<BeamCandidateTraceItem> candidates)
         {
-            StringBuilder sb = new StringBuilder(1024);
+            return BuildBeamCandidatesJson(
+                turn, actorNetId, actorChar, chosenRank, marginTop1Top2, beamNodes, elapsedMs, candidates,
+                -1, false, null, null);
+        }
+
+        public static string BuildBeamCandidatesJson(
+            int turn,
+            ulong actorNetId,
+            string actorChar,
+            int chosenRank,
+            double marginTop1Top2,
+            int beamNodes,
+            long elapsedMs,
+            IList<BeamCandidateTraceItem> candidates,
+            int decisionSeq,
+            bool isRerankFlipped,
+            float[] ctxFeatures,
+            string featVersion)
+        {
+            StringBuilder sb = new StringBuilder(2048);
             var ic = System.Globalization.CultureInfo.InvariantCulture;
             sb.Append("{\"ev\":\"beam_candidates\",\"turn\":").Append(turn)
               .Append(",\"actor_net_id\":").Append(actorNetId)
-              .Append(",\"actor_char\":\"").Append(EscapeJson(actorChar ?? "UNKNOWN")).Append("\"")
-              .Append(",\"chosen_rank\":").Append(chosenRank)
+              .Append(",\"actor_char\":\"").Append(EscapeJson(actorChar ?? "UNKNOWN")).Append("\"");
+            if (decisionSeq >= 0)
+            {
+                sb.Append(",\"decision_seq\":").Append(decisionSeq)
+                  .Append(",\"decision_id\":\"t").Append(turn).Append("_a").Append(actorNetId).Append("_s").Append(decisionSeq).Append("\"");
+            }
+            sb.Append(",\"chosen_rank\":").Append(chosenRank)
+              .Append(",\"is_rerank_flipped\":").Append(isRerankFlipped ? "true" : "false")
               .Append(",\"margin_top1_top2\":").Append(marginTop1Top2.ToString("F4", ic))
               .Append(",\"beam_nodes\":").Append(beamNodes)
-              .Append(",\"elapsed_ms\":").Append(elapsedMs)
-              .Append(",\"candidates\":[");
+              .Append(",\"elapsed_ms\":").Append(elapsedMs);
+            if (!string.IsNullOrEmpty(featVersion))
+            {
+                sb.Append(",\"feat_ver\":\"").Append(EscapeJson(featVersion)).Append("\"");
+            }
+            if (ctxFeatures != null)
+            {
+                sb.Append(",\"ctx_f\":");
+                AppendCompactFloatArray(sb, ctxFeatures, ic);
+            }
+            sb.Append(",\"candidates\":[");
             if (candidates != null)
             {
+                bool firstCand = true;
                 for (int i = 0; i < candidates.Count; i++)
                 {
                     BeamCandidateTraceItem it = candidates[i];
                     if (it == null) continue;
-                    if (i > 0) sb.Append(",");
+                    if (!firstCand) sb.Append(",");
+                    firstCand = false;
+                    double preTotal = it.HasPreTotalScore ? it.PreTotalScore : (it.BaseScore + it.NnueRes);
                     sb.Append("{\"rank\":").Append(it.Rank).Append(",\"steps\":[");
                     for (int si = 0; si < it.Steps.Count; si++)
                     {
@@ -1210,14 +1269,20 @@ namespace AiTeammate
                         sb.Append("\"").Append(EscapeJson(it.Steps[si] ?? "")).Append("\"");
                     }
                     sb.Append("],\"base_score\":").Append(it.BaseScore.ToString("F4", ic))
+                      .Append(",\"pre_total_score\":").Append(preTotal.ToString("F4", ic))
                       .Append(",\"nnue_res\":").Append(it.NnueRes.ToString("F4", ic))
                       .Append(",\"rerank_res\":").Append(it.RerankRes.ToString("F4", ic))
                       .Append(",\"final_score\":").Append(it.FinalScore.ToString("F4", ic))
                       .Append(",\"self_net_loss\":").Append(it.SelfNetLoss.ToString("F2", ic))
                       .Append(",\"ally_max_net_loss\":").Append(it.AllyMaxNetLoss.ToString("F2", ic))
                       .Append(",\"enemy_dmg_total\":").Append(it.EnemyDmgTotal.ToString("F2", ic))
-                      .Append(",\"kills\":").Append(it.Kills)
-                      .Append("}");
+                      .Append(",\"kills\":").Append(it.Kills);
+                    if (it.CandFeatures != null)
+                    {
+                        sb.Append(",\"cf\":");
+                        AppendCompactFloatArray(sb, it.CandFeatures, ic);
+                    }
+                    sb.Append("}");
                 }
             }
             sb.Append("]}");
@@ -1234,13 +1299,33 @@ namespace AiTeammate
             long elapsedMs,
             IList<BeamCandidateTraceItem> candidates)
         {
+            RecordBeamCandidates(
+                turn, actorNetId, actorChar, chosenRank, marginTop1Top2, beamNodes, elapsedMs, candidates,
+                -1, false, null, null);
+        }
+
+        public static void RecordBeamCandidates(
+            int turn,
+            ulong actorNetId,
+            string actorChar,
+            int chosenRank,
+            double marginTop1Top2,
+            int beamNodes,
+            long elapsedMs,
+            IList<BeamCandidateTraceItem> candidates,
+            int decisionSeq,
+            bool isRerankFlipped,
+            float[] ctxFeatures,
+            string featVersion)
+        {
             lock (_lock)
             {
                 if (_disabledThisBattle || !_isRecording || candidates == null || candidates.Count == 0) return;
                 try
                 {
                     string json = BuildBeamCandidatesJson(
-                        turn, actorNetId, actorChar, chosenRank, marginTop1Top2, beamNodes, elapsedMs, candidates);
+                        turn, actorNetId, actorChar, chosenRank, marginTop1Top2, beamNodes, elapsedMs, candidates,
+                        decisionSeq, isRerankFlipped, ctxFeatures, featVersion);
                     AppendEvent(json);
                     _consecutiveErrors = 0;
                 }
@@ -3918,6 +4003,7 @@ namespace AiTeammate
 
         public static void RecordRunMacroDecision(string category, string key, int floor)
         {
+            if (HeadlessClimbRuntime.IsHeadlessActive) return;
             if (string.IsNullOrEmpty(category) || string.IsNullOrEmpty(key)) return;
             lock (_sync)
             {
@@ -4175,6 +4261,7 @@ namespace AiTeammate
 
         public static void OnBattleFinished(bool victory, int totalTeamHpLoss, IEnumerable<string> p1DeckCardIds, IEnumerable<string> p2DeckCardIds)
         {
+            if (HeadlessClimbRuntime.IsHeadlessActive) return;
             double r = victory ? Clamp(1.0 - (totalTeamHpLoss / 40.0), -1.0, 1.0) : -1.0;
             const double alpha = 0.15;
             const double macroAlpha = 0.20;

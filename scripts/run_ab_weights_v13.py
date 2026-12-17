@@ -1101,6 +1101,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--hp-loss-ci-upper-max", type=float, default=0.0, help="max allowed 95%% CI upper bound on paired HP loss delta (default 0.0)")
     ap.add_argument("--min-win-rate-delta", type=float, default=-2.0, help="min allowed win rate delta in percentage points (default -2.0)")
     ap.add_argument("--report-json", default=None, help="optional path to write full paired JSON report")
+    ap.add_argument("--keep-logs-dir", default=None, help="optional directory to preserve raw arm_a/arm_b worker logs instead of deleting temp dir")
     ap.add_argument("--timescale", type=float, default=10.0, help="Engine.TimeScale (default 10)")
     ap.add_argument("--max-floors", type=int, default=0, help="optional floor cap")
     ap.add_argument("--stall-timeout", type=float, default=90.0)
@@ -1169,11 +1170,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
-    tmp = tempfile.mkdtemp(prefix="ab_weights_v13_")
+    keep_logs_dir = getattr(args, "keep_logs_dir", None)
+    tmp = None if keep_logs_dir else tempfile.mkdtemp(prefix="ab_weights_v13_")
+    work_root = os.path.abspath(keep_logs_dir) if keep_logs_dir else tmp
+    if keep_logs_dir:
+        os.makedirs(work_root, exist_ok=True)
     try:
         with AntiSleepGuard(enabled=True):
-            m_a, d_a = run_arm("Arm A (Baseline)", env_a, seeds, contiguous, args, os.path.join(tmp, "arm_a"), tasks=tasks)
-            m_b, d_b = run_arm("Arm B (Candidate)", env_b, seeds, contiguous, args, os.path.join(tmp, "arm_b"), tasks=tasks)
+            m_a, d_a = run_arm("Arm A (Baseline)", env_a, seeds, contiguous, args, os.path.join(work_root, "arm_a"), tasks=tasks)
+            m_b, d_b = run_arm("Arm B (Candidate)", env_b, seeds, contiguous, args, os.path.join(work_root, "arm_b"), tasks=tasks)
         paired = compute_paired_stats(m_a.get("records") or [], m_b.get("records") or [], d_a=d_a, d_b=d_b)
         verdict, passed, reasons = print_ab_report(
             m_a, d_a, m_b, d_b,
@@ -1183,11 +1188,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             min_win_rate_delta=args.min_win_rate_delta,
         )
         write_report_json(args.report_json, args, tasks, m_a, d_a, m_b, d_b, paired, verdict, passed, reasons)
+        if keep_logs_dir:
+            print(f"[v1.3 A/B] Preserved raw arm logs under: {work_root}")
     finally:
-        try:
-            shutil.rmtree(tmp, ignore_errors=True)
-        except Exception as exc:
-            print(f"[v1.3 A/B] warning: failed to remove temp dir {tmp}: {exc}")
+        if tmp is not None:
+            try:
+                shutil.rmtree(tmp, ignore_errors=True)
+            except Exception as exc:
+                print(f"[v1.3 A/B] warning: failed to remove temp dir {tmp}: {exc}")
     return 0
 
 
