@@ -78,6 +78,22 @@ namespace AiTeammate
             @"(无法获得格挡|不能获得格挡|无法抽牌|不能抽牌|能量上限减少|减少\s*\d*\s*点?\s*能量上限|cannot gain block|cannot draw|lose\s*\d*\s*max energy)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+        private static readonly Regex RxMaxHpLossPenalty = new Regex(
+            @"(最大生命(?:值)?(?:减少|降低|失去|下降)|减少\s*\d*\s*点?\s*最大生命|失去\s*\d*\s*点?\s*最大生命|lose\s+\d*\s*max\s*hp|max\s*hp\s*(reduced|decreased|-\s*\d+)|reduce\s+max\s*hp)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex RxPerTurnHpDrainPenalty = new Regex(
+            @"(每回合(?:开始|结束)?[^。.;；\n]{0,12}(?:失去|扣除|扣|流失)\s*\d*\s*点?\s*生命|每回合扣血|每回合流失|持续流血|流血不止|lose\s+\d*\s*hp\s+(at\s+the\s+(start|end)\s+of\s+)?each\s+turn|each\s+turn[^.;\n]{0,20}lose\s+\d*\s*hp|hp\s+drain\s+each\s+turn)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex RxUnremovableDebuffPenalty = new Regex(
+            @"(不可移除|无法移除|无法净化|永久(?:负面|减益|诅咒|虚弱|易伤|脆弱|中毒)|无法被(?:移除|净化)|cannot\s+be\s+removed|unremovable\s+(debuff|curse|status)|permanent\s+(debuff|curse|weak|vulnerable|frail))",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex RxSafeExitOrDeclineText = new Regex(
+            @"(离开|拒绝|无视|放弃|跳过|继续前进|直接离开|离去|不拿|转身离开|算了|\b(leave|exit|proceed|decline|refuse|ignore|walk\s+away|move\s+on|skip|pass|nothing)\b)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
         private static readonly Regex RxFirstNumber = new Regex(@"\d+", RegexOptions.Compiled);
 
         public static bool IsThirdPartyModEntity(AbstractModel model)
@@ -378,8 +394,94 @@ namespace AiTeammate
             {
                 neg += 17.0;
             }
+            if (RxMaxHpLossPenalty.IsMatch(text))
+            {
+                neg += 14.0;
+            }
+            if (RxPerTurnHpDrainPenalty.IsMatch(text))
+            {
+                neg += 16.0;
+            }
+            if (RxUnremovableDebuffPenalty.IsMatch(text))
+            {
+                neg += 18.0;
+            }
 
             return pos - neg;
+        }
+
+        public static double EvaluateThirdPartyPenaltyScore(string title, string plainDesc, out string matchedReasons)
+        {
+            matchedReasons = "";
+            string cleanTitle = StripRichTextTags(title);
+            string cleanDesc = StripRichTextTags(plainDesc);
+            string combined = string.Concat(cleanTitle, " ", cleanDesc).Trim();
+            if (combined.Length == 0) return 0.0;
+
+            double penalty = 0.0;
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            if (RxCurseOrJunk.IsMatch(combined))
+            {
+                penalty += 14.0;
+                sb.Append("curse");
+            }
+            if (RxSelfHpLoss.IsMatch(combined))
+            {
+                penalty += 10.0;
+                if (sb.Length > 0) sb.Append(",");
+                sb.Append("hp_loss");
+            }
+            if (RxSevereRestriction.IsMatch(combined))
+            {
+                penalty += 17.0;
+                if (sb.Length > 0) sb.Append(",");
+                sb.Append("restriction");
+            }
+            if (RxMaxHpLossPenalty.IsMatch(combined))
+            {
+                penalty += 14.0;
+                if (sb.Length > 0) sb.Append(",");
+                sb.Append("max_hp_loss");
+            }
+            if (RxPerTurnHpDrainPenalty.IsMatch(combined))
+            {
+                penalty += 16.0;
+                if (sb.Length > 0) sb.Append(",");
+                sb.Append("per_turn_drain");
+            }
+            if (RxUnremovableDebuffPenalty.IsMatch(combined))
+            {
+                penalty += 18.0;
+                if (sb.Length > 0) sb.Append(",");
+                sb.Append("unremovable_debuff");
+            }
+            matchedReasons = sb.ToString();
+            return Clamp(-penalty, -45.0, 0.0);
+        }
+
+        public static bool IsSafeExitOrDeclineOption(string optionKey, string title, string plainDesc, bool isProceed)
+        {
+            string dummy;
+            if (EvaluateThirdPartyPenaltyScore(title, plainDesc, out dummy) < 0.0)
+            {
+                return false;
+            }
+            if (isProceed) return true;
+            string k = (optionKey ?? "").Trim().ToUpperInvariant();
+            int dot = k.LastIndexOf('.');
+            if (dot >= 0 && dot < k.Length - 1) k = k.Substring(dot + 1);
+            if (k == "LEAVE" || k == "EXIT" || k == "PROCEED" || k == "ABSTAIN" || k == "DEPART"
+                || k == "DECLINE" || k == "REFUSE" || k == "IGNORE" || k == "SKIP" || k == "PASS"
+                || k == "WALK_AWAY" || k == "BACK")
+            {
+                return true;
+            }
+            string combined = string.Concat(StripRichTextTags(title), " ", StripRichTextTags(plainDesc)).Trim();
+            if (combined.Length > 0 && RxSafeExitOrDeclineText.IsMatch(combined))
+            {
+                return true;
+            }
+            return false;
         }
 
         private static int ExtractBoundedMagnitude(string snippet, int defaultVal, int maxVal)

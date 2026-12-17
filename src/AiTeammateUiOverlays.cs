@@ -161,11 +161,15 @@ namespace AiTeammate
 
 		private Button _btnCoopSyncMode;
 
+		private Button _btnUnknownModEventFallback;
+
 		private Button _btnReleaseAiTurn;
 
 		private Button _btnLocalRoomRestart;
 
 		private Label _modCompatHintLabel;
+
+		private Label _officialSourceNoticeLabel;
 
 		private bool _lastWaitingForP1Ui = false;
 
@@ -234,6 +238,19 @@ namespace AiTeammate
 		private bool _isCollapsed = true;
 
 		public static readonly string[] SupportedToggleButtons = new string[3] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅", "顺序出牌: 开/关 [F10]" };
+
+		public const string OfficialSourceNoticeText = "免费开源项目，严禁任何形式倒卖/付费打包。\n唯一官方发布源：GitHub 与 B 站 @不值钱的画";
+
+		public static void GetOfficialNoticeLayoutMetrics(
+			bool isMobile,
+			out float minWidth,
+			out int fontSize,
+			out bool autowrapWordSmart)
+		{
+			minWidth = isMobile ? 220f : 185f;
+			fontSize = isMobile ? 12 : 10;
+			autowrapWordSmart = true;
+		}
 
 		private static double _lastEnsureInitAttemptSec = -10.0;
 
@@ -528,6 +545,13 @@ namespace AiTeammate
 						_instance._btnCoopSyncMode.TooltipText = "顺序出牌模式：开启后等真人玩家点击结束回合再由 AI 顺序出牌，零抢帧不卡顿 (F10)";
 						_instance._btnCoopSyncMode.Pressed += OnCoopSyncModePressed;
 						_instance._vbox.AddChild(_instance._btnCoopSyncMode, false, InternalMode.Disabled);
+						_instance._btnUnknownModEventFallback = new Button();
+						_instance._btnUnknownModEventFallback.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnUnknownModEventFallback.AddThemeFontSizeOverride("font_size", btnFont);
+						_instance._btnUnknownModEventFallback.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnUnknownModEventFallback.TooltipText = "未知第三方 Mod 普通事件兜底：开启后优先安全离开/无代价选项并避开诅咒、最大生命减少、每回合扣血等惩罚";
+						_instance._btnUnknownModEventFallback.Pressed += OnUnknownModEventFallbackPressed;
+						_instance._vbox.AddChild(_instance._btnUnknownModEventFallback, false, InternalMode.Disabled);
 						_instance._btnReleaseAiTurn = new Button();
 						_instance._btnReleaseAiTurn.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnReleaseAiTurn.AddThemeFontSizeOverride("font_size", btnFont);
@@ -573,6 +597,21 @@ namespace AiTeammate
 						_instance._modCompatHintLabel.CustomMinimumSize = new Vector2(185f, 0f);
 						_instance._modCompatHintLabel.Visible = false;
 						_instance._vbox.AddChild(_instance._modCompatHintLabel, false, InternalMode.Disabled);
+						float noticeMinW;
+						int noticeFont;
+						bool noticeAutowrap;
+						GetOfficialNoticeLayoutMetrics(isMobile, out noticeMinW, out noticeFont, out noticeAutowrap);
+						_instance._officialSourceNoticeLabel = new Label();
+						_instance._officialSourceNoticeLabel.Text = OfficialSourceNoticeText;
+						_instance._officialSourceNoticeLabel.AddThemeFontSizeOverride("font_size", noticeFont);
+						_instance._officialSourceNoticeLabel.AddThemeColorOverride("font_color", new Color(0.72f, 0.82f, 0.96f, 0.88f));
+						_instance._officialSourceNoticeLabel.MouseFilter = Control.MouseFilterEnum.Ignore;
+						_instance._officialSourceNoticeLabel.AutowrapMode = noticeAutowrap ? TextServer.AutowrapMode.WordSmart : TextServer.AutowrapMode.Off;
+						_instance._officialSourceNoticeLabel.ClipText = false;
+						_instance._officialSourceNoticeLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+						_instance._officialSourceNoticeLabel.CustomMinimumSize = new Vector2(noticeMinW, 0f);
+						_instance._officialSourceNoticeLabel.Visible = false;
+						_instance._vbox.AddChild(_instance._officialSourceNoticeLabel, false, InternalMode.Disabled);
 						_instance.ApplyCollapsedState();
 						if (debugSearchTree)
 						{
@@ -864,6 +903,10 @@ namespace AiTeammate
 			{
 				_btnCoopSyncMode.Visible = !_isCollapsed;
 			}
+			if (_btnUnknownModEventFallback != null)
+			{
+				_btnUnknownModEventFallback.Visible = !_isCollapsed;
+			}
 			if (_btnReleaseAiTurn != null)
 			{
 				_btnReleaseAiTurn.Visible = waitingP1;
@@ -886,9 +929,17 @@ namespace AiTeammate
 				_modCompatHintLabel.Text = compatNotice;
 				_modCompatHintLabel.Visible = !string.IsNullOrEmpty(compatNotice);
 			}
+			if (_officialSourceNoticeLabel != null)
+			{
+				_officialSourceNoticeLabel.Visible = !_isCollapsed;
+			}
 			if (_panel != null)
 			{
 				_panel.ResetSize();
+				if (!_hasUserDragged)
+				{
+					RepositionPanelAnchored();
+				}
 			}
 		}
 
@@ -1044,6 +1095,12 @@ namespace AiTeammate
 					: (seqOn ? "顺序出牌: 开 [F10]" : "顺序出牌: 关 [F10]");
 				_instance._btnCoopSyncMode.AddThemeColorOverride("font_color", seqOn ? new Color(1f, 0.82f, 0.35f) : new Color(0.75f, 0.9f, 1f, 0.95f));
 			}
+			if (_instance._btnUnknownModEventFallback != null)
+			{
+				bool fallbackOn = FlowCoordinator.UnknownModEventSafeFallback;
+				_instance._btnUnknownModEventFallback.Text = (fallbackOn ? "Mod事件兜底: 开" : "Mod事件兜底: 关");
+				_instance._btnUnknownModEventFallback.AddThemeColorOverride("font_color", fallbackOn ? new Color(0.45f, 0.92f, 0.72f) : new Color(0.88f, 0.92f, 0.98f, 0.95f));
+			}
 			if (_instance._btnReleaseAiTurn != null)
 			{
 				bool waitingP1 = HumanFirstTurnGate.IsWaitingForP1;
@@ -1129,6 +1186,19 @@ namespace AiTeammate
 		private static void OnCoopSyncModePressed()
 		{
 			ToggleCoopWaitForHumanFirst("click-coop-sync-btn");
+		}
+
+		public static void ToggleUnknownModEventSafeFallback(string source)
+		{
+			FlowCoordinator.UnknownModEventSafeFallback = !FlowCoordinator.UnknownModEventSafeFallback;
+			FlowCoordinator.SaveSettings(source);
+			BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] mod-event-fallback={0} source={1}", FlowCoordinator.UnknownModEventSafeFallback ? "on" : "off", source ?? "unknown"));
+			UpdateButtons();
+		}
+
+		private static void OnUnknownModEventFallbackPressed()
+		{
+			ToggleUnknownModEventSafeFallback("click-mod-event-fallback-btn");
 		}
 
 		public static void ReleaseHumanFirstAiTurn(string source)

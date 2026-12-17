@@ -779,20 +779,62 @@ namespace AiTeammate
         /// <summary>Adds 2 relics without creating a misleading "specific relic" entry.</summary>
         private static void RelictCountSafe(this EventOptionOutcome o, int n) { o.RelicCount += n; }
 
+        public static bool IsKnownVanillaEvent(string eventTypeName)
+        {
+            return EventSemanticRegistry.IsRegistered(eventTypeName);
+        }
+
         private static EventOptionOutcome GenericOutcome(string ev, string k, EventDecisionContext c)
         {
+            bool isKnownVanilla = IsKnownVanillaEvent(ev);
+            string penaltyReasons = "";
+            double modPenalty = (!isKnownVanilla && c != null)
+                ? ModTextSemanticScorer.EvaluateThirdPartyPenaltyScore(c.OptionTitle, c.OptionDescription, out penaltyReasons)
+                : 0.0;
+
+            if (!isKnownVanilla && FlowCoordinator.UnknownModEventSafeFallback)
+            {
+                string optTitle = (c != null) ? (c.OptionTitle ?? "") : "";
+                string optDesc = (c != null) ? (c.OptionDescription ?? "") : "";
+                bool isProceed = (c != null && c.IsProceed);
+                if (ModTextSemanticScorer.IsSafeExitOrDeclineOption(k, optTitle, optDesc, isProceed))
+                {
+                    EventOptionOutcome safeLeave = O(c, EventRiskClass.Safe, "mod-safe-fallback:leave");
+                    safeLeave.SpecialBonus = 18.0;
+                    return safeLeave;
+                }
+                if (modPenalty < 0.0)
+                {
+                    EventOptionOutcome penalized = O(c, EventRiskClass.SelfHarm, "mod-penalty-avoid:" + penaltyReasons);
+                    penalized.SpecialBonus = modPenalty - 12.0;
+                    return penalized;
+                }
+                EventOptionOutcome safeNeutral = O(c, EventRiskClass.Safe, "mod-safe-fallback:neutral");
+                safeNeutral.SpecialBonus = 2.0;
+                if (c != null && c.RelicHarmful) safeNeutral.NegativeRelicPenalty = 30.0;
+                return safeNeutral;
+            }
+
             EventOptionOutcome o = O(c, EventRiskClass.Safe, "generic " + k);
             // Clean fallback for unknown / mod events: reward words only, no blind -50 on "remove".
-            if (Is(k, "LEAVE", "EXIT", "PROCEED", "ABSTAIN", "DEPART")) return o;
-            if (Has(k, "HEAL") || Has(k, "REST")) { o.HealAmount = 10; return o; }
-            if (Has(k, "MAXHP") || Has(k, "MAX_HP")) { o.MaxHpGain = 5; return o; }
-            if (Has(k, "GOLD") || Has(k, "COIN")) { o.GoldGain = 60; return o; }
-            if (Has(k, "RELIC")) { o.RelicCount = 1; return o; }
-            if (Has(k, "UPGRADE")) { o.UpgradeCardCount = 1; return o; }
-            if (Has(k, "REMOVE")) { o.RemoveCardCount = c.CurseCount > 0 ? 1 : 0; return o; }
-            if (Has(k, "POTION")) { o.PotionCount = 1; return o; }
-            if (Has(k, "FIGHT")) { o.EntersCombat = true; o.RelicCount = 1; return o; }
-            o.SpecialBonus = 4.0;
+            bool matchedReward = false;
+            if (Is(k, "LEAVE", "EXIT", "PROCEED", "ABSTAIN", "DEPART")) matchedReward = true;
+            else if (Has(k, "HEAL") || Has(k, "REST")) { o.HealAmount = 10; matchedReward = true; }
+            else if (Has(k, "MAXHP") || Has(k, "MAX_HP")) { o.MaxHpGain = 5; matchedReward = true; }
+            else if (Has(k, "GOLD") || Has(k, "COIN")) { o.GoldGain = 60; matchedReward = true; }
+            else if (Has(k, "RELIC")) { o.RelicCount = 1; matchedReward = true; }
+            else if (Has(k, "UPGRADE")) { o.UpgradeCardCount = 1; matchedReward = true; }
+            else if (Has(k, "REMOVE")) { o.RemoveCardCount = c.CurseCount > 0 ? 1 : 0; matchedReward = true; }
+            else if (Has(k, "POTION")) { o.PotionCount = 1; matchedReward = true; }
+            else if (Has(k, "FIGHT")) { o.EntersCombat = true; o.RelicCount = 1; matchedReward = true; }
+            if (!matchedReward) o.SpecialBonus = 4.0;
+
+            if (!isKnownVanilla && modPenalty < 0.0)
+            {
+                o.SpecialBonus += modPenalty;
+                o.Summary = o.Summary + " [mod-penalty:" + penaltyReasons + "]";
+                if (modPenalty <= -14.0) o.Risk = EventRiskClass.SelfHarm;
+            }
             return o;
         }
 

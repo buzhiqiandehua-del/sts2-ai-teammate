@@ -302,6 +302,8 @@ namespace AiTeammate
 			set { ModCompatModalAndVoteGuard.AutoAdvanceUnknownModModal = value; }
 		}
 
+		public static volatile bool UnknownModEventSafeFallback = true;
+
 		public static bool IsHighPerformanceCombatAiEffective()
 		{
 			try
@@ -2401,7 +2403,7 @@ namespace AiTeammate
 						path = candidates[0];
 					}
 				}
-				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"sequentialBotTurn\": {23},\n  \"autoAdvanceUnknownModModal\": {24},\n  \"enableModAdaptiveLearning\": {25},\n  \"decisionXrayLog\": {26},\n  \"mobilePerfMigrated\": {27},\n  \"mobileSequentialTurnMigrated\": {28},\n  \"observerOnlyMode\": {29},\n  \"autoObserverInRemoteMultiplayer\": {30}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", SequentialBotTurn ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false", MobilePerfMigrated ? "true" : "false", MobileSequentialTurnMigrated ? "true" : "false", ObserverMode.ObserverOnlyModeRaw ? "true" : "false", ObserverMode.AutoObserverInRemoteMultiplayer ? "true" : "false");
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"sequentialBotTurn\": {23},\n  \"autoAdvanceUnknownModModal\": {24},\n  \"enableModAdaptiveLearning\": {25},\n  \"decisionXrayLog\": {26},\n  \"mobilePerfMigrated\": {27},\n  \"mobileSequentialTurnMigrated\": {28},\n  \"observerOnlyMode\": {29},\n  \"autoObserverInRemoteMultiplayer\": {30},\n  \"unknownModEventSafeFallback\": {31}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", SequentialBotTurn ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false", MobilePerfMigrated ? "true" : "false", MobileSequentialTurnMigrated ? "true" : "false", ObserverMode.ObserverOnlyModeRaw ? "true" : "false", ObserverMode.AutoObserverInRemoteMultiplayer ? "true" : "false", UnknownModEventSafeFallback ? "true" : "false");
 				File.WriteAllText(path, contents);
 				BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
 			}
@@ -11064,7 +11066,8 @@ namespace AiTeammate
 			RunState rs = ((RunManager.Instance != null) ? RunManager.Instance.DebugOnlyGetState() : null);
 			EventModel eventModel = p2Event as EventModel;
 			string text = ((eventModel != null) ? eventModel.GetType().Name : "");
-			int num = 0;
+			int num = -1;
+			int firstUnlockedIdx = -1;
 			double num2 = double.MinValue;
 			string text2 = "";
 			for (int i = 0; i < curOpts.Count; i++)
@@ -11072,10 +11075,19 @@ namespace AiTeammate
 				object obj = curOpts[i];
 				if (obj != null && !GetOptionIsLocked(obj))
 				{
+					if (firstUnlockedIdx < 0)
+					{
+						firstUnlockedIdx = i;
+					}
 					EventDecisionContext eventDecisionContext = EventRuntimeExtractor.FromLive(p2, rs, eventModel, obj as EventOption);
 					if (string.IsNullOrEmpty(eventDecisionContext.TextKey))
 					{
 						eventDecisionContext.TextKey = GetOptionTextKey(obj);
+					}
+					if (string.IsNullOrEmpty(eventDecisionContext.OptionTitle) && string.IsNullOrEmpty(eventDecisionContext.OptionDescription))
+					{
+						eventDecisionContext.OptionTitle = GetOptionTitle(obj);
+						eventDecisionContext.OptionDescription = GetOptionDescription(obj);
 					}
 					double num3 = EventDecisionEvaluator.ScoreOption(text, eventDecisionContext.TextKey, eventDecisionContext);
 					if (!(num3 <= -9000.0) && num3 > num2)
@@ -11087,6 +11099,11 @@ namespace AiTeammate
 						pickId = GetP2OptionPickId(obj, i);
 					}
 				}
+			}
+			if (num < 0)
+			{
+				num = (firstUnlockedIdx >= 0) ? firstUnlockedIdx : 0;
+				pickId = GetP2OptionPickId(curOpts[num], num);
 			}
 			try
 			{
@@ -11876,7 +11893,11 @@ namespace AiTeammate
 			}
 			int chosenIdx = -1;
 			bool flag2 = false;
-			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2) && (isAncient || AlphaDefectSessionManager.IsEventCanaryEnabled()))
+			bool bypassToSafeModFallback = p2Event is EventModel
+				&& !isAncient
+				&& ModTextSemanticScorer.IsThirdPartyModEntity((EventModel)p2Event)
+				&& UnknownModEventSafeFallback;
+			if (!bypassToSafeModFallback && AlphaDefectMacroEngine.IsActiveForPlayer(p2) && (isAncient || AlphaDefectSessionManager.IsEventCanaryEnabled()))
 			{
 				try
 				{
@@ -11918,7 +11939,7 @@ namespace AiTeammate
 					HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-model-event fallback: " + exAdModEv.GetType().Name + ": " + exAdModEv.Message);
 				}
 			}
-			if (!flag2 && !EventStrategistMissing)
+			if (!bypassToSafeModFallback && !flag2 && !EventStrategistMissing)
 			{
 				flag2 = TryEvaluateEventViaStrategist(p2, p2Event, curOpts, isAncient, out chosenIdx, out pickId, out source, out reason);
 			}

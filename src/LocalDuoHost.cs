@@ -9552,6 +9552,13 @@ namespace AiTeammate
                     {
                         probe.SemanticCtx = EventRuntimeExtractor.FromLive(liveP1, liveRs, localEv, eo);
                         if (probe.WillKill) probe.SemanticCtx.WillKillPlayer = true;
+                        if (probe.SemanticCtx != null
+                            && string.IsNullOrEmpty(probe.SemanticCtx.OptionTitle)
+                            && string.IsNullOrEmpty(probe.SemanticCtx.OptionDescription)
+                            && !string.IsNullOrEmpty(probe.Text))
+                        {
+                            probe.SemanticCtx.OptionDescription = probe.Text;
+                        }
                     }
                 }
                 catch { }
@@ -9584,7 +9591,11 @@ namespace AiTeammate
             int chosenIdx = -1;
             MacroDecisionResult adAncientRes = null;
             bool isAncientEv = localEv != null && (localEv is AncientEventModel || localEv.GetType().Name.Contains("Ancient"));
-            if (AlphaDefectMacroEngine.IsActiveForPlayer(liveP1) && localEv != null && localEv.CurrentOptions != null
+            bool bypassP1ToSafeModFallback = localEv != null
+                && !isAncientEv
+                && ModTextSemanticScorer.IsThirdPartyModEntity(localEv)
+                && FlowCoordinator.UnknownModEventSafeFallback;
+            if (!bypassP1ToSafeModFallback && AlphaDefectMacroEngine.IsActiveForPlayer(liveP1) && localEv != null && localEv.CurrentOptions != null
                 && (isAncientEv || AlphaDefectSessionManager.IsEventCanaryEnabled()))
             {
                 try
