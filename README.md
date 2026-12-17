@@ -11,7 +11,7 @@
 
 ## v1.3.0 更新说明
 
-本次更新在 **4P n=40 基准验证（40/40 全胜、0 卡死、0 污染）** 全绿通过的基础上，重点补齐 Act 2/3 Boss 与精英机制建模、亡愚（Fool）与多人护盾协同估值、第三方 Mod 避雷体验及热路径性能优化，三份线上冻结权重保持基线不变：
+本次更新在 **4P n=40 基准验证（40/40 全胜、0 卡死、0 污染）** 全绿通过的基础上，重点补齐 Act 2/3 Boss 与精英机制建模、愚者（Fool）与多人护盾协同估值、第三方 Mod 避雷体验及热路径性能优化，三份线上冻结权重保持基线不变：
 
 1. **第三方 Mod 避雷与未知事件兜底**
    - **惩罚关键词轻量避雷**：针对未注册的第三方 Mod 卡牌、遗物与事件选项文本，新增中英文负分避雷启发式（诅咒、最大生命减少、每回合扣血/流失、不可移除负面状态等），严格不改变原版事件与原版战斗决策。
@@ -19,7 +19,7 @@
 
 2. **Act 2/3 Boss、精英与机制语义建模（路线 2）**
    - 补齐 Act 2/3 关键怪物与词条物理建模：`AdaptablePower` 多阶段复活与溢伤/清 Debuff 封顶、`Queen` 与 `TorchHeadAmalgam` 亡语联动、`VitalSpark` 污染与 `Enrage` 区分、`Artifact` 逐层消耗、`WitheringPresence` 第 6 牌枯萎计数、`KaiserCrab` 背面攻击/转向与 `Plating` 自然衰减校正。
-   - 补全 Fool（亡愚）音符/射箭/乘区机制（`WAH_CHO_KI`、`Tracking`、`Quietus`、`DislikeYou`、`Impaled` 3 击掉箭、`KiVerse`、`Motif`/`LostLute`、`Encore` 等）及 4P 单体/全队加盾协同估值（区分 `SimTeamBlockGained` 与 `SimAllyAddedBlock`，修正 `FAN_OF_KNIVES` 非 Shiv AoE 误判与终局无溢出防伪斩杀）。
+   - 补全 Fool（愚者）音符/射箭/乘区机制（`WAH_CHO_KI`、`Tracking`、`Quietus`、`DislikeYou`、`Impaled` 3 击掉箭、`KiVerse`、`Motif`/`LostLute`、`Encore` 等）及 4P 单体/全队加盾协同估值（区分 `SimTeamBlockGained` 与 `SimAllyAddedBlock`，修正 `FAN_OF_KNIVES` 非 Shiv AoE 误判与终局无溢出防伪斩杀）。
 
 3. **Beam Search 热路径零漂移性能优化**
    - 将 `SimCombatOverlay` 内 44 个模拟集合改为惰性按需分配，消除空字典/空集合在 `Clone()` 时的无意义堆分配；在 Beam Search 根节点预计算遭遇战怪物开关与恒定 `preSnap`，大幅降低多队友复杂战局的单步搜索延迟。
