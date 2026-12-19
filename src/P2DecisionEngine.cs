@@ -5617,7 +5617,7 @@ namespace AiTeammate
                         cs.RoundNumber, false, 0.0, pwrInvKd, addedVulnKd5236, disintKd, blkGainKd, savedLethalKd);
                 }
             }
-            double act2EliteAdj5204 = Act2EliteTactics5_204.EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared);
+            double act2EliteAdj5204 = Act2EliteTactics5_204.EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, node.Sim);
             double coopSynergyAdj5205 = CoopTurnSynergy5_205.EvaluateLiveTerminalAdjustment(cs, actor, node.Sim, simDamage, boardCleared);
             double scalingHorizonAdj5205 = ScalingHorizonPolicy5_205.EvaluateLiveTerminalAdjustment(cs, actor, node.Sim, remainingIncoming, boardCleared);
 

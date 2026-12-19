@@ -5723,6 +5723,7 @@ namespace AiTeammate
                 LogInfo(string.Format("[AiTeammate][NativeP2] P{0} used potion={1} target={2}",
                     p2.NetId, potIdStr,
                     nextPlay.TargetCreature != null ? nextPlay.TargetCreature.Name : "none"));
+                try { HeadlessClimbRuntime.NotifyProgress("bot_potion:" + potIdStr); } catch { }
                 return true;
             }
 
@@ -5795,6 +5796,7 @@ namespace AiTeammate
                     nextPlay.CardModel.Id != null ? nextPlay.CardModel.Id.Entry : "unknown",
                     nextPlay.TargetCreature != null ? nextPlay.TargetCreature.Name : "none",
                     p2.PlayerCombatState != null ? p2.PlayerCombatState.Energy : 0));
+                try { HeadlessClimbRuntime.NotifyProgress("bot_card:" + (nextPlay.CardModel.Id != null ? nextPlay.CardModel.Id.Entry : "unknown")); } catch { }
                 return true;
             }
             return false;
@@ -7013,6 +7015,7 @@ namespace AiTeammate
             TurnCoordinator.RefreshP1EndTurnButtonState("native-bot-endturn");
             _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.9 : 0.18);
             LogInfo(string.Format("[AiTeammate][NativeP2] P{0} ended turn via {1}", p2.NetId, caller));
+            try { HeadlessClimbRuntime.NotifyProgress("bot_endturn:P" + p2.NetId); } catch { }
             return true;
         }
 
@@ -10328,6 +10331,14 @@ namespace AiTeammate
             ClearP1ShopPurchaseState(reason);
             _p1LastShopCandidates = null;
             _p1RecordedCardSelectScreens.Clear();
+            _skippedCardRewardKeys.Clear();
+            _recordedCardRewardSkipKeys.Clear();
+            _lastClickedCardRewardBtnHash = 0;
+            _lastClickedCardRewardFloor = -1;
+            _pendingSkipScreenHash = 0;
+            _pendingSkipScreenAtSec = 0.0;
+            _confirmedGridScreenHash = 0;
+            _confirmedGridScreenAtSec = 0.0;
             _lastShopFloorVisited = -1;
             _shopProceedWaitStartTicks = 0;
             _shopRoomSettleFloor = -1;
@@ -10458,6 +10469,14 @@ namespace AiTeammate
 
         private static int _lastRewardsScreenHash = 0;
         private static readonly Dictionary<int, int> _rewardBtnClickCounts = new Dictionary<int, int>();
+        private static int _lastClickedCardRewardBtnHash = 0;
+        private static int _lastClickedCardRewardFloor = -1;
+        private static readonly HashSet<string> _skippedCardRewardKeys = new HashSet<string>();
+        private static readonly HashSet<string> _recordedCardRewardSkipKeys = new HashSet<string>();
+        private static int _pendingSkipScreenHash = 0;
+        private static double _pendingSkipScreenAtSec = 0.0;
+        private static int _confirmedGridScreenHash = 0;
+        private static double _confirmedGridScreenAtSec = 0.0;
         private static string _eventFinishedStallKey = "";
         private static double _eventFinishedStallSince = 0.0;
         // #5.165: act/floor bookkeeping so stale Act 0/1 completed event state cannot leak into Act 2/3.
@@ -11128,10 +11147,24 @@ namespace AiTeammate
             // 1. NCardGridSelectionScreen variants (NDeckUpgradeSelectScreen, NDeckCardSelectScreen, NDeckTransformSelectScreen, NDeckEnchantSelectScreen, NCombatPileCardSelectScreen, NSimpleCardSelectScreen)
             if (typeof(MegaCrit.Sts2.Core.Nodes.Screens.CardSelection.NCardGridSelectionScreen).IsAssignableFrom(t))
             {
+                int gridScreenHash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(top);
+                if (_confirmedGridScreenHash == gridScreenHash)
+                {
+                    if ((now - _confirmedGridScreenAtSec) < 5.0)
+                    {
+                        nextActionAt = now + ActionDelay(0.5);
+                        return true;
+                    }
+                    _confirmedGridScreenHash = 0;
+                }
+
                 if (TryConfirmGridSelection(top))
                 {
+                    _confirmedGridScreenHash = gridScreenHash;
+                    _confirmedGridScreenAtSec = now;
                     nextActionAt = now + ActionDelay(0.5);
                     LogInfo("[AiTeammate][AutoClimb] Confirming grid selection on " + t.Name);
+                    try { HeadlessClimbRuntime.NotifyProgress("grid_confirm:" + t.Name); } catch { }
                     return true;
                 }
 
@@ -11216,8 +11249,11 @@ namespace AiTeammate
                     List<CardModel> unselectedCards = FilterUnselectedCards(cards, alreadySelected, out selectedIndices);
                     if (alreadySelected != null && alreadySelected.Count >= minSel && TryConfirmGridSelection(top))
                     {
+                        _confirmedGridScreenHash = gridScreenHash;
+                        _confirmedGridScreenAtSec = now;
                         nextActionAt = now + ActionDelay(0.5);
                         LogInfo("[AiTeammate][AutoClimb] Confirming multi-select grid on " + t.Name + " selected=" + alreadySelected.Count);
+                        try { HeadlessClimbRuntime.NotifyProgress("grid_confirm:" + t.Name); } catch { }
                         return true;
                     }
 
@@ -11416,7 +11452,12 @@ namespace AiTeammate
                         }
                         mClick.Invoke(top, new object[] { chosen });
                         // If single-select auto-enabled _confirmButton immediately, confirm right away without waiting an extra stall cycle
-                        TryConfirmGridSelection(top);
+                        if (TryConfirmGridSelection(top))
+                        {
+                            _confirmedGridScreenHash = gridScreenHash;
+                            _confirmedGridScreenAtSec = now;
+                            try { HeadlessClimbRuntime.NotifyProgress("grid_confirm:" + t.Name); } catch { }
+                        }
                         return true;
                     }
                 }
@@ -11592,6 +11633,15 @@ namespace AiTeammate
                     if (shouldSkipP1)
                     {
                         int screenHash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(top);
+                        if (_pendingSkipScreenHash == screenHash && (now - _pendingSkipScreenAtSec) < 2.0)
+                        {
+                            nextActionAt = now + ActionDelay(0.4);
+                            return true;
+                        }
+                        int skipKeyId = (_lastClickedCardRewardFloor == floor && _lastClickedCardRewardBtnHash != 0)
+                            ? _lastClickedCardRewardBtnHash
+                            : screenHash;
+                        string skipDedupKey = floor + "|" + skipKeyId;
                         int skipStage = P1CardRewardSkipGuard5_202.NextStage(screenHash);
                         if (skipStage == 1)
                         {
@@ -11632,12 +11682,21 @@ namespace AiTeammate
                             catch { }
                             if (invoked)
                             {
+                                _pendingSkipScreenHash = screenHash;
+                                _pendingSkipScreenAtSec = now;
+                                if (_lastClickedCardRewardFloor == floor && _lastClickedCardRewardBtnHash != 0)
+                                {
+                                    _skippedCardRewardKeys.Add(floor + "|" + _lastClickedCardRewardBtnHash);
+                                }
                                 nextActionAt = now + 1.0;
-                                string skipAttrExtra = (p1CardSource == "alphadefect_onnx")
-                                    ? (p1CardAttr ?? AlphaDefectMacroEngine.GetLastAttributionJson(p1Draft))
-                                    : DeckSynergyEvaluator.GetLastDraftAttributionJson(p1Draft);
-                                MacroTraceRecorder.RecordDecision("P1", "card_reward", candIds, "SKIP", p1CardSource, skipAttrExtra);
-                                LearnedValueStore.RecordRunMacroDecision("card", "SKIP", floor);
+                                if (_recordedCardRewardSkipKeys.Add(skipDedupKey))
+                                {
+                                    string skipAttrExtra = (p1CardSource == "alphadefect_onnx")
+                                        ? (p1CardAttr ?? AlphaDefectMacroEngine.GetLastAttributionJson(p1Draft))
+                                        : DeckSynergyEvaluator.GetLastDraftAttributionJson(p1Draft);
+                                    MacroTraceRecorder.RecordDecision("P1", "card_reward", candIds, "SKIP", p1CardSource, skipAttrExtra);
+                                    LearnedValueStore.RecordRunMacroDecision("card", "SKIP", floor);
+                                }
                                 LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                                     "[AiTeammate][AutoClimb] P1 skipping low-score card reward stage=1 (bestScore={0:F1} skipThreshold={1:F1} deckSize={2} source={3})", bestScore, skipThreshold, p1DeckSize, p1CardSource));
                                 return true;
@@ -11666,6 +11725,20 @@ namespace AiTeammate
                             catch { }
                             if (closed)
                             {
+                                _pendingSkipScreenHash = screenHash;
+                                _pendingSkipScreenAtSec = now;
+                                if (_lastClickedCardRewardFloor == floor && _lastClickedCardRewardBtnHash != 0)
+                                {
+                                    _skippedCardRewardKeys.Add(floor + "|" + _lastClickedCardRewardBtnHash);
+                                }
+                                if (_recordedCardRewardSkipKeys.Add(skipDedupKey))
+                                {
+                                    string skipAttrExtra = (p1CardSource == "alphadefect_onnx")
+                                        ? (p1CardAttr ?? AlphaDefectMacroEngine.GetLastAttributionJson(p1Draft))
+                                        : DeckSynergyEvaluator.GetLastDraftAttributionJson(p1Draft);
+                                    MacroTraceRecorder.RecordDecision("P1", "card_reward", candIds, "SKIP", p1CardSource, skipAttrExtra);
+                                    LearnedValueStore.RecordRunMacroDecision("card", "SKIP", floor);
+                                }
                                 nextActionAt = now + 1.0;
                                 LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                                     "[AiTeammate][AutoClimb] P1 skipping low-score card reward stage=2-force-close (bestScore={0:F1} skipThreshold={1:F1} deckSize={2})", bestScore, skipThreshold, p1DeckSize));
@@ -11702,15 +11775,23 @@ namespace AiTeammate
                 {
                     _lastRewardsScreenHash = screenHash;
                     _rewardBtnClickCounts.Clear();
+                    _skippedCardRewardKeys.Clear();
+                    _lastClickedCardRewardBtnHash = 0;
+                    _lastClickedCardRewardFloor = -1;
                 }
 
                 FieldInfo fBtns = AccessTools.Field(t, "_rewardButtons");
                 System.Collections.IList rewardButtons = fBtns != null ? fBtns.GetValue(top) as System.Collections.IList : null;
                 Player p1 = null;
+                int rewardsFloor = 0;
                 try
                 {
                     RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
-                    if (rs != null && rs.Players != null && rs.Players.Count >= 1) p1 = rs.Players[0];
+                    if (rs != null)
+                    {
+                        rewardsFloor = rs.TotalFloor;
+                        if (rs.Players != null && rs.Players.Count >= 1) p1 = rs.Players[0];
+                    }
                 }
                 catch { }
                 TurnCoordinator.EnforceLocalPlayer1Identity("TryAutoAdvanceOverlayForTest.NRewardsScreen", p1 != null ? p1.NetId : 0);
@@ -11753,6 +11834,11 @@ namespace AiTeammate
                         }
 
                         string rType = rewardObj != null ? rewardObj.GetType().Name : "Unknown";
+                        bool isCardReward = rType.IndexOf("CardReward", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (isCardReward && _skippedCardRewardKeys.Contains(rewardsFloor + "|" + btnHash))
+                        {
+                            continue;
+                        }
                         bool isPotion = rType.IndexOf("PotionReward", StringComparison.OrdinalIgnoreCase) >= 0;
                         bool canClaim = !isPotion || (p1 != null && p1.HasOpenPotionSlots);
                         if (isPotion && !canClaim && p1 != null && p1.PotionSlots != null && rewardObj != null)
@@ -11802,6 +11888,11 @@ namespace AiTeammate
                         if (mClick != null)
                         {
                             _rewardBtnClickCounts[btnHash] = clicks + 1;
+                            if (isCardReward)
+                            {
+                                _lastClickedCardRewardBtnHash = btnHash;
+                                _lastClickedCardRewardFloor = rewardsFloor;
+                            }
                             nextActionAt = now + 1.0;
                             LogInfo("[AiTeammate][AutoClimb] Claiming reward type=" + rType + " btnHash=" + btnHash);
                             try

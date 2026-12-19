@@ -136,16 +136,22 @@ namespace AiTeammate
                     {
                         adj += 22.0; // Finish one when partner is already in kill range
                     }
+                    else if (targetsRocket && crusherHp > 45)
+                    {
+                        adj -= 160.0; // Heavy penalty: killing Rocket while Crusher is high HP triggers deadly CrabRage
+                    }
                     else
                     {
-                        adj -= 10.0; // Avoid proccing CrabRage while partner is still healthy
+                        adj -= 45.0; // Avoid proccing CrabRage while partner is still healthy
                     }
                 }
                 else
                 {
-                    // Focus Rocket when it is ChargingUp or Sleeping (free burst window before next hit),
-                    // or focus Crusher if Crusher is lower HP.
-                    if (targetsRocket && (rocketCharging || rocketSleeping)) adj += 9.0;
+                    // Gate Rocket focus bonus: if Rocket is already much lower HP than Crusher, trim Crusher instead
+                    // so we do not prematurely kill Rocket and trigger high-HP Crusher CrabRage.
+                    bool rocketLowWhileCrusherHigh = (rocketHp <= 70 && crusherHp >= 90 && (double)rocketHp < (double)crusherHp * 0.65);
+                    if (targetsRocket && (rocketCharging || rocketSleeping) && !rocketLowWhileCrusherHigh) adj += 9.0;
+                    else if (targetsCrusher && rocketLowWhileCrusherHigh) adj += 12.0;
                     else if (targetsCrusher && crusherMultiAttacking && incomingHitsFromTarget >= 2) adj += 4.0;
                 }
             }
@@ -255,16 +261,26 @@ namespace AiTeammate
                 bool rCharging = rocket != null && rocket.Monster != null && rocket.Monster.NextMove != null
                     && (rocket.Monster.NextMove.StateId ?? "").IndexOf("CHARGE", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                int estDmg = 0;
+                double estDmg = 0.0;
                 try
                 {
-                    if (card.DynamicVars != null && card.DynamicVars.Damage != null)
-                        estDmg = (int)Math.Round((double)card.DynamicVars.Damage.BaseValue);
+                    if (target != null && card.Type == CardType.Attack)
+                    {
+                        estDmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, null, 0);
+                    }
+                    else if (card.DynamicVars != null && card.DynamicVars.Damage != null)
+                    {
+                        estDmg = (double)card.DynamicVars.Damage.BaseValue;
+                    }
                 }
                 catch { }
                 bool targetsRocket = target != null && target == rocket;
                 bool targetsCrusher = target != null && target == crusher;
-                bool targetLethal = target != null && estDmg >= target.CurrentHp + target.Block;
+                bool targetLethal = target != null && estDmg >= (target.CurrentHp + Math.Max(0, target.Block));
+
+                double rocketHpRatio = (rocket != null && rocket.MaxHp > 0) ? ((double)rocket.CurrentHp / rocket.MaxHp) : 1.0;
+                double crusherHpRatio = (crusher != null && crusher.MaxHp > 0) ? ((double)crusher.CurrentHp / crusher.MaxHp) : 1.0;
+                bool gateRocketFocus = (rocket != null && crusher != null && rocketHpRatio < 0.35 && crusherHpRatio > 0.40);
 
                 adj += EvaluateCrusherRocketAdjustment(
                     isAoe,
@@ -272,12 +288,18 @@ namespace AiTeammate
                     targetsRocket,
                     targetsCrusher,
                     targetLethal,
-                    rSleep,
-                    rCharging,
+                    gateRocketFocus ? false : rSleep,
+                    gateRocketFocus ? false : rCharging,
                     cHits >= 2,
                     crusher != null ? crusher.CurrentHp : 0,
                     rocket != null ? rocket.CurrentHp : 0,
                     targetsCrusher ? cHits : (targetsRocket ? rHits : 0));
+
+                if (gateRocketFocus && !targetLethal)
+                {
+                    if (targetsCrusher) adj += 14.0;
+                    else if (targetsRocket) adj -= 12.0;
+                }
             }
 
             return adj;
@@ -285,6 +307,13 @@ namespace AiTeammate
 
         public static double EvaluateLiveTerminalAdjustment(
             CombatState cs, Player actor, double simDamage, int killCount, bool boardCleared)
+        {
+            return EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, null);
+        }
+
+        public static double EvaluateLiveTerminalAdjustment(
+            CombatState cs, Player actor, double simDamage, int killCount, bool boardCleared,
+            LearnedValueStore.SimCombatOverlay sim)
         {
             if (cs == null || cs.Enemies == null) return 0.0;
             Creature crusher = null;
@@ -302,12 +331,50 @@ namespace AiTeammate
             {
                 return 45.0;
             }
-            if (crusher != null && rocket != null && killCount == 1 && !boardCleared && aliveCount == 2)
+            if (crusher != null && rocket != null && !boardCleared && aliveCount == 2)
             {
-                // One partner is about to die and trigger CrabRage on the other.
-                int minHp = Math.Min(crusher.CurrentHp, rocket.CurrentHp);
-                int maxHp = Math.Max(crusher.CurrentHp, rocket.CurrentHp);
-                if (maxHp > 40 && minHp <= 15) return -14.0;
+                if (sim != null)
+                {
+                    int cAddedBlk = sim.SimEnemyAddedBlock.ContainsKey(crusher) ? sim.SimEnemyAddedBlock[crusher] : 0;
+                    int cSkittish = LearnedValueStore.GetSimSkittishBlock(crusher, sim);
+                    int cExtra = sim.SimExtraDamage.ContainsKey(crusher) ? sim.SimExtraDamage[crusher] : 0;
+                    int crusherSimHp = Math.Max(0, (crusher.CurrentHp + Math.Max(0, crusher.Block + cAddedBlk) + cSkittish) - cExtra);
+                    int cDoom = LearnedValueStore.GetCreatureTotalDoom(crusher, sim);
+                    int cPoison = LearnedValueStore.EstimatePoisonDamageNextTurn(crusher, sim);
+                    bool crusherDead = (crusherSimHp <= 0) || (cDoom + cPoison > 0 && crusherSimHp <= (cDoom + cPoison));
+
+                    int rAddedBlk = sim.SimEnemyAddedBlock.ContainsKey(rocket) ? sim.SimEnemyAddedBlock[rocket] : 0;
+                    int rSkittish = LearnedValueStore.GetSimSkittishBlock(rocket, sim);
+                    int rExtra = sim.SimExtraDamage.ContainsKey(rocket) ? sim.SimExtraDamage[rocket] : 0;
+                    int rocketSimHp = Math.Max(0, (rocket.CurrentHp + Math.Max(0, rocket.Block + rAddedBlk) + rSkittish) - rExtra);
+                    int rDoom = LearnedValueStore.GetCreatureTotalDoom(rocket, sim);
+                    int rPoison = LearnedValueStore.EstimatePoisonDamageNextTurn(rocket, sim);
+                    bool rocketDead = (rocketSimHp <= 0) || (rDoom + rPoison > 0 && rocketSimHp <= (rDoom + rPoison));
+
+                    if (rocketDead && !crusherDead)
+                    {
+                        double crusherRatio = (crusher.MaxHp > 0) ? ((double)crusherSimHp / crusher.MaxHp) : 0.0;
+                        if (crusherRatio > 0.35 || crusherSimHp > 45)
+                        {
+                            return -(300.0 + 200.0 * Math.Min(1.0, crusherRatio));
+                        }
+                    }
+                    else if (crusherDead && !rocketDead)
+                    {
+                        double rocketRatio = (rocket.MaxHp > 0) ? ((double)rocketSimHp / rocket.MaxHp) : 0.0;
+                        if (rocketRatio > 0.35 || rocketSimHp > 45)
+                        {
+                            return -(220.0 + 150.0 * Math.Min(1.0, rocketRatio));
+                        }
+                    }
+                    return 0.0;
+                }
+
+                if (killCount == 1)
+                {
+                    int maxHp = Math.Max(crusher.CurrentHp, rocket.CurrentHp);
+                    if (maxHp > 45) return -300.0;
+                }
             }
             return 0.0;
         }

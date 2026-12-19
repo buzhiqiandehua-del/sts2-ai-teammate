@@ -86,21 +86,19 @@ namespace AiTeammate
             string u = (normToken ?? "").Trim().ToUpperInvariant();
             if (u == "DISINTEGRATION")
             {
-                if (hpRatio <= 0.25) return 15.0;
-                if (!defenseSufficient && hpRatio < 0.60) return 20.0;
-                return 60.0;
+                return -80.0;
             }
             if (u == "MIND_ROT")
             {
-                return (!defenseSufficient && hpRatio < 0.60) ? 60.0 : 20.0;
+                return (!defenseSufficient && hpRatio < 0.60) ? 60.0 : 45.0;
             }
             if (u == "SLOTH")
             {
-                return (hpRatio <= 0.30 || highCostDeck) ? 70.0 : 20.0;
+                return (hpRatio <= 0.30 || highCostDeck) ? 70.0 : 40.0;
             }
             if (u == "WASTE_AWAY" || u == "AMNESIA")
             {
-                return (hpRatio <= 0.25) ? 75.0 : 15.0;
+                return (hpRatio <= 0.25) ? 75.0 : 35.0;
             }
             return 0.0;
         }
@@ -204,11 +202,15 @@ namespace AiTeammate
             }
             if (targetStrength >= 3)
             {
-                return isKill ? (42.0 + targetStrength * 4.0) : (targetStrength * 2.5);
+                if (isKill && !allSegmentsCleared && maxAliveHp > 40)
+                {
+                    return -120.0;
+                }
+                return isKill ? (42.0 + targetStrength * 4.0) : (targetStrength * 3.0);
             }
             double adj = 0.0;
             if (maxAliveHp > 0 && targetHp >= maxAliveHp - 5) adj += 14.0;
-            if (isKill && maxAliveHp > 40) adj -= 22.0;
+            if (isKill && maxAliveHp > 40) adj -= 120.0;
             return adj;
         }
 
@@ -281,6 +283,8 @@ namespace AiTeammate
             double isolatedReattachPenaltySum = 0.0;
             int initMaxReattachHp = 0;
             int maxPostReattachHp = 0;
+            double maxPostReattachHpRatio = 0.0;
+            int sumPostReattachHp = 0;
             int minAlivePostReattachHp = int.MaxValue;
 
             for (int i = 0; i < cs.Enemies.Count; i++)
@@ -315,19 +319,22 @@ namespace AiTeammate
                         isolatedReattachKills++;
                         int rAmt = LearnedValueStore.GetPowerAmountExact(e, "REATTACH_POWER", "ReattachPower");
                         if (rAmt <= 0) rAmt = 60;
-                        isolatedReattachPenaltySum += (35.0 + Math.Min(60.0, (double)rAmt) * 0.45);
+                        isolatedReattachPenaltySum += (250.0 + Math.Min(100.0, (double)rAmt * 1.25));
                     }
                     else
                     {
                         postReattachAlive++;
+                        sumPostReattachHp += postHp;
                         if (postHp > maxPostReattachHp) maxPostReattachHp = postHp;
                         if (postHp < minAlivePostReattachHp) minAlivePostReattachHp = postHp;
+                        double hpRatio = (e.MaxHp > 0) ? ((double)postHp / e.MaxHp) : 0.0;
+                        if (hpRatio > maxPostReattachHpRatio) maxPostReattachHpRatio = hpRatio;
                     }
                 }
             }
             if (!kd && !ins && !dec && initReattachAlive < 2) return 0.0;
 
-            int sandpit = LearnedValueStore.GetSandpitRemaining(cs, null, actor != null ? actor.Creature : null);
+            int sandpit = LearnedValueStore.GetSandpitRemaining(cs, sim, actor != null ? actor.Creature : null);
             int disint = (actor != null && actor.Creature != null)
                 ? LearnedValueStore.GetPowerAmountExact(actor.Creature, "DISINTEGRATION_POWER", "DisintegrationPower")
                 : 0;
@@ -359,12 +366,22 @@ namespace AiTeammate
                             }
                         }
                         catch { }
-                        adj -= actorFacingFatal ? (isolatedReattachPenaltySum * 0.5) : isolatedReattachPenaltySum;
+                        bool highHpSurvivors = (maxPostReattachHpRatio > 0.30 || sumPostReattachHp > 45);
+                        if (highHpSurvivors)
+                        {
+                            double scaledPenalty = (250.0 + 100.0 * Math.Min(1.0, maxPostReattachHpRatio)) * isolatedReattachKills;
+                            adj -= actorFacingFatal ? (scaledPenalty * 0.25) : scaledPenalty;
+                        }
+                        else
+                        {
+                            double mildPenalty = 65.0 * isolatedReattachKills;
+                            adj -= actorFacingFatal ? 0.0 : mildPenalty;
+                        }
                     }
-                    adj += Math.Max(0, initMaxReattachHp - maxPostReattachHp) * 0.45;
+                    adj += Math.Max(0, initMaxReattachHp - maxPostReattachHp) * 0.55;
                     if (postReattachAlive >= 2 && minAlivePostReattachHp < int.MaxValue)
                     {
-                        adj -= Math.Max(0, maxPostReattachHp - minAlivePostReattachHp) * 0.25;
+                        adj -= Math.Max(0, maxPostReattachHp - minAlivePostReattachHp) * 0.30;
                     }
                 }
             }
