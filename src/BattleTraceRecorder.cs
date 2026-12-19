@@ -20426,9 +20426,12 @@ namespace AiTeammate
             {
                 int coopOwned;
                 double coopLogitBonus = AiTeammate.AlphaDefect.AlphaDefectMacroEngine.ComputeCoopDraftLogitBonus(actor, runState, card, out coopOwned);
-                if (coopLogitBonus > 0.0)
+                AiTeammate.AlphaDefect.AlphaDefectMacroEngine.TeamMacroProfile tProf = AiTeammate.AlphaDefect.AlphaDefectMacroEngine.BuildTeamMacroProfile(runState);
+                double profBonus = AiTeammate.AlphaDefect.AlphaDefectMacroEngine.ComputeTeamProfileDraftBonus(tProf, runState, card, 1.0);
+                double totalBonus = coopLogitBonus + profBonus;
+                if (totalBonus > 0.0)
                 {
-                    score += coopLogitBonus * 10.0;
+                    score += totalBonus * 10.0;
                     LastFinalCardScore = score;
                 }
             }
