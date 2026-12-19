@@ -3101,18 +3101,54 @@ namespace AiTeammate
         // & Load-Run Incompatible Save Banner (NMultiplayerLoadGameScreen)
         // =========================================================================
 
+        private static string _lastLobbySkipDiagKey = "";
+        private static long _lastLobbySkipDiagTicks = 0;
+
+        private static void LogHybridLobbySkipThrottled(string reason)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (reason == _lastLobbySkipDiagKey && (nowTicks - _lastLobbySkipDiagTicks) < TimeSpan.TicksPerSecond * 10)
+            {
+                return;
+            }
+            _lastLobbySkipDiagKey = reason;
+            _lastLobbySkipDiagTicks = nowTicks;
+            BattleTraceRecorder.SafePrint("[AiTeammate][Hybrid] lobby-ui-skipped reason=" + reason);
+        }
+
         public static void OnCharacterSelectInitMultiplayerAsHostPostfix(NCharacterSelectScreen __instance, INetGameService gameService, StartRunLobby lobby)
         {
             try
             {
-                if (ObserverMode.ObserverOnlyModeRaw) return;
-                if (__instance == null || gameService == null || lobby == null) return;
+                if (ObserverMode.ObserverOnlyModeRaw)
+                {
+                    LogHybridLobbySkipThrottled("ObserverOnlyModeRaw=true");
+                    return;
+                }
+                if (__instance == null || gameService == null || lobby == null)
+                {
+                    LogHybridLobbySkipThrottled(string.Format("null-arg screen={0} svc={1} lobby={2}",
+                        __instance != null, gameService != null, lobby != null));
+                    return;
+                }
                 // Strict boundary: ONLY inject on real Steam/ENet Host (NOT Client, NOT LocalDuoHost loopback, NOT Singleplayer).
-                if (gameService.Type != NetGameType.Host) return;
-                if (LocalDuoHost.IsLocalDuoHostActive) return;
+                if (gameService.Type != NetGameType.Host)
+                {
+                    LogHybridLobbySkipThrottled("NetGameType=" + gameService.Type.ToString());
+                    return;
+                }
+                if (LocalDuoHost.IsLocalDuoHostActive)
+                {
+                    LogHybridLobbySkipThrottled("IsLocalDuoHostActive=true");
+                    return;
+                }
 
                 NetHostGameService hostSvc = gameService as NetHostGameService;
-                if (hostSvc == null) return;
+                if (hostSvc == null)
+                {
+                    LogHybridLobbySkipThrottled("gameService-not-NetHostGameService:" + gameService.GetType().Name);
+                    return;
+                }
 
                 LocalDuoHost.EnsureTickerAttached();
 
@@ -3156,16 +3192,41 @@ namespace AiTeammate
 
             PanelContainer panel = new PanelContainer();
             panel.Name = HybridLobbyPanelName;
-            // Directive #5.282 (B): Top-right anchor directly below AI [+] pill, completely clear of
-            // top-left player roster + Invite button and middle character info panel.
+            panel.ZIndex = 100;
+            panel.ZAsRelative = false;
+
+            float safeInsetRight = 0f;
+            float safeInsetTop = 0f;
+            try
+            {
+                Viewport vp = screen.GetViewport();
+                Vector2 vpSize = (vp != null) ? vp.GetVisibleRect().Size : new Vector2(1920f, 1080f);
+                Rect2I safeArea = DisplayServer.GetDisplaySafeArea();
+                Vector2I winSize = DisplayServer.WindowGetSize();
+                if (safeArea.Size.X > 0 && safeArea.Size.Y > 0 && winSize.X > 0 && winSize.Y > 0 && vpSize.X > 0f && vpSize.Y > 0f)
+                {
+                    float scaleX = vpSize.X / (float)winSize.X;
+                    float scaleY = vpSize.Y / (float)winSize.Y;
+                    float safeTop = Math.Max(0f, (float)safeArea.Position.Y * scaleY);
+                    float safeRight = Math.Min(vpSize.X, (float)(safeArea.Position.X + safeArea.Size.X) * scaleX);
+                    safeInsetTop = Math.Max(0f, safeTop);
+                    safeInsetRight = Math.Max(0f, vpSize.X - safeRight);
+                }
+            }
+            catch { }
+
+            // Directive #5.282 (B) + Sprint 2 safe-area: Top-right anchor below AI [+] pill, respecting display safe area.
+            float rightMargin = 24f + safeInsetRight;
+            float topMargin = 108f + safeInsetTop;
+            float panelWidth = 312f;
             panel.AnchorLeft = 1f;
             panel.AnchorRight = 1f;
             panel.AnchorTop = 0f;
             panel.AnchorBottom = 0f;
-            panel.OffsetLeft = -336f;
-            panel.OffsetRight = -24f;
-            panel.OffsetTop = 108f;
-            panel.OffsetBottom = 108f;
+            panel.OffsetLeft = -(rightMargin + panelWidth);
+            panel.OffsetRight = -rightMargin;
+            panel.OffsetTop = topMargin;
+            panel.OffsetBottom = topMargin;
             panel.GrowHorizontal = Control.GrowDirection.Begin;
             panel.GrowVertical = Control.GrowDirection.End;
             panel.CustomMinimumSize = new Vector2(290f, 0f);

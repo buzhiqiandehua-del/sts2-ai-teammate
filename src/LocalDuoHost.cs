@@ -12143,14 +12143,42 @@ namespace AiTeammate
             if (_hooksInstalled) return;
             _hooksInstalled = true;
 
-            if (IsThirdPartyMultiControlLoaded())
+            bool thirdPartyMultiControl = IsThirdPartyMultiControlLoaded();
+            if (thirdPartyMultiControl)
             {
-                GD.Print("[AiTeammate][LocalDuo] Third-party LocalMultiControl detected; LocalDuoHost sleeping.");
-                return;
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Third-party LocalMultiControl detected; sleeping local multi-control submenu only (keeping real multiplayer lobby host bridge active).");
             }
 
             try
             {
+                MethodInfo mCharInitHost = AccessTools.Method(
+                    typeof(NCharacterSelectScreen),
+                    "InitializeMultiplayerAsHost",
+                    new Type[] { typeof(INetGameService), typeof(int) });
+                if (mCharInitHost == null)
+                {
+                    mCharInitHost = AccessTools.Method(typeof(NCharacterSelectScreen), "InitializeMultiplayerAsHost");
+                    if (mCharInitHost != null)
+                    {
+                        BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] InitializeMultiplayerAsHost matched via fallback overload lookup: " + mCharInitHost.ToString());
+                    }
+                    else
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] Failed to resolve NCharacterSelectScreen.InitializeMultiplayerAsHost for patching!");
+                    }
+                }
+                if (mCharInitHost != null)
+                {
+                    harmony.Patch(mCharInitHost, null, new HarmonyMethod(typeof(LocalDuoHost), "CharacterSelectInitHostPostfix"));
+                }
+
+                if (thirdPartyMultiControl)
+                {
+                    EnsureTickerAttached();
+                    HybridMultiplayerHostBridge.InstallPatches(harmony);
+                    BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Real multiplayer HybridMultiplayerHostBridge initialized alongside LocalMultiControl.");
+                    return;
+                }
                 MethodInfo mGameReady = AccessTools.Method(typeof(NGame), "_Ready");
                 if (mGameReady != null)
                 {
@@ -12179,12 +12207,6 @@ namespace AiTeammate
                 if (mCharReady != null)
                 {
                     harmony.Patch(mCharReady, null, new HarmonyMethod(typeof(LocalDuoHost), "CharacterSelectReadyPostfix"));
-                }
-
-                MethodInfo mCharInitHost = AccessTools.Method(typeof(NCharacterSelectScreen), "InitializeMultiplayerAsHost");
-                if (mCharInitHost != null)
-                {
-                    harmony.Patch(mCharInitHost, null, new HarmonyMethod(typeof(LocalDuoHost), "CharacterSelectInitHostPostfix"));
                 }
 
                 MethodInfo mRewardsBegin = AccessTools.Method(typeof(RewardsSetSynchronizer), "BeginRewardsSet");
@@ -13384,13 +13406,20 @@ namespace AiTeammate
                         FieldInfo fLobby = AccessTools.Field(typeof(NCharacterSelectScreen), "_lobby");
                         if (fLobby != null) lobbyObj = fLobby.GetValue(__instance) as StartRunLobby;
                     }
-                    catch { }
+                    catch (Exception exLobby)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] CharacterSelectInitHostPostfix _lobby read error: " + exLobby);
+                    }
                     HybridMultiplayerHostBridge.OnCharacterSelectInitMultiplayerAsHostPostfix(__instance, gameService, lobbyObj);
                 }
             }
-            catch { }
+            catch (Exception exHybrid)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] CharacterSelectInitHostPostfix hybrid bridge error: " + exHybrid);
+            }
 
             if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            if (IsThirdPartyMultiControlLoaded()) return;
 
             try
             {
@@ -13398,7 +13427,10 @@ namespace AiTeammate
                 bool isLocalDuo = svc != null && svc.NetHost is LocalLoopbackTestNetHost;
                 EnsureBotCharCycleButtons(__instance, isLocalDuo);
             }
-            catch { }
+            catch (Exception exBtns)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] CharacterSelectInitHostPostfix buttons error: " + exBtns);
+            }
         }
 
         internal static List<CharacterModel> GetHybridCharactersInScreenOrder(NCharacterSelectScreen screen)
