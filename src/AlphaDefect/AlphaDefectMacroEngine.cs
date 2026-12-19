@@ -194,12 +194,38 @@ namespace AiTeammate.AlphaDefect
                 if (!raw.Success) return raw;
 
                 // Mask candidates: if allowSkip is false, ignore alternative candidates beyond cardCandCount
+                bool isCoopDraft = runState != null && runState.Players != null && runState.Players.Count >= 2;
                 int bestCand = -1;
                 double bestLogit = double.NegativeInfinity;
                 int searchCount = allowSkip ? raw.AllLogits.Length : Math.Min(cardCandCount, raw.AllLogits.Length);
+                int seenCardIdx = 0;
+                int[] candToOrigCard = new int[cardCandCount];
+                for (int ci = 0; ci < cards.Count; ci++)
+                {
+                    if (cards[ci] == null) continue;
+                    if (seenCardIdx < cardCandCount) candToOrigCard[seenCardIdx] = ci;
+                    seenCardIdx++;
+                }
                 for (int i = 0; i < searchCount; i++)
                 {
                     double lg = raw.AllLogits[i];
+                    if (isCoopDraft && i < cardCandCount)
+                    {
+                        CardModel candCard = cards[candToOrigCard[i]];
+                        int ownedCopies;
+                        double coopBonus = ComputeCoopDraftLogitBonus(player, runState, candCard, out ownedCopies);
+                        if (coopBonus > 0.0)
+                        {
+                            double adjLg = lg + coopBonus;
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} card={1} owned={2} raw={3:F2} bonus=+{4:F2} adj={5:F2}",
+                                player != null ? player.NetId : 0UL,
+                                candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
+                                ownedCopies, lg, coopBonus, adjLg));
+                            lg = adjLg;
+                        }
+                    }
                     if (lg > bestLogit)
                     {
                         bestLogit = lg;
@@ -557,9 +583,10 @@ namespace AiTeammate.AlphaDefect
                 bool hasAliveAllyForBias = isCoopParty && TryFindInjuredTeammateHpRatio(player, runState, out minAllyForBias);
                 double effectiveMinAllyRatio = hasAliveAllyForBias ? minAllyForBias : 1.0;
 
+                bool lowSustainClass = IsLowSustainCharacter(player);
                 bool allowWuppyRestore = !hasWuppyHp || ShouldAllowWuppyRestore(wuppyCurHp, wuppyMaxHp, selfHpRatio, canSmith, isBeforeBoss);
                 bool blockHealForSmith = ShouldBlockRestHealForSmith(
-                    selfHpRatio, canSmith, healActual, healNominal, healExtra, missingHp, actIndex, isBeforeBoss, isCoopParty);
+                    selfHpRatio, canSmith, healActual, healNominal, healExtra, missingHp, actIndex, isBeforeBoss, isCoopParty, lowSustainClass);
 
                 int bestOptIdx = -1;
                 double bestLogit = double.NegativeInfinity;
@@ -584,7 +611,7 @@ namespace AiTeammate.AlphaDefect
                         continue;
                     }
                     double lg = ApplyCoopRestLogitBias(
-                        raw.AllLogits[c], ro is HealRestSiteOption, isCoopParty, effectiveMinAllyRatio);
+                        raw.AllLogits[c], ro is HealRestSiteOption, isCoopParty, effectiveMinAllyRatio, selfHpRatio);
                     if (lg > bestUnfilteredLogit)
                     {
                         bestUnfilteredLogit = lg;
@@ -832,18 +859,103 @@ namespace AiTeammate.AlphaDefect
                 if (!raw.Success) return raw;
 
                 int leaveCandIdx = affordableOrig.Count;
-                if (raw.ChosenIndex == leaveCandIdx || raw.ChosenIndex < 0 || raw.ChosenIndex >= affordableOrig.Count)
+                bool isCoopShop = runState != null && runState.Players != null && runState.Players.Count >= 2;
+                int chosenCandIdx = raw.ChosenIndex;
+                double chosenCandLogit = raw.ChosenLogit;
+
+                if (isCoopShop && gold >= 160 && affordableOrig.Count > 0 && raw.AllLogits != null && leaveCandIdx < raw.AllLogits.Length)
+                {
+                    double leaveRawLogit = raw.AllLogits[leaveCandIdx];
+                    bool hasHighValueOffer = false;
+                    for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
+                    {
+                        AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
+                        if (it == null) continue;
+                        if (it.Category == 4)
+                        {
+                            hasHighValueOffer = true;
+                            break;
+                        }
+                        if (it.Category == 2 && it.Relic != null)
+                        {
+                            if (raw.AllLogits[c] >= leaveRawLogit - 1.40)
+                            {
+                                hasHighValueOffer = true;
+                                break;
+                            }
+                        }
+                        if (it.Category == 3 && it.Potion != null && hasOpenPot)
+                        {
+                            double potScore = FlowCoordinator.EvaluateShopPotionScore(it.Potion);
+                            if (potScore >= 55.0)
+                            {
+                                hasHighValueOffer = true;
+                                break;
+                            }
+                        }
+                        if (it.Category == 1 && it.Card != null)
+                        {
+                            int ownedShopCopies;
+                            double coopCardBonus = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies);
+                            if (coopCardBonus > 0.0 || DeckSynergyEvaluator.ScoreCardDraft(it.Card, player, runState) >= 62.0)
+                            {
+                                hasHighValueOffer = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (hasHighValueOffer)
+                    {
+                        double leavePenalty = (gold >= 240) ? 0.95 : 0.60;
+                        double adjLeaveLogit = leaveRawLogit - leavePenalty;
+                        int bestShopCand = leaveCandIdx;
+                        double bestShopLogit = adjLeaveLogit;
+                        for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
+                        {
+                            double lg = raw.AllLogits[c];
+                            AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
+                            if (it != null && it.Category == 1 && it.Card != null)
+                            {
+                                int ownedShopCopies;
+                                double cb = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies);
+                                if (cb > 0.0) lg += Math.Min(0.45, cb * 0.30);
+                            }
+                            if (lg > bestShopLogit)
+                            {
+                                bestShopLogit = lg;
+                                bestShopCand = c;
+                            }
+                        }
+                        if (bestShopCand != chosenCandIdx)
+                        {
+                            string pickedDbg = (bestShopCand >= 0 && bestShopCand < affordableOrig.Count)
+                                ? offers[affordableOrig[bestShopCand]].Label
+                                : "LEAVE";
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} leaveRaw={2:F2} leaveAdj={3:F2} picked={4}",
+                                player != null ? player.NetId : 0UL,
+                                gold, leaveRawLogit, adjLeaveLogit, pickedDbg ?? "unknown"));
+                        }
+                        chosenCandIdx = bestShopCand;
+                        chosenCandLogit = bestShopLogit;
+                    }
+                }
+
+                if (chosenCandIdx == leaveCandIdx || chosenCandIdx < 0 || chosenCandIdx >= affordableOrig.Count)
                 {
                     raw.ChosenIndex = -1;
                     raw.IsSkip = true;
                     raw.ChosenLabel = "LEAVE";
-                    raw.ChosenLogit = (leaveCandIdx >= 0 && leaveCandIdx < raw.AllLogits.Length) ? raw.AllLogits[leaveCandIdx] : raw.ChosenLogit;
+                    raw.ChosenLogit = (leaveCandIdx >= 0 && leaveCandIdx < raw.AllLogits.Length) ? raw.AllLogits[leaveCandIdx] : chosenCandLogit;
                 }
                 else
                 {
-                    int origIdx = affordableOrig[raw.ChosenIndex];
+                    int origIdx = affordableOrig[chosenCandIdx];
                     raw.ChosenIndex = origIdx;
                     raw.IsSkip = false;
+                    raw.ChosenLogit = chosenCandLogit;
                     AlphaDefectMacroObs.ShopOfferItem picked = offers[origIdx];
                     raw.ChosenLabel = !string.IsNullOrEmpty(picked.Label) ? picked.Label : ("shop_" + origIdx);
                 }
@@ -1280,6 +1392,64 @@ namespace AiTeammate.AlphaDefect
         /// Anti-overflow waste check + co-op Act 1 / Act 2-3 calibrated rest-heal thresholds.
         /// Preserves legacy 6-arg overload for existing regression suites.
         /// </summary>
+        public static bool IsLowSustainCharacter(Player player)
+        {
+            if (player == null) return false;
+            try
+            {
+                if (FoolCombatTracker.IsFoolPlayer(player)) return true;
+                if (player.Character != null && player.Character.Id != null && !string.IsNullOrEmpty(player.Character.Id.Entry))
+                {
+                    string cid = player.Character.Id.Entry.Trim().ToUpperInvariant();
+                    if (cid.Contains("REGENT") || cid.Contains("FOOL")) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static double ComputeCoopDraftLogitBonus(
+            Player player,
+            RunState runState,
+            CardModel card,
+            out int ownedCopies)
+        {
+            ownedCopies = 0;
+            if (runState == null || runState.Players == null || runState.Players.Count < 2) return 0.0;
+            if (card == null || card.Id == null || string.IsNullOrEmpty(card.Id.Entry)) return 0.0;
+
+            string token = SilentCardClassifier.NormalizeCardIdToken(card.Id.Entry);
+            double firstBonus = 0.0;
+            double secondBonus = 0.0;
+            if (token == "WHIRLWIND") { firstBonus = 1.85; secondBonus = 0.65; }
+            else if (token == "DAGGER_SPRAY") { firstBonus = 1.65; secondBonus = 0.65; }
+            else if (token == "HYPERBEAM") { firstBonus = 1.70; secondBonus = 0.55; }
+            else if (token == "SWEEPING_BEAM") { firstBonus = 1.50; secondBonus = 0.55; }
+            else if (token == "THUNDERCLAP") { firstBonus = 1.45; secondBonus = 0.45; }
+            else if (token == "ENRAPTURE") { firstBonus = 1.60; secondBonus = 0.55; }
+            else if (token == "DEMONIC_SHIELD") { firstBonus = 1.65; secondBonus = 0.60; }
+            else if (token == "COVERING_FIRE") { firstBonus = 1.55; secondBonus = 0.55; }
+            else if (token == "DARK_EMBRACE") { firstBonus = 1.60; secondBonus = 0.50; }
+            else if (token == "YOGA") { firstBonus = 1.45; secondBonus = 0.45; }
+            else return 0.0;
+
+            if (player != null && player.Deck != null && player.Deck.Cards != null)
+            {
+                for (int i = 0; i < player.Deck.Cards.Count; i++)
+                {
+                    CardModel dc = player.Deck.Cards[i];
+                    if (dc == null || dc.Id == null || string.IsNullOrEmpty(dc.Id.Entry)) continue;
+                    if (SilentCardClassifier.NormalizeCardIdToken(dc.Id.Entry) == token)
+                    {
+                        ownedCopies++;
+                    }
+                }
+            }
+            if (ownedCopies <= 0) return firstBonus;
+            if (ownedCopies == 1) return secondBonus;
+            return 0.0;
+        }
+
         public static bool ShouldBlockRestHealForSmith(
             double selfHpRatio,
             bool canSmith,
@@ -1291,26 +1461,45 @@ namespace AiTeammate.AlphaDefect
             bool isBeforeBoss,
             bool isCoopParty)
         {
+            return ShouldBlockRestHealForSmith(
+                selfHpRatio, canSmith, healActual, healNominal, healExtra, missingHp, actIndex, isBeforeBoss, isCoopParty, false);
+        }
+
+        public static bool ShouldBlockRestHealForSmith(
+            double selfHpRatio,
+            bool canSmith,
+            int healActual,
+            int healNominal,
+            int healExtra,
+            int missingHp,
+            int actIndex,
+            bool isBeforeBoss,
+            bool isCoopParty,
+            bool lowSustainClass)
+        {
             if (!canSmith) return false;
             if (healActual <= 0 && healExtra == 0) return true;
-            if (selfHpRatio >= 0.75) return true;
 
             int fullHeal = Math.Max(1, healNominal + healExtra);
-            if (missingHp >= 0 && missingHp < fullHeal * 0.50) return true;
-
-            if (isCoopParty)
+            if (!isCoopParty)
             {
-                if (actIndex <= 0)
-                {
-                    if (!isBeforeBoss && selfHpRatio >= 0.45) return true;
-                    if (isBeforeBoss && selfHpRatio >= 0.58) return true;
-                }
-                else
-                {
-                    if (!isBeforeBoss && selfHpRatio >= 0.50) return true;
-                    if (isBeforeBoss && selfHpRatio >= 0.65) return true;
-                }
+                if (selfHpRatio >= 0.75) return true;
+                if (missingHp >= 0 && missingHp < fullHeal * 0.50) return true;
+                return false;
             }
+
+            if (missingHp >= 0 && missingHp < fullHeal * 0.25) return true;
+            double thresh;
+            if (actIndex <= 0)
+            {
+                thresh = isBeforeBoss ? 0.75 : 0.65;
+            }
+            else
+            {
+                thresh = isBeforeBoss ? 0.80 : 0.70;
+            }
+            if (lowSustainClass) thresh = Math.Min(0.85, thresh + 0.05);
+            if (selfHpRatio >= thresh) return true;
             return false;
         }
 
@@ -1320,9 +1509,19 @@ namespace AiTeammate.AlphaDefect
             bool isCoopParty,
             double minAllyHpRatio)
         {
-            if (isHealOption && isCoopParty && minAllyHpRatio >= 0.60)
+            return ApplyCoopRestLogitBias(rawLogit, isHealOption, isCoopParty, minAllyHpRatio, minAllyHpRatio);
+        }
+
+        public static double ApplyCoopRestLogitBias(
+            double rawLogit,
+            bool isHealOption,
+            bool isCoopParty,
+            double minAllyHpRatio,
+            double selfHpRatio)
+        {
+            if (isHealOption && isCoopParty && minAllyHpRatio >= 0.78 && selfHpRatio >= 0.75)
             {
-                return rawLogit - 0.65;
+                return rawLogit - 0.25;
             }
             return rawLogit;
         }
