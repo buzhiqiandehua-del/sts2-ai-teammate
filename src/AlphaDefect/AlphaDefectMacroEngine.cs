@@ -1561,11 +1561,16 @@ namespace AiTeammate.AlphaDefect
                 || token == "SCATTER";
         }
 
+        private static bool IsTeamVulnToken(string token)
+        {
+            return token == "THUNDERCLAP" || token == "BASH" || token == "UPPERCUT"
+                || token == "SHOCKWAVE" || token == "TERROR" || token == "BULLSEYE"
+                || token == "BEAM_CELL" || token == "CRUSH_UNDER" || token == "SMASH";
+        }
+
         private static bool IsTeamVulnCard(CardModel card, string token)
         {
-            if (token == "THUNDERCLAP" || token == "BASH" || token == "UPPERCUT"
-                || token == "SHOCKWAVE" || token == "TERROR" || token == "BULLSEYE"
-                || token == "BEAM_CELL" || token == "CRUSH_UNDER" || token == "SMASH")
+            if (IsTeamVulnToken(token))
             {
                 return true;
             }
@@ -1578,12 +1583,17 @@ namespace AiTeammate.AlphaDefect
             return false;
         }
 
-        private static bool IsTeamWeakCard(CardModel card, string token)
+        private static bool IsTeamWeakToken(string token)
         {
-            if (token == "PIERCING_WAIL" || token == "NEUTRALIZE" || token == "LEG_SWEEP"
+            return token == "PIERCING_WAIL" || token == "NEUTRALIZE" || token == "LEG_SWEEP"
                 || token == "CLOTHESLINE" || token == "GO_FOR_THE_EYES" || token == "CRIPPLING_CLOUD"
                 || token == "MALAISE" || token == "BLIND" || token == "INTIMIDATE"
-                || token == "SUCKER_PUNCH" || token == "UPPERCUT" || token == "SHOCKWAVE")
+                || token == "SUCKER_PUNCH" || token == "UPPERCUT" || token == "SHOCKWAVE";
+        }
+
+        private static bool IsTeamWeakCard(CardModel card, string token)
+        {
+            if (IsTeamWeakToken(token))
             {
                 return true;
             }
@@ -1650,19 +1660,24 @@ namespace AiTeammate.AlphaDefect
                 if (prof.AoeCount < 3) bonus += 0.75 * scale;
                 else if (prof.AoeCount < 5) bonus += 0.35 * scale;
             }
-            if (IsTeamWeakCard(card, tok))
+            if (actIdx >= 1 || floor >= 6)
             {
-                if (prof.WeakCount < 3) bonus += 0.45 * scale;
-                else if (prof.WeakCount == 3) bonus += 0.20 * scale;
-            }
-            if (IsTeamVulnCard(card, tok))
-            {
-                if (prof.VulnerableCount < 3) bonus += 0.45 * scale;
-                else if (prof.VulnerableCount == 3) bonus += 0.20 * scale;
-            }
-            if (IsTeamShieldToken(tok))
-            {
-                if (prof.TeamShieldCount < 2) bonus += 0.40 * scale;
+                if (IsTeamWeakCard(card, tok))
+                {
+                    double wMul = (IsTeamWeakToken(tok) || card.TargetType == TargetType.AllEnemies) ? 1.0 : 0.5;
+                    if (prof.WeakCount < 3) bonus += 0.45 * wMul * scale;
+                    else if (prof.WeakCount == 3) bonus += 0.20 * wMul * scale;
+                }
+                if (IsTeamVulnCard(card, tok))
+                {
+                    double vMul = (IsTeamVulnToken(tok) || card.TargetType == TargetType.AllEnemies) ? 1.0 : 0.5;
+                    if (prof.VulnerableCount < 3) bonus += 0.45 * vMul * scale;
+                    else if (prof.VulnerableCount == 3) bonus += 0.20 * vMul * scale;
+                }
+                if (IsTeamShieldToken(tok))
+                {
+                    if (prof.TeamShieldCount < 2) bonus += 0.40 * scale;
+                }
             }
             return bonus;
         }

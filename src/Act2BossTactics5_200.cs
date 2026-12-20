@@ -370,7 +370,7 @@ namespace AiTeammate
                         if (highHpSurvivors)
                         {
                             double scaledPenalty = (250.0 + 100.0 * Math.Min(1.0, maxPostReattachHpRatio)) * isolatedReattachKills;
-                            adj -= actorFacingFatal ? (scaledPenalty * 0.25) : scaledPenalty;
+                            adj -= scaledPenalty;
                         }
                         else
                         {
@@ -435,6 +435,21 @@ namespace AiTeammate
                     double estDmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, null, 0);
                     bool isKill = estDmg >= target.CurrentHp + Math.Max(0, target.Block);
                     adj += EvaluateDecimillipedeTargetPure(target.CurrentHp, maxAliveHp, tgtStr, emergency, isKill, isKill && aliveSegs == 1);
+                    if (isKill && IsDecimillipedeSegment(target))
+                    {
+                        double otherMaxHpRatio = 0.0;
+                        for (int i = 0; i < cs.Enemies.Count; i++)
+                        {
+                            var e = cs.Enemies[i];
+                            if (e == null || e == target || !IsDecimillipedeSegment(e)) continue;
+                            if (!IsDecimillipedeReviving(e) && e.IsAlive && e.CurrentHp > 0 && e.MaxHp > 0)
+                            {
+                                double r = (double)e.CurrentHp / e.MaxHp;
+                                if (r > otherMaxHpRatio) otherMaxHpRatio = r;
+                            }
+                        }
+                        if (otherMaxHpRatio > 0.35) adj -= 260.0;
+                    }
                 }
             }
             return adj;
