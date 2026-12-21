@@ -8041,6 +8041,7 @@ namespace AiTeammate
         private static double _postAct3ActionAt = 0.0;
         private static double _autoClimbBlockSince = -1.0;
         private static double _autoClimbLastBlockLogAt = -999.0;
+        private static double _lastZombieCombatBypassLogAt = -999.0;
         private static double _lastP2EventTickAt = -999.0;
         private static long _lastAncientDialogueActiveTicks = 0L;
 
@@ -8257,7 +8258,59 @@ namespace AiTeammate
                 }
             }
             _autoClimbBlockSince = -1.0;
+            bool zombieCombatBypassed = false;
             if (cm != null && cm.IsInProgress)
+            {
+                RunState rsCheck = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                if (rsCheck != null && rsCheck.CurrentRoom != null)
+                {
+                    bool isEventRoom = rsCheck.CurrentRoom is MegaCrit.Sts2.Core.Rooms.EventRoom;
+                    bool isShopRoom = rsCheck.CurrentRoom is MegaCrit.Sts2.Core.Rooms.MerchantRoom;
+                    bool isRestRoom = rsCheck.CurrentRoom is MegaCrit.Sts2.Core.Rooms.RestSiteRoom;
+                    if (isEventRoom || isShopRoom || isRestRoom)
+                    {
+                        CombatState csCheck = cm.DebugOnlyGetState();
+                        bool hasCombatState = csCheck != null;
+                        bool hasLivingEnemy = HasAnyLivingEnemy(csCheck);
+                        var activeCombatNode = ResolveActiveCombatRoom(
+                            rsCheck.CurrentRoom,
+                            MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom.Instance,
+                            MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom.Instance);
+                        bool hasValidCombatNodeInTree = activeCombatNode != null
+                            && GodotObject.IsInstanceValid(activeCombatNode)
+                            && activeCombatNode.IsInsideTree();
+                        bool playersMatch = DoCombatPlayersMatchRun(csCheck, rsCheck);
+
+                        if (IsZombieCombatInProgress(
+                            true,
+                            isEventRoom,
+                            cm.IsInProgress,
+                            cm.IsOverOrEnding,
+                            hasCombatState,
+                            hasLivingEnemy,
+                            hasValidCombatNodeInTree,
+                            playersMatch))
+                        {
+                            zombieCombatBypassed = true;
+                            if (now - _lastZombieCombatBypassLogAt >= 5.0)
+                            {
+                                _lastZombieCombatBypassLogAt = now;
+                                BattleTraceRecorder.SafePrintErr(string.Format(
+                                    "[AiTeammate][AutoClimb] zombie-combat-in-progress-bypassed room={0} act={1} floor={2} hasCs={3} hasLiveEnemy={4} hasCombatNode={5} playersMatch={6} isOver={7}",
+                                    rsCheck.CurrentRoom.GetType().Name,
+                                    rsCheck.CurrentActIndex,
+                                    rsCheck.TotalFloor,
+                                    hasCombatState,
+                                    hasLivingEnemy,
+                                    hasValidCombatNodeInTree,
+                                    playersMatch,
+                                    cm.IsOverOrEnding));
+                            }
+                        }
+                    }
+                }
+            }
+            if (cm != null && cm.IsInProgress && !zombieCombatBypassed)
             {
                 if (!_autoClimbWasInCombat)
                 {
@@ -8292,7 +8345,15 @@ namespace AiTeammate
                 return TickP1AutoCombat(now);
             }
 
-            if (_autoClimbWasInCombat)
+            if (zombieCombatBypassed)
+            {
+                if (_autoClimbWasInCombat)
+                {
+                    _autoClimbWasInCombat = false;
+                    ResetCombatTickStateForCombatEnd();
+                }
+            }
+            else if (_autoClimbWasInCombat)
             {
                 _autoClimbWasInCombat = false;
                 ResetCombatTickStateForCombatEnd();
@@ -11022,6 +11083,64 @@ namespace AiTeammate
                 }
             }
             return null;
+        }
+
+        public static bool IsZombieCombatInProgress(
+            bool isNonCombatRoom,
+            bool isEventRoom,
+            bool cmIsInProgress,
+            bool cmIsOverOrEnding,
+            bool hasCombatState,
+            bool hasLivingEnemy,
+            bool hasValidActiveCombatRoomInTree,
+            bool combatPlayersMatchRunPlayers)
+        {
+            if (!cmIsInProgress || !isNonCombatRoom) return false;
+            if (cmIsOverOrEnding) return true;
+            if (!hasCombatState) return true;
+            if (!combatPlayersMatchRunPlayers) return true;
+            if (isEventRoom)
+            {
+                // Preserve real embedded event combats (e.g., Colosseum/bandits with Combat layout or active enemy encounter).
+                if (hasValidActiveCombatRoomInTree || hasLivingEnemy) return false;
+                return true;
+            }
+            // MerchantRoom / RestSiteRoom: real combat never runs here unless an active combat room node AND living enemy exist.
+            if (hasValidActiveCombatRoomInTree && hasLivingEnemy) return false;
+            return true;
+        }
+
+        private static bool HasAnyLivingEnemy(CombatState cs)
+        {
+            if (cs == null || cs.Enemies == null) return false;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                var enemy = cs.Enemies[i];
+                if (enemy != null && enemy.IsAlive) return true;
+            }
+            return false;
+        }
+
+        private static bool DoCombatPlayersMatchRun(CombatState cs, RunState rs)
+        {
+            if (cs == null || rs == null || cs.Players == null || rs.Players == null) return false;
+            if (cs.Players.Count == 0 || rs.Players.Count == 0) return false;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player cp = cs.Players[i];
+                if (cp == null) continue;
+                bool found = false;
+                for (int j = 0; j < rs.Players.Count; j++)
+                {
+                    if (object.ReferenceEquals(cp, rs.Players[j]))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
         }
 
         public static bool HasVisibleProceedButton(MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom combatRoom)
