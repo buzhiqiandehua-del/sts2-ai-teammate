@@ -1848,7 +1848,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.4.0 — 2026-12-21 4P Macro Coop & Sustain, Act 2 Tactics & Deadlock Fixes, Multiplayer Host Button Hardening");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.4.1 — 2026-12-21 CoopVision 2.0.0 Byte-254 Filter, RitsuLib v0.6.24+ NetChecksums Compat, Mobile Touch Drag & Init Hardening");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -1879,9 +1879,16 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
 
 
-            var harmony = new Harmony("com.antigravity.sts2.aiteammate");
-
-            _harmonyInstance = harmony;
+            Harmony harmony = null;
+            try
+            {
+                harmony = new Harmony("com.antigravity.sts2.aiteammate");
+                _harmonyInstance = harmony;
+            }
+            catch (Exception harmonyEx)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate] Harmony initialization failed (continuing UI overlay bootstrap): " + harmonyEx.Message);
+            }
 
             // #5.187: headless batch mode allocates ZERO mod UI. Everything below that is purely a
             // visual overlay is skipped; functional hooks (LocalDuoButton, which the auto-climb
@@ -1906,12 +1913,21 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     + HeadlessClimbRuntime.ResolveHeadlessTimeScale().ToString("F1", System.Globalization.CultureInfo.InvariantCulture)
                     + " max_runs=" + HeadlessClimbRuntime.MaxRuns + " max_floors=" + HeadlessClimbRuntime.MaxFloors);
                 try { HeadlessClimbRuntime.ContextProvider = new Func<string>(LocalDuoHost.HeadlessContext); } catch { }
-                try { HeadlessClimbRuntime.InstallPatches(harmony); } catch { }
-                try { WorkerIsolation5_231.InstallPatches(harmony); } catch { }
+                if (harmony != null)
+                {
+                    try { HeadlessClimbRuntime.InstallPatches(harmony); } catch { }
+                    try { WorkerIsolation5_231.InstallPatches(harmony); } catch { }
+                }
             }
-            FloatingEndTurnOverlay.Initialize();
-            P2HandPreviewOverlay.Initialize();
-            if (!headlessBatch) AiTeammateUiToggleOverlay.Initialize();
+            try { FloatingEndTurnOverlay.Initialize(); }
+            catch (Exception exOverlay1) { BattleTraceRecorder.SafePrintErr("[AiTeammate] FloatingEndTurnOverlay.Initialize failed: " + exOverlay1.Message); }
+            try { P2HandPreviewOverlay.Initialize(); }
+            catch (Exception exOverlay2) { BattleTraceRecorder.SafePrintErr("[AiTeammate] P2HandPreviewOverlay.Initialize failed: " + exOverlay2.Message); }
+            if (!headlessBatch)
+            {
+                try { AiTeammateUiToggleOverlay.Initialize(); }
+                catch (Exception exOverlay3) { BattleTraceRecorder.SafePrintErr("[AiTeammate] AiTeammateUiToggleOverlay.Initialize failed: " + exOverlay3.Message); }
+            }
             SimWorkerServer.LogSink = GD.Print;
             SimWorkerServer.LogErrSink = GD.PrintErr;
             SimWorkerServer.StartIfConfigured();
@@ -1929,27 +1945,36 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
 
 
-            RunPatchGroup("wakuu-suppression", delegate { PatchWakuuRelicAndRuntime(harmony); });
+            if (harmony != null)
+            {
+                RunPatchGroup("wakuu-suppression", delegate { PatchWakuuRelicAndRuntime(harmony); });
 
-            RunPatchGroup("combat-solver-flow", delegate { PatchCombatSolverAndTurnFlow(harmony); });
+                RunPatchGroup("combat-solver-flow", delegate { PatchCombatSolverAndTurnFlow(harmony); });
 
-            RunPatchGroup("full-auto-guard", delegate { PatchFullAutoGuard(harmony); });
+                RunPatchGroup("full-auto-guard", delegate { PatchFullAutoGuard(harmony); });
 
-            RunPatchGroup("root-control-suppression", delegate { PatchRootControlSuppression(harmony); });
+                RunPatchGroup("root-control-suppression", delegate { PatchRootControlSuppression(harmony); });
 
-            RunPatchGroup("choice-suppression", delegate { PatchChoiceSuppression(harmony); });
+                RunPatchGroup("choice-suppression", delegate { PatchChoiceSuppression(harmony); });
 
-            RunPatchGroup("deployment-input-lock", delegate { PatchDeploymentInputLock(harmony); });
+                RunPatchGroup("deployment-input-lock", delegate { PatchDeploymentInputLock(harmony); });
 
-            RunPatchGroup("turn-coordinator", delegate { PatchTurnCoordinator(harmony); });
+                RunPatchGroup("turn-coordinator", delegate { PatchTurnCoordinator(harmony); });
 
-            RunPatchGroup("flow-coordinator", delegate { PatchFlowCoordinator(harmony); });
+                RunPatchGroup("flow-coordinator", delegate { PatchFlowCoordinator(harmony); });
 
-            RunPatchGroup("rest-site-options", delegate { RestSiteOptionPatches.Init(harmony); });
+                RunPatchGroup("rest-site-options", delegate { RestSiteOptionPatches.Init(harmony); });
 
-            RunPatchGroup("shop-flow", delegate { PatchShopFlow(harmony); });
+                RunPatchGroup("shop-flow", delegate { PatchShopFlow(harmony); });
 
-            RunPatchGroup("local-duo-host", delegate { LocalDuoHost.Init(harmony); });
+                RunPatchGroup("local-duo-host", delegate { LocalDuoHost.Init(harmony); });
+            }
+            else
+            {
+                FailedGroups.Add("harmony-ctor");
+                try { LocalDuoHost.Init(null); }
+                catch (Exception exLdh) { BattleTraceRecorder.SafePrintErr("[AiTeammate] LocalDuoHost.Init(null) failed: " + exLdh.Message); }
+            }
 
 
 

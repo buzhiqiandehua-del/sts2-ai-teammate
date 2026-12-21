@@ -217,6 +217,111 @@ namespace AiTeammate
     }
 
     /// <summary>
+    /// Hotfix v1.4.1 (Issue #5): Compatibility bridge for STS2-RitsuLib v0.6.24+ NetChecksums.
+    /// RitsuLib allocates per-peer connection generation tokens in a prefix on
+    /// NetHostGameService.OnPeerConnected(ulong). Virtual AI peers bypass OnPeerConnected
+    /// (to avoid HandshakeManager timeouts) and call HandshakeSucceeded directly, which left
+    /// RitsuLib with active generation=0 and caused ClientLobbyJoinRequestMessage to be dropped.
+    /// Strict C# 5 compatible; zero hard dependency on RitsuLib.
+    /// </summary>
+    public static class RitsuLibNetChecksumCompat
+    {
+        private const string HandshakeServiceTypeName = "STS2RitsuLib.Networking.Checksums.NetChecksumHandshakeService";
+        private const string OnHostPeerConnectedMethodName = "OnHostPeerConnected";
+
+        private static bool _lookupDone;
+        private static MethodInfo _cachedOnHostPeerConnected;
+        private static readonly object _lookupLock = new object();
+
+        public static bool NotifyHostVirtualPeerConnected(NetHostGameService hostService, ulong peerId)
+        {
+            if (hostService == null || peerId == 0UL) return false;
+            MethodInfo method = ResolveOnHostPeerConnectedMethod();
+            if (method == null) return false;
+            try
+            {
+                method.Invoke(null, new object[] { hostService, peerId });
+                BattleTraceRecorder.SafePrint(string.Format(
+                    "[AiTeammate][RitsuCompat] Allocated RitsuLib NetChecksum peer token for virtual peer={0}",
+                    peerId));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Exception inner = ex.InnerException != null ? ex.InnerException : ex;
+                BattleTraceRecorder.SafePrintErr(string.Format(
+                    "[AiTeammate][RitsuCompat] OnHostPeerConnected invoke failed peer={0}: {1}",
+                    peerId, inner.Message));
+                return false;
+            }
+        }
+
+        public static bool TryInvokeHostPeerConnectedOnType(Type handshakeServiceType, object hostService, ulong peerId)
+        {
+            if (handshakeServiceType == null || hostService == null || peerId == 0UL) return false;
+            MethodInfo method = FindOnHostPeerConnectedMethod(handshakeServiceType);
+            if (method == null) return false;
+            try
+            {
+                method.Invoke(null, new object[] { hostService, peerId });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Exception inner = ex.InnerException != null ? ex.InnerException : ex;
+                BattleTraceRecorder.SafePrintErr(string.Format(
+                    "[AiTeammate][RitsuCompat] TryInvokeHostPeerConnectedOnType error peer={0}: {1}",
+                    peerId, inner.Message));
+                return false;
+            }
+        }
+
+        private static MethodInfo ResolveOnHostPeerConnectedMethod()
+        {
+            if (_lookupDone) return _cachedOnHostPeerConnected;
+            lock (_lookupLock)
+            {
+                if (_lookupDone) return _cachedOnHostPeerConnected;
+                try
+                {
+                    Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                    for (int i = 0; i < assemblies.Length; i++)
+                    {
+                        Assembly asm = assemblies[i];
+                        if (asm == null) continue;
+                        Type t = null;
+                        try { t = asm.GetType(HandshakeServiceTypeName, false); } catch { t = null; }
+                        if (t != null)
+                        {
+                            MethodInfo m = FindOnHostPeerConnectedMethod(t);
+                            if (m != null)
+                            {
+                                _cachedOnHostPeerConnected = m;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                _lookupDone = true;
+                return _cachedOnHostPeerConnected;
+            }
+        }
+
+        private static MethodInfo FindOnHostPeerConnectedMethod(Type handshakeServiceType)
+        {
+            if (handshakeServiceType == null) return null;
+            MethodInfo m = handshakeServiceType.GetMethod(
+                OnHostPeerConnectedMethodName,
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new Type[] { typeof(NetHostGameService), typeof(ulong) },
+                null);
+            return m;
+        }
+    }
+
+    /// <summary>
     /// Clean-Room in-process NetHost built on sts2.dll AbstractTestNetHost / NetHost.
     /// Hosts P1 locally on HostNetId (default 1) and simulates 1..3 AI bots on BotNetIds (2..4)
     /// without touching Steam lobbies or ENet sockets.
@@ -245,6 +350,8 @@ namespace AiTeammate
         // ever used as a dedup key again.
         private readonly HashSet<string> _repliedReadyEnemyTurnKeys = new HashSet<string>();
         private readonly HashSet<string> _repliedActVoteKeys = new HashSet<string>();
+        private readonly HashSet<byte> _filteredUnknownFirstBytes = new HashSet<byte>();
+        private int _filteredUnknownPacketCount;
         private int _testReadySeq;
         private int _turnSeq;
         private RunLocation _lastEnemyTurnReadyLoc;
@@ -337,6 +444,7 @@ namespace AiTeammate
                     _peerIds.Add(botId);
                 }
                 LocalDuoHost.LogInfo(string.Format("[AiTeammate][LocalDuo] Bot peer handshake succeeded: HostNetId={0} BotNetId={1}", _hostNetId, botId));
+                RitsuLibNetChecksumCompat.NotifyHostVirtualPeerConnected(_service, botId);
                 _service.HandshakeSucceeded(botId, LocalDuoHost.GetSafeLocalVersion());
             }
         }
@@ -457,6 +565,8 @@ namespace AiTeammate
             _pendingCombatSyncRetries.Clear();
             _repliedReadyEnemyTurnKeys.Clear();
             _repliedActVoteKeys.Clear();
+            _filteredUnknownFirstBytes.Clear();
+            _filteredUnknownPacketCount = 0;
             _testReadySeq = 0;
             _turnSeq = 0;
             _hasLastEnemyTurnReadyLoc = false;
@@ -477,6 +587,16 @@ namespace AiTeammate
             return _cachedMessageBus;
         }
 
+        public static bool IsKnownVanillaPacketHeader(byte[] bytes, int length, out byte firstByte)
+        {
+            firstByte = 0;
+            if (bytes == null || length <= 0 || bytes.Length < length) return false;
+            firstByte = bytes[0];
+            if (length < 9) return false;
+            Type msgType = null;
+            return MessageTypes.TryGetMessageType((int)firstByte, out msgType) && msgType != null;
+        }
+
         private void HandleHostBytesToBot(ulong targetBotId, byte[] bytes, int length)
         {
             NetMessageBus bus = GetMessageBus();
@@ -484,6 +604,19 @@ namespace AiTeammate
 
             try
             {
+                byte firstByte;
+                if (!IsKnownVanillaPacketHeader(bytes, length, out firstByte))
+                {
+                    _filteredUnknownPacketCount++;
+                    if (_filteredUnknownFirstBytes.Add(firstByte) || length < 9)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][LocalDuo] Filtered non-vanilla/third-party host->bot packet: bot={0} firstByte={1} len={2} (further repeats suppressed)",
+                            targetBotId, firstByte, length));
+                    }
+                    return;
+                }
+
                 byte[] copy = new byte[length];
                 Buffer.BlockCopy(bytes, 0, copy, 0, length);
 
@@ -497,7 +630,7 @@ namespace AiTeammate
             }
             catch (Exception ex)
             {
-                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] HandleHostBytesToBot error: " + ex.Message);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] HandleHostBytesToBot error: " + ex.Message);
             }
         }
 
@@ -12138,10 +12271,34 @@ namespace AiTeammate
             }
         }
 
+        private static void TryInstallPatch(string tag, Action patchAction)
+        {
+            if (patchAction == null) return;
+            try
+            {
+                patchAction();
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] Patch failed (" + tag + "): " + ex.Message);
+            }
+        }
+
         public static void Init(Harmony harmony)
         {
             if (_hooksInstalled) return;
             _hooksInstalled = true;
+
+            if (harmony == null)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] Init called with null Harmony instance; attaching ticker only.");
+                try { EnsureTickerAttached(); }
+                catch (Exception exTicker)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] EnsureTickerAttached failed: " + exTicker.Message);
+                }
+                return;
+            }
 
             bool thirdPartyMultiControl = IsThirdPartyMultiControlLoaded();
             if (thirdPartyMultiControl)
@@ -12149,7 +12306,7 @@ namespace AiTeammate
                 BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Third-party LocalMultiControl detected; sleeping local multi-control submenu only (keeping real multiplayer lobby host bridge active).");
             }
 
-            try
+            TryInstallPatch("CharacterSelect.InitializeMultiplayerAsHost", delegate
             {
                 MethodInfo mCharInitHost = AccessTools.Method(
                     typeof(NCharacterSelectScreen),
@@ -12171,141 +12328,191 @@ namespace AiTeammate
                 {
                     harmony.Patch(mCharInitHost, null, new HarmonyMethod(typeof(LocalDuoHost), "CharacterSelectInitHostPostfix"));
                 }
+            });
 
-                if (thirdPartyMultiControl)
+            if (thirdPartyMultiControl)
+            {
+                try { EnsureTickerAttached(); }
+                catch (Exception exTicker)
                 {
-                    EnsureTickerAttached();
-                    HybridMultiplayerHostBridge.InstallPatches(harmony);
-                    BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Real multiplayer HybridMultiplayerHostBridge initialized alongside LocalMultiControl.");
-                    return;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] EnsureTickerAttached failed: " + exTicker.Message);
                 }
+                try { HybridMultiplayerHostBridge.InstallPatches(harmony); }
+                catch (Exception exHybrid)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] HybridMultiplayerHostBridge.InstallPatches failed: " + exHybrid.Message);
+                }
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Real multiplayer HybridMultiplayerHostBridge initialized alongside LocalMultiControl.");
+                return;
+            }
+
+            TryInstallPatch("NGame._Ready", delegate
+            {
                 MethodInfo mGameReady = AccessTools.Method(typeof(NGame), "_Ready");
                 if (mGameReady != null)
                 {
                     harmony.Patch(mGameReady, null, new HarmonyMethod(typeof(LocalDuoHost), "MainMenuOrGameReadyPostfix"));
                 }
+            });
 
+            TryInstallPatch("NMainMenu._Ready", delegate
+            {
                 MethodInfo mMainMenuReady = AccessTools.Method(typeof(NMainMenu), "_Ready");
                 if (mMainMenuReady != null)
                 {
                     harmony.Patch(mMainMenuReady, null, new HarmonyMethod(typeof(LocalDuoHost), "MainMenuOrGameReadyPostfix"));
                 }
+            });
 
+            TryInstallPatch("NMultiplayerSubmenu._Ready", delegate
+            {
                 MethodInfo mReady = AccessTools.Method(typeof(NMultiplayerSubmenu), "_Ready");
                 if (mReady != null)
                 {
                     harmony.Patch(mReady, null, new HarmonyMethod(typeof(LocalDuoHost), "MultiplayerSubmenuReadyPostfix"));
                 }
+            });
 
+            TryInstallPatch("NMultiplayerSubmenu.UpdateButtons", delegate
+            {
                 MethodInfo mUpdateBtns = AccessTools.Method(typeof(NMultiplayerSubmenu), "UpdateButtons");
                 if (mUpdateBtns != null)
                 {
                     harmony.Patch(mUpdateBtns, null, new HarmonyMethod(typeof(LocalDuoHost), "MultiplayerSubmenuUpdateButtonsPostfix"));
                 }
+            });
 
+            TryInstallPatch("NCharacterSelectScreen._Ready", delegate
+            {
                 MethodInfo mCharReady = AccessTools.Method(typeof(NCharacterSelectScreen), "_Ready");
                 if (mCharReady != null)
                 {
                     harmony.Patch(mCharReady, null, new HarmonyMethod(typeof(LocalDuoHost), "CharacterSelectReadyPostfix"));
                 }
+            });
 
+            TryInstallPatch("RewardsSetSynchronizer.BeginRewardsSet", delegate
+            {
                 MethodInfo mRewardsBegin = AccessTools.Method(typeof(RewardsSetSynchronizer), "BeginRewardsSet");
                 if (mRewardsBegin != null)
                 {
                     harmony.Patch(mRewardsBegin, null, new HarmonyMethod(typeof(LocalDuoHost), "BeginRewardsSetPostfix"));
                 }
+            });
 
+            TryInstallPatch("PlayerChoiceSynchronizer.WaitForRemoteChoice", delegate
+            {
                 MethodInfo mWaitRemote = AccessTools.Method(typeof(PlayerChoiceSynchronizer), "WaitForRemoteChoice");
                 if (mWaitRemote != null)
                 {
                     harmony.Patch(mWaitRemote, new HarmonyMethod(typeof(LocalDuoHost), "WaitForRemoteChoicePrefix"), null);
                 }
+            });
 
+            TryInstallPatch("EventSynchronizer.PlayerVotedForSharedOptionIndex", delegate
+            {
                 MethodInfo mSharedVote = AccessTools.Method(typeof(EventSynchronizer), "PlayerVotedForSharedOptionIndex");
                 if (mSharedVote != null)
                 {
                     harmony.Patch(mSharedVote, null, new HarmonyMethod(typeof(LocalDuoHost), "SharedEventVotedPostfix"));
                 }
+            });
 
-                // Directive #5.163: clamp again on the RECEIVING side. During a DenseVegetation page
-                // transition P1 can still be on a 2-option page while P2's active page exposes only
-                // option 0; the mirrored vote must never reach vanilla with index 1.
+            // Directive #5.163: clamp again on the RECEIVING side. During a DenseVegetation page
+            // transition P1 can still be on a 2-option page while P2's active page exposes only
+            // option 0; the mirrored vote must never reach vanilla with index 1.
+            TryInstallPatch("EventSynchronizer.HandleVotedForSharedEventOptionMessage", delegate
+            {
                 MethodInfo mHandleSharedVote = AccessTools.Method(typeof(EventSynchronizer), "HandleVotedForSharedEventOptionMessage");
                 if (mHandleSharedVote != null)
                 {
                     harmony.Patch(mHandleSharedVote, new HarmonyMethod(typeof(LocalDuoHost), "HandleVotedForSharedEventOptionPrefix"), null);
                 }
+            });
 
+            TryInstallPatch("EventSynchronizer.BeginEvent", delegate
+            {
                 MethodInfo mEventBegin = AccessTools.Method(typeof(EventSynchronizer), "BeginEvent");
                 if (mEventBegin != null)
                 {
                     harmony.Patch(mEventBegin, null, new HarmonyMethod(typeof(LocalDuoHost), "BeginEventPostfix"));
                 }
+            });
 
+            TryInstallPatch("RunManager.CleanUp", delegate
+            {
                 MethodInfo mCleanUp = AccessTools.Method(typeof(RunManager), "CleanUp", new Type[] { typeof(bool) });
                 if (mCleanUp != null)
                 {
                     harmony.Patch(mCleanUp, null, new HarmonyMethod(typeof(LocalDuoHost), "RunCleanUpPostfix"));
                 }
+            });
 
+            TryInstallPatch("CombatManager.SetReadyToBeginEnemyTurn", delegate
+            {
                 MethodInfo mReadyEnemyTurn = AccessTools.Method(typeof(CombatManager), "SetReadyToBeginEnemyTurn", new Type[] { typeof(Player), typeof(Func<Task>) });
                 if (mReadyEnemyTurn != null)
                 {
                     harmony.Patch(mReadyEnemyTurn, new HarmonyMethod(typeof(LocalDuoHost), "SetReadyToBeginEnemyTurnPrefix"), null);
                 }
+            });
 
+            TryInstallPatch("RunManager.CanonicalizeSave", delegate
+            {
                 MethodInfo mCanonicalize = AccessTools.Method(typeof(RunManager), "CanonicalizeSave", new Type[] { typeof(SerializableRun), typeof(ulong) });
                 if (mCanonicalize != null)
                 {
                     harmony.Patch(mCanonicalize, new HarmonyMethod(typeof(LocalDuoHost), "CanonicalizeSavePrefix"), null);
                 }
+            });
 
+            TryInstallPatch("NMultiplayerSubmenu.StartHost", delegate
+            {
                 MethodInfo mStartHost = AccessTools.Method(typeof(NMultiplayerSubmenu), "StartHost", new Type[] { typeof(SerializableRun) });
                 if (mStartHost != null)
                 {
                     harmony.Patch(mStartHost, new HarmonyMethod(typeof(LocalDuoHost), "MultiplayerSubmenuStartHostPrefix"), null);
                 }
+            });
 
-                try
+            TryInstallPatch("LocManager.SmartFormat", delegate
+            {
+                int sfPatched = 0;
+                MethodInfo mGetFormattedText = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Localization.LocString), "GetFormattedText");
+                if (mGetFormattedText != null)
                 {
-                    int sfPatched = 0;
-                    MethodInfo mGetFormattedText = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Localization.LocString), "GetFormattedText");
-                    if (mGetFormattedText != null)
+                    LocManagerSmartFormatThreadSafePatch.SetOriginalGetFormattedText(mGetFormattedText);
+                    harmony.Patch(
+                        mGetFormattedText,
+                        new HarmonyMethod(typeof(LocManagerSmartFormatThreadSafePatch), "PrefixGetFormattedText"));
+                    sfPatched++;
+                }
+                Type sfType = AccessTools.TypeByName("SmartFormat.SmartFormatter");
+                if (sfType != null)
+                {
+                    MethodInfo[] sfMethods = sfType.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                    for (int i = 0; i < sfMethods.Length; i++)
                     {
-                        LocManagerSmartFormatThreadSafePatch.SetOriginalGetFormattedText(mGetFormattedText);
-                        harmony.Patch(
-                            mGetFormattedText,
-                            new HarmonyMethod(typeof(LocManagerSmartFormatThreadSafePatch), "PrefixGetFormattedText"));
-                        sfPatched++;
-                    }
-                    Type sfType = AccessTools.TypeByName("SmartFormat.SmartFormatter");
-                    if (sfType != null)
-                    {
-                        MethodInfo[] sfMethods = sfType.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
-                        for (int i = 0; i < sfMethods.Length; i++)
+                        if (sfMethods[i].Name == "Format" && sfMethods[i].ReturnType == typeof(string))
                         {
-                            if (sfMethods[i].Name == "Format" && sfMethods[i].ReturnType == typeof(string))
+                            ParameterInfo[] ps = sfMethods[i].GetParameters();
+                            if (ps.Length == 2 && ps[0].ParameterType == typeof(string))
                             {
-                                ParameterInfo[] ps = sfMethods[i].GetParameters();
-                                if (ps.Length == 2 && ps[0].ParameterType == typeof(string))
-                                {
-                                    LocManagerSmartFormatThreadSafePatch.SetOriginalSmartFormatterFormat(sfMethods[i]);
-                                    harmony.Patch(
-                                        sfMethods[i],
-                                        new HarmonyMethod(typeof(LocManagerSmartFormatThreadSafePatch), "PrefixSmartFormatterFormat"));
-                                    sfPatched++;
-                                    break;
-                                }
+                                LocManagerSmartFormatThreadSafePatch.SetOriginalSmartFormatterFormat(sfMethods[i]);
+                                harmony.Patch(
+                                    sfMethods[i],
+                                    new HarmonyMethod(typeof(LocManagerSmartFormatThreadSafePatch), "PrefixSmartFormatterFormat"));
+                                sfPatched++;
+                                break;
                             }
                         }
                     }
-                    GD.Print("[AiTeammate][LocalDuo] Hooked LocManager.SmartFormat thread-safety lock (" + sfPatched + " target(s)).");
                 }
-                catch (Exception exSf)
-                {
-                    GD.PrintErr("[AiTeammate][LocalDuo] LocManager.SmartFormat patch warning: " + exSf.Message);
-                }
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Hooked LocManager.SmartFormat thread-safety lock (" + sfPatched + " target(s)).");
+            });
 
+            TryInstallPatch("PeerInputSynchronizer.SyncLocalMousePos", delegate
+            {
                 Type peerSyncType = typeof(MegaCrit.Sts2.Core.Multiplayer.Game.PeerInput.PeerInputSynchronizer);
                 MethodInfo mSyncMouse = AccessTools.Method(peerSyncType, "SyncLocalMousePos");
                 if (mSyncMouse != null)
@@ -12315,15 +12522,19 @@ namespace AiTeammate
                         null, null,
                         new HarmonyMethod(typeof(LocalDuoHost), "SyncLocalMousePosFinalizer"));
                 }
+            });
 
-                EnsureTickerAttached();
-                HybridMultiplayerHostBridge.InstallPatches(harmony);
-                GD.Print("[AiTeammate][LocalDuo] Clean-Room LocalDuoHost Phase 1 initialized.");
-            }
-            catch (Exception ex)
+            try { EnsureTickerAttached(); }
+            catch (Exception exTicker)
             {
-                GD.PrintErr("[AiTeammate][LocalDuo] Init exception: " + ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] EnsureTickerAttached failed: " + exTicker.Message);
             }
+            try { HybridMultiplayerHostBridge.InstallPatches(harmony); }
+            catch (Exception exHybrid)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] HybridMultiplayerHostBridge.InstallPatches failed: " + exHybrid.Message);
+            }
+            BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Clean-Room LocalDuoHost Phase 1 initialized.");
         }
 
         public static void MainMenuOrGameReadyPostfix()
