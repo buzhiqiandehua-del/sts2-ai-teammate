@@ -1,4 +1,4 @@
-# AiTeammate v1.3.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.4.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,24 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v1.4.0 更新说明
+
+本次更新已完成 **`Lockbox60` 盲测过线验证**，重点带来 4P 宏观互补与续航大修、Act 2 多人机制与稳定性修复、联机建房按钮加固，三份线上冻结权重保持 100% 比特一致（1P 单人模式 100% 零侵入）：
+
+1. **4P 宏观互补与续航大修**
+   - 放宽多人火堆过激回血拦截，提升全队高强度推进下的续航稳定性。
+   - 引入全队构筑画像（`TeamMacroProfile`）：按全队 AoE / 易伤 / 虚弱 / 群盾覆写边际互补估值，并在火堆打铁时优先升级关键协同牌。
+   - 按职业 Logit 量级自适应标准化补正 4P 核心盲区牌；高金币商店新增防无脑空手离开兜底，仅对多人 AI 生效，**1P 单人模式 100% 零侵入**。
+
+2. **Act 2 多人机制与稳定性修复**
+   - 根治 `THE_INSATIABLE` 流沙模拟漏传、`DECIMILLIPEDE` 孤立单杀触发复活死循环、`CRUSHER+ROCKET` 误判暴怒与 `KNOWLEDGE_DEMON` 诅咒误选。
+   - 修复 P1 选牌跳过双计及奖励/变形界面死锁，并补齐看门狗心跳保护。
+
+3. **联机建房按钮加固**
+   - 解除 `LocalMultiControl` 对真实联机大厅「+ 添加 AI 队友」面板的误杀，补齐诊断日志、高 `ZIndex` 防遮挡与安全区适配。
+
+> ⚠️ **手机端安装醒目提醒**：安卓启动器导入 Mod 为**整目录替换**，**手机端更新必须直接安装 `AiTeammate-v1.4.0-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**（否则会丢失 ONNX 权重与 ORT 运行库）。
 
 ## v1.3.0 更新说明
 
@@ -225,10 +243,11 @@
 
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
-2. **首次安装（推荐 Full 完整包）**：
-   - 下载 Release 中的 `AiTeammate-v1.3.0-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
-3. **老用户覆盖升级（CoreOnly 轻量包）**：
-   - 已安装过 `v1.1.x` / `v1.2.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.3.0-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
+2. **首次安装 / 手机端更新（推荐 Full 完整包）**：
+   - 下载 Release 中的 `AiTeammate-v1.4.0-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.4.0-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
+3. **PC 老用户覆盖升级（CoreOnly 轻量包）**：
+   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.4.0-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -239,6 +258,19 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.4.0 (4P Macro Coop & Sustain Overhaul, Act 2 Tactics & Deadlock Fixes, Multiplayer Host Button Hardening)
+Verified with the **`Lockbox60` blind benchmark** and 100% bit-identical frozen weights (zero impact on vanilla 1P solo mode):
+1. **4P Macro Cooperation & Sustain Overhaul**:
+   - Relaxed overly aggressive campfire anti-heal guards in 4P runs to preserve team sustain.
+   - Added `TeamMacroProfile` tracking team-wide AoE, Vulnerable, Weak, and team-block coverage for marginal complementary drafting and upgrade-priority smithing.
+   - Added per-character logit-scale normalized bias for 4P blind-spot cards and high-gold merchant anti-empty-leave protection (**100% zero intrusion in 1P solo**).
+2. **Act 2 Multiplayer Mechanics & Stability Fixes**:
+   - Fixed missing sandpit simulation state for `THE_INSATIABLE`, isolated lethal/revive loops on `DECIMILLIPEDE`, `CRUSHER+ROCKET` Enrage misdetection, and `KNOWLEDGE_DEMON` curse mis-selection.
+   - Fixed P1 card-select skip double-counting, reward/transform UI deadlocks, and added watchdog heartbeats.
+3. **Multiplayer Lobby Host Button Hardening**:
+   - Stopped `LocalMultiControl` from suppressing the real multiplayer "+ Add AI Teammate" panel, adding diagnostic logs, high `ZIndex` layering, and safe-area positioning.
+- **Android / Mobile Install Reminder**: Android mod launchers perform **full directory replacement** on import. **Mobile users MUST install `AiTeammate-v1.4.0-Full.zip` directly and must NOT overwrite with `CoreOnly.zip`.**
 
 ### What's New in v1.3.0 (Route 2 Boss/Elite/Fool Semantics, Mod Event Safe Fallback & Penalty Scorer, SimOverlay Perf)
 1. **Third-Party Mod Penalty Avoidance & Unknown Event Safe Fallback**:
@@ -361,8 +393,8 @@
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Fresh Install (Full Pack)**: Extract `AiTeammate-v1.2.5-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries).
-3. **In-Place Upgrade (CoreOnly Pack)**: Existing users can extract `AiTeammate-v1.2.5-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
+2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.4.0-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
+3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.4.0-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
 
 ## License
 - **AiTeammate**: [MIT License](LICENSE)

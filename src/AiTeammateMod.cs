@@ -1848,7 +1848,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.3.0 — 2026-12-17 Route 2 Boss/Elite/Fool Semantics, Mod Event Safe Fallback & Penalty Scorer, SimOverlay Perf");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.4.0 — 2026-12-21 4P Macro Coop & Sustain, Act 2 Tactics & Deadlock Fixes, Multiplayer Host Button Hardening");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 

@@ -16761,21 +16761,28 @@ namespace AiTeammate
 
                 if (actor != null)
                 {
-                    try
+                    if (object.ReferenceEquals(c, actor))
                     {
-                        PropertyInfo pTgt = pw.GetType().GetProperty("Target", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                        object tgtObj = pTgt != null ? pTgt.GetValue(pw, null) : null;
-                        if (tgtObj == null)
-                        {
-                            FieldInfo fTgt = pw.GetType().GetField("_target", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                            if (fTgt != null) tgtObj = fTgt.GetValue(pw);
-                        }
-                        if (object.ReferenceEquals(tgtObj, actor))
-                        {
-                            if (actorSpecific == 0 || amt < actorSpecific) actorSpecific = amt;
-                        }
+                        if (actorSpecific == 0 || amt < actorSpecific) actorSpecific = amt;
                     }
-                    catch { }
+                    else
+                    {
+                        try
+                        {
+                            PropertyInfo pTgt = pw.GetType().GetProperty("Target", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                            object tgtObj = pTgt != null ? pTgt.GetValue(pw, null) : null;
+                            if (tgtObj == null)
+                            {
+                                FieldInfo fTgt = pw.GetType().GetField("_target", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (fTgt != null) tgtObj = fTgt.GetValue(pw);
+                            }
+                            if (object.ReferenceEquals(tgtObj, actor))
+                            {
+                                if (actorSpecific == 0 || amt < actorSpecific) actorSpecific = amt;
+                            }
+                        }
+                        catch { }
+                    }
                 }
                 if (minPositive == 0 || amt < minPositive) minPositive = amt;
             }
@@ -16792,6 +16799,10 @@ namespace AiTeammate
                 {
                     ScanSandpitPowersOnCreature(cs.Enemies[i], actor, ref actorSpecific, ref minPositive);
                 }
+            }
+            if (actorSpecific <= 0 && actor != null)
+            {
+                ScanSandpitPowersOnCreature(actor, actor, ref actorSpecific, ref minPositive);
             }
             if (actorSpecific <= 0 && minPositive <= 0 && cs.Players != null)
             {
@@ -16857,7 +16868,7 @@ namespace AiTeammate
 
             if (idU.Contains("DISINTEGRATION"))
             {
-                return (hpRatio < 0.45 || curHp <= 25) ? -55.0 : (hpRatio >= 0.70 ? -15.0 : -26.0);
+                return -95.0;
             }
             if (idU.Contains("MIND_ROT"))
             {
@@ -16945,7 +16956,7 @@ namespace AiTeammate
             if (idUpper.Contains("DISINTEGRATION") || idUpper.Contains("MIND_ROT") || idUpper.Contains("SLOTH") || idUpper.Contains("WASTE_AWAY") || idUpper.Contains("AMNESIA"))
             {
                 double kd5201 = Act2BossTactics5_200.ScoreKnowledgeDemonCurseChoice(cs, actor, card);
-                if (kd5201 > 0.0) return kd5201;
+                if (Math.Abs(kd5201) > 1e-6) return kd5201;
                 return ScoreKnowledgeCurseChoice(actor, card);
             }
             double rlBias = GetCombatPickBonus(cardId, pNorm, remEnergy);
@@ -20410,6 +20421,20 @@ namespace AiTeammate
                 }
             }
             catch { }
+
+            if (runState != null && runState.Players != null && runState.Players.Count >= 2)
+            {
+                int coopOwned;
+                double coopLogitBonus = AiTeammate.AlphaDefect.AlphaDefectMacroEngine.ComputeCoopDraftLogitBonus(actor, runState, card, out coopOwned);
+                AiTeammate.AlphaDefect.AlphaDefectMacroEngine.TeamMacroProfile tProf = AiTeammate.AlphaDefect.AlphaDefectMacroEngine.BuildTeamMacroProfile(runState);
+                double profBonus = AiTeammate.AlphaDefect.AlphaDefectMacroEngine.ComputeTeamProfileDraftBonus(tProf, runState, card, 1.0);
+                double totalBonus = coopLogitBonus + profBonus;
+                if (totalBonus > 0.0)
+                {
+                    score += totalBonus * 10.0;
+                    LastFinalCardScore = score;
+                }
+            }
 
             return score;
         }

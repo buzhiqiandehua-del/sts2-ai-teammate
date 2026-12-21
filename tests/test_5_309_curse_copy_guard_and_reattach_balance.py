@@ -60,6 +60,9 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Monsters;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
+using MegaCrit.Sts2.Core.Runs;
 
 public static class Test5309Runner
 {
@@ -311,6 +314,85 @@ public static class Test5309Runner
             Check(slyPick != null && slyPick != segA && slyPick.CurrentHp == 120,
                 "Fix B4: PickBestSlyAttackTarget picks 120 HP segment instead of 55 HP segment when >=2 ReattachPower alive");
         }
+
+        // Sprint 2.5 regression: actorFacingFatal == true && highHpSurvivors == true must NOT discount isolated kill penalty
+        Creature fatalActorCr = Uninit<Creature>();
+        SetFieldOrProp(fatalActorCr, "Side", CombatSide.Player);
+        SetFieldOrProp(fatalActorCr, "_currentHp", 10);
+        SetFieldOrProp(fatalActorCr, "_maxHp", 80);
+        SetFieldOrProp(fatalActorCr, "_block", 0);
+        SetFieldOrProp(fatalActorCr, "_powers", new List<PowerModel>());
+        Player fatalActor = Uninit<Player>();
+        SetFieldOrProp(fatalActor, "Creature", fatalActorCr);
+        SetFieldOrProp(fatalActor, "NetId", (ulong)1);
+
+        Creature fSegA = MakeDecimillipedeSegment("DECIMILLIPEDE_SEGMENT_FRONT", 55, 60);
+        Creature fSegB = MakeDecimillipedeSegment("DECIMILLIPEDE_SEGMENT_MIDDLE", 120, 60);
+        Creature fSegC = MakeDecimillipedeSegment("DECIMILLIPEDE_SEGMENT_BACK", 120, 60);
+        var fatalAi = new SingleAttackIntent(25);
+        var fatalMv = new MoveState("TEST_FATAL", null, new AbstractIntent[] { fatalAi });
+        SetFieldOrProp(fSegB.Monster, "NextMove", fatalMv);
+        SetFieldOrProp(fSegB.Monster, "_creature", fSegB);
+        List<Creature> fEnemies = new List<Creature>();
+        fEnemies.Add(fSegA);
+        fEnemies.Add(fSegB);
+        fEnemies.Add(fSegC);
+        CombatState fCs = MakeCombatState(fEnemies);
+        List<Creature> fAllies = new List<Creature>();
+        fAllies.Add(fatalActorCr);
+        RunState fRs = Uninit<RunState>();
+        List<Player> fPlayers = new List<Player>();
+        fPlayers.Add(fatalActor);
+        SetFieldOrProp(fRs, "_players", fPlayers);
+        SetFieldOrProp(fRs, "<Modifiers>k__BackingField", new List<ModifierModel>());
+        SetFieldOrProp(fRs, "<BadgeModels>k__BackingField", new List<BadgeModel>());
+        SetFieldOrProp(fRs, "<RunModels>k__BackingField", new List<RunModel>());
+        SetFieldOrProp(fRs, "_allCards", new List<CardModel>());
+        SetFieldOrProp(fatalActor, "_runState", fRs);
+
+        SetFieldOrProp(fCs, "_allies", fAllies);
+        SetFieldOrProp(fCs, "<RunState>k__BackingField", fRs);
+        SetFieldOrProp(fCs, "<Modifiers>k__BackingField", new List<ModifierModel>());
+        SetFieldOrProp(fCs, "<BadgeModels>k__BackingField", new List<BadgeModel>());
+        SetFieldOrProp(fCs, "<RunModels>k__BackingField", new List<RunModel>());
+        SetFieldOrProp(fCs, "_allCards", new List<CardModel>());
+        SetFieldOrProp(fSegA, "<CombatState>k__BackingField", fCs);
+        SetFieldOrProp(fSegB, "<CombatState>k__BackingField", fCs);
+        SetFieldOrProp(fSegC, "<CombatState>k__BackingField", fCs);
+        SetFieldOrProp(fatalActorCr, "<CombatState>k__BackingField", fCs);
+
+        LearnedValueStore.SimCombatOverlay simKillFatal = new LearnedValueStore.SimCombatOverlay();
+        simKillFatal.SimExtraDamage[fSegA] = 60;
+        double incFatal = LearnedValueStore.EstimateUnblockedIncoming(fCs, fatalActor);
+        double scoreKillFatal = Act2BossTactics5_200.EvaluateLiveTerminalAdjustment(fCs, fatalActor, 55.0, 1, false, simKillFatal);
+        Console.WriteLine("[INFO] Sprint2.5 fatal regression: inc=" + incFatal.ToString("F1") + " actorHp=10 scoreKillFatal=" + scoreKillFatal.ToString("F2"));
+        Check(incFatal >= 10.0 && scoreKillFatal <= -250.0,
+            "Sprint 2.5: actorFacingFatal=true && highHpSurvivors=true keeps full isolated kill penalty (inc=" + incFatal.ToString("F1") + ", adj=" + scoreKillFatal.ToString("F2") + ")");
+
+        // Sprint 2.5: P1 ScoreCardPlayAdjustment hard block on killing non-last segment when others > 35% MaxHP
+        Creature p1SegA = MakeDecimillipedeSegment("DECIMILLIPEDE_SEGMENT_FRONT", 5, 60);
+        List<Creature> p1Enemies = new List<Creature>();
+        p1Enemies.Add(p1SegA);
+        p1Enemies.Add(fSegB);
+        p1Enemies.Add(fSegC);
+        CombatState p1Cs = MakeCombatState(p1Enemies);
+        SetFieldOrProp(p1Cs, "_allies", fAllies);
+        SetFieldOrProp(p1Cs, "<RunState>k__BackingField", fRs);
+        SetFieldOrProp(p1Cs, "<Modifiers>k__BackingField", new List<ModifierModel>());
+        SetFieldOrProp(p1Cs, "<BadgeModels>k__BackingField", new List<BadgeModel>());
+        SetFieldOrProp(p1Cs, "<RunModels>k__BackingField", new List<RunModel>());
+        SetFieldOrProp(p1Cs, "_allCards", new List<CardModel>());
+        CardModel strikeP1 = new StrikeIronclad();
+        SetFieldOrProp(strikeP1, "IsMutable", true);
+        SetFieldOrProp(strikeP1, "Type", CardType.Attack);
+        ModelId sidP1 = Uninit<ModelId>();
+        SetFieldOrProp(sidP1, "Entry", "STRIKE_IRONCLAD");
+        SetFieldOrProp(sidP1, "Category", "CARD");
+        SetFieldOrProp(strikeP1, "Id", sidP1);
+        double p1CardAdj = Act2BossTactics5_200.ScoreCardPlayAdjustment(p1Cs, fatalActor, strikeP1, p1SegA);
+        Console.WriteLine("[INFO] Sprint2.5 P1 single-card guard: p1CardAdj=" + p1CardAdj.ToString("F2"));
+        Check(p1CardAdj <= -200.0,
+            "Sprint 2.5: P1 ScoreCardPlayAdjustment blocks isolated kill when other segments >35% HP (adj=" + p1CardAdj.ToString("F2") + ")");
 
         Console.WriteLine("[C# SUMMARY] pass=" + _pass + " fail=" + _fail);
         return _fail == 0 ? 0 : 1;
