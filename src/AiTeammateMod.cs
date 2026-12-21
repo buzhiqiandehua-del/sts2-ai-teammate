@@ -4080,7 +4080,13 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         TransformFindOnTableMethod = AccessTools.Method(typeof(NCard), "FindOnTable", new Type[] { typeof(CardModel), typeof(PileType?) });
                     }
                     bool nodeMissing;
-                    if (TransformFindOnTableMethod == null)
+                    if (card.Pile != null && card.Pile.Type == PileType.Deck)
+                    {
+                        // Deck transforms (e.g. DARV + PANDORAS_BOX) have no hand node; CardCmd.Transform
+                        // safely skips VFX and awaits Task.WhenAll on the remote branch.
+                        nodeMissing = true;
+                    }
+                    else if (TransformFindOnTableMethod == null)
                     {
                         nodeMissing = true;
                     }

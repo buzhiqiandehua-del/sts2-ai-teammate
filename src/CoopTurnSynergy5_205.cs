@@ -207,9 +207,9 @@ namespace AiTeammate
                     double d = 0.0;
                     try
                     {
-                        if (c.DynamicVars != null && c.DynamicVars.Damage != null)
+                        if (c.DynamicVars != null && c.DynamicVars.ContainsKey("Damage") && c.DynamicVars["Damage"] != null)
                         {
-                            double perHit = Math.Max(0.0, (double)c.DynamicVars.Damage.BaseValue + str);
+                            double perHit = Math.Max(0.0, (double)c.DynamicVars["Damage"].BaseValue + str);
                             int hits = ReadCardHitMultiplierSafe(c);
                             d = perHit * hits;
                         }
@@ -371,16 +371,32 @@ namespace AiTeammate
             return CardAppliesVulnerableIdPure(card.Id != null ? card.Id.Entry : null);
         }
 
-        private static bool CardAppliesWeak(CardModel card)
+        public static bool CardAppliesWeak(CardModel card)
         {
             if (card == null) return false;
             try
             {
-                if (card.DynamicVars != null && card.DynamicVars.Weak != null && card.DynamicVars.Weak.BaseValue > 0)
-                    return true;
+                if (card.DynamicVars != null)
+                {
+                    if (card.DynamicVars.ContainsKey("Weak") && card.DynamicVars["Weak"] != null && card.DynamicVars["Weak"].BaseValue > 0)
+                        return true;
+                    if (card.DynamicVars.ContainsKey("WeakPower") && card.DynamicVars["WeakPower"] != null && card.DynamicVars["WeakPower"].BaseValue > 0)
+                        return true;
+                    foreach (var dvKey in card.DynamicVars.Keys)
+                    {
+                        if (dvKey != null && dvKey.IndexOf("WeakPower", StringComparison.OrdinalIgnoreCase) >= 0
+                            && card.DynamicVars[dvKey] != null && card.DynamicVars[dvKey].BaseValue > 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
             }
-            catch { }
-            string u = card.Id != null ? card.Id.Entry.ToUpperInvariant() : "";
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coop] CardAppliesWeak probe failed: " + ex.Message);
+            }
+            string u = (card.Id != null && card.Id.Entry != null) ? card.Id.Entry.ToUpperInvariant() : "";
             return u.IndexOf("NEUTRALIZE", StringComparison.Ordinal) >= 0
                 || u.IndexOf("SUCKER_PUNCH", StringComparison.Ordinal) >= 0
                 || u.IndexOf("CLOTHESLINE", StringComparison.Ordinal) >= 0
@@ -479,8 +495,8 @@ namespace AiTeammate
                     double estDmg = 0.0;
                     try
                     {
-                        if (card.DynamicVars != null && card.DynamicVars.Damage != null)
-                            estDmg = (double)card.DynamicVars.Damage.BaseValue;
+                        if (card.DynamicVars != null && card.DynamicVars.ContainsKey("Damage") && card.DynamicVars["Damage"] != null)
+                            estDmg = (double)card.DynamicVars["Damage"].BaseValue;
                     }
                     catch (Exception ex)
                     {

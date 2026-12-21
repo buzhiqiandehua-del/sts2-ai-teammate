@@ -288,25 +288,9 @@ namespace AiTeammate
             return CoopTurnSynergy5_205.CardAppliesVulnerable(card);
         }
 
-        private static bool CardAppliesWeak(CardModel card)
+        public static bool CardAppliesWeak(CardModel card)
         {
-            if (card == null) return false;
-            try
-            {
-                if (card.DynamicVars != null && card.DynamicVars.Weak != null && card.DynamicVars.Weak.BaseValue > 0)
-                    return true;
-            }
-            catch (Exception ex)
-            {
-                BattleTraceRecorder.SafePrintErr("[AiTeammate][Blackboard] CardAppliesWeak probe failed: " + ex.Message);
-            }
-            string u = (card.Id != null && card.Id.Entry != null) ? card.Id.Entry.ToUpperInvariant() : "";
-            return u.IndexOf("NEUTRALIZE", StringComparison.Ordinal) >= 0
-                || u.IndexOf("SUCKER_PUNCH", StringComparison.Ordinal) >= 0
-                || u.IndexOf("CLOTHESLINE", StringComparison.Ordinal) >= 0
-                || u.IndexOf("UPPERCUT", StringComparison.Ordinal) >= 0
-                || u.IndexOf("GO_FOR_THE_EYES", StringComparison.Ordinal) >= 0
-                || u.IndexOf("LEG_SWEEP", StringComparison.Ordinal) >= 0;
+            return CoopTurnSynergy5_205.CardAppliesWeak(card);
         }
 
         public static void NotifyActionDispatched(CombatState cs, ulong actorNetId, CardModel card, Creature target)
@@ -522,6 +506,22 @@ namespace AiTeammate
             return GetExpectedTeammateBlockForActorPure(selfNetId);
         }
 
+        public static double GetTeammatePlannedDamageForEnemyPure(ulong selfNetId, string enemyKey)
+        {
+            if (string.IsNullOrEmpty(enemyKey)) return 0.0;
+            double total = 0.0;
+            foreach (KeyValuePair<ulong, ActorIntentEntry> kv in _entries)
+            {
+                if (kv.Key == selfNetId || kv.Value == null || kv.Value.HasEndedTurn) continue;
+                double dmg;
+                if (kv.Value.ExpectedDamageByEnemyKey.TryGetValue(enemyKey, out dmg) && dmg > 0.0)
+                {
+                    total += dmg;
+                }
+            }
+            return total;
+        }
+
         public static double ScoreCardPlayAdjustment(
             CombatState cs,
             Player actor,
@@ -554,8 +554,8 @@ namespace AiTeammate
                         double estDmg = 0.0;
                         try
                         {
-                            if (card.DynamicVars != null && card.DynamicVars.Damage != null)
-                                estDmg = Math.Max(0.0, (double)card.DynamicVars.Damage.BaseValue);
+                            if (card.DynamicVars != null && card.DynamicVars.ContainsKey("Damage") && card.DynamicVars["Damage"] != null)
+                                estDmg = Math.Max(0.0, (double)card.DynamicVars["Damage"].BaseValue);
                         }
                         catch (Exception exDmg)
                         {

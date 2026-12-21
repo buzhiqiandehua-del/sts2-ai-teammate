@@ -124,6 +124,8 @@ namespace AiTeammate
 
 		private const double P2EventSubChoiceTimeoutSeconds = 15.0;
 
+		private const double P2EventEmptyOptionsTimeoutSeconds = 5.0;
+
 		private const double P1CardSelectionPendingSeconds = 12.0;
 
 		private static bool _rawAutoRouteFollowEnabled = true;
@@ -11465,12 +11467,19 @@ namespace AiTeammate
 				}
 				if (eventOptions == null || eventOptions.Count == 0)
 				{
+					// v1.5.0-S3: Do not race against Act 2+ NAncientEventLayout dialogue advancing (0.5~1.5s);
+					// hold/reset empty-options timer while ancient cutscene is actively playing.
+					if (LocalDuoHost.IsAncientDialogueActivelyPlaying(2.5))
+					{
+						P2EventEmptySince = DateTime.MinValue;
+						return true;
+					}
 					if (P2EventEmptySince == DateTime.MinValue)
 					{
 						P2EventEmptySince = DateTime.UtcNow;
 					}
 					double totalSeconds = (DateTime.UtcNow - P2EventEmptySince).TotalSeconds;
-					if (totalSeconds > 2.0)
+					if (totalSeconds >= P2EventEmptyOptionsTimeoutSeconds)
 					{
 						AbortP2Event(p2, "empty-options-timeout");
 						return true;

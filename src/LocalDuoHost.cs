@@ -1732,7 +1732,8 @@ namespace AiTeammate
                 string screen = "none";
                 try
                 {
-                    if (MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance != null) screen = "NMapScreen";
+                    var mapScrCtx = MegaCrit.Sts2.Core.Nodes.Screens.Map.NMapScreen.Instance;
+                    if (mapScrCtx != null && GodotObject.IsInstanceValid(mapScrCtx) && mapScrCtx.IsOpen) screen = "NMapScreen";
                     else if (CombatManager.Instance != null && CombatManager.Instance.IsInProgress) screen = "combat";
                 }
                 catch { }
@@ -8038,10 +8039,41 @@ namespace AiTeammate
         }
 
         private static double _postAct3ActionAt = 0.0;
+        private static double _autoClimbBlockSince = -1.0;
+        private static double _autoClimbLastBlockLogAt = -999.0;
+        private static double _lastP2EventTickAt = -999.0;
+        private static long _lastAncientDialogueActiveTicks = 0L;
+
+        public static bool IsAncientDialogueActivelyPlaying(double maxAgeSec)
+        {
+            long last = _lastAncientDialogueActiveTicks;
+            if (last <= 0L) return false;
+            double age = (DateTime.UtcNow.Ticks - last) / (double)TimeSpan.TicksPerSecond;
+            return age >= 0.0 && age <= maxAgeSec;
+        }
+
+        public static bool ShouldAutoAdvanceAncientDialoguePure(
+            int currentActIndex,
+            int totalFloor,
+            bool isTheArchitect,
+            bool isObserverOnly,
+            int partySize,
+            bool isAutoClimbOrHeadless,
+            bool optionsEmptyOrNotOnLastLine,
+            bool isFinished)
+        {
+            if (isObserverOnly || partySize < 2 || !isAutoClimbOrHeadless || isFinished) return false;
+            if (!optionsEmptyOrNotOnLastLine) return false;
+            if (isTheArchitect) return true;
+            // Strictly protect Act 1 Floor 0 Neow (and Act 1 ancients in general).
+            if (currentActIndex < 1) return false;
+            return true;
+        }
 
         /// <summary>
-        /// #5.259: Auto-advance post-Act-3 Architect dialogue, ending/credits screens, and terminal victory proceed
-        /// so headless runs never stall 90s after killing the 2nd Act 3 Boss.
+        /// #5.259 / v1.5.0-S3: Auto-advance Act 2+ Ancient dialogue (OROBAS / TEZCATARA / DARV / PAEL etc.)
+        /// and post-Act-3 Architect / credits screens so headless/auto-climb runs never stall on
+        /// ancient_dialogue_line.tscn. Strictly gated away from 1P, ObserverMode, and Act 1 Floor 0 Neow.
         /// </summary>
         private static bool HandlePostAct3VictoryAndCredits(double now)
         {
@@ -8054,7 +8086,7 @@ namespace AiTeammate
                 {
                     if (now < _postAct3ActionAt) return true;
                     _postAct3ActionAt = now + ActionDelay(0.6);
-                    try { HeadlessClimbRuntime.NotifyProgress("credits"); } catch { }
+                    try { HeadlessClimbRuntime.NotifyProgress("credits"); } catch (Exception exPrg) { BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] NotifyProgress(credits) failed: " + exPrg.Message); }
                     MethodInfo mClose = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Screens.Credits.NCreditsScreen), "CloseScreenDebug", Type.EmptyTypes)
                         ?? AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Screens.Credits.NCreditsScreen), "FadeAndExitScreen", Type.EmptyTypes);
                     if (mClose != null)
@@ -8065,10 +8097,15 @@ namespace AiTeammate
                     }
                 }
 
-                // 2. Advance NAncientEventLayout dialogue (used by TheArchitect after Act 3 Double-Boss)
+                // 2. Advance NAncientEventLayout dialogue (Act 2+ Ancients & TheArchitect)
+                if (ObserverMode.IsObserverOnlyActive()) return false;
                 var ancientLayout = FindLiveNodeByType<MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout>();
                 if (ancientLayout != null && GodotObject.IsInstanceValid(ancientLayout) && ancientLayout.Visible)
                 {
+                    RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                    int partySize = (rs != null && rs.Players != null) ? rs.Players.Count : 0;
+                    if (partySize < 2) return false;
+
                     FieldInfo fHitbox = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout), "_dialogueHitbox");
                     object hitbox = fHitbox != null ? fHitbox.GetValue(ancientLayout) : null;
                     var hitboxCtrl = hitbox as Godot.Control;
@@ -8077,64 +8114,90 @@ namespace AiTeammate
                     FieldInfo fEv = AccessTools.Field(typeof(MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout), "_ancientEvent");
                     object ancientEv = fEv != null ? fEv.GetValue(ancientLayout) : null;
 
-                    // Directive #5.264 Task 5: Guard against clicking Act 1 Floor 0 Neow ancient dialogue.
-                    // Only allow advancing NAncientEventLayout in Act 3+ (CurrentActIndex >= 2) or TheArchitect.
-                    RunState rs = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
-                    bool isAct3OrArchitect = (rs != null && rs.CurrentActIndex >= 2);
-                    if (!isAct3OrArchitect && ancientEv != null)
+                    bool isTheArchitect = false;
+                    bool isFinished = false;
+                    int optionsCount = 0;
+                    if (ancientEv != null)
                     {
                         string evTypeName = ancientEv.GetType().Name;
                         if (evTypeName.IndexOf("TheArchitect", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            isAct3OrArchitect = true;
+                            isTheArchitect = true;
                         }
-                        else
+                        try
                         {
-                            try
+                            PropertyInfo pId = ancientEv.GetType().GetProperty("Id");
+                            object evId = pId != null ? pId.GetValue(ancientEv, null) : null;
+                            string evIdStr = evId != null ? evId.ToString() : "";
+                            if (evIdStr.IndexOf("THE_ARCHITECT", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
-                                PropertyInfo pId = ancientEv.GetType().GetProperty("Id");
-                                object evId = pId != null ? pId.GetValue(ancientEv, null) : null;
-                                string evIdStr = evId != null ? evId.ToString() : "";
-                                if (evIdStr.IndexOf("THE_ARCHITECT", StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    isAct3OrArchitect = true;
-                                }
+                                isTheArchitect = true;
                             }
-                            catch { }
+                            PropertyInfo pFin = ancientEv.GetType().GetProperty("IsFinished");
+                            if (pFin != null && pFin.PropertyType == typeof(bool))
+                            {
+                                isFinished = (bool)pFin.GetValue(ancientEv, null);
+                            }
+                            PropertyInfo pOpts = ancientEv.GetType().GetProperty("CurrentOptions");
+                            if (pOpts != null)
+                            {
+                                var optsList = pOpts.GetValue(ancientEv, null) as System.Collections.ICollection;
+                                if (optsList != null) optionsCount = optsList.Count;
+                            }
+                        }
+                        catch (Exception exEv)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] ancientEv probe failed: " + exEv.Message);
                         }
                     }
-                    if (!isAct3OrArchitect)
+
+                    // sts2.dll NAncientEventLayout exposes non-public bool IsDialogueOnLastLine
+                    bool onLastLine = true;
+                    try
+                    {
+                        PropertyInfo pLast = AccessTools.Property(typeof(MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout), "IsDialogueOnLastLine");
+                        if (pLast != null && pLast.PropertyType == typeof(bool))
+                        {
+                            onLastLine = (bool)pLast.GetValue(ancientLayout, null);
+                        }
+                    }
+                    catch (Exception exLast)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] IsDialogueOnLastLine probe failed: " + exLast.Message);
+                    }
+
+                    bool optionsEmptyOrNotLast = (optionsCount == 0) || !onLastLine;
+                    int curActIdx = (rs != null) ? rs.CurrentActIndex : 0;
+                    int curFloor = (rs != null) ? rs.TotalFloor : 0;
+                    if (!ShouldAutoAdvanceAncientDialoguePure(
+                        curActIdx, curFloor, isTheArchitect, false, partySize, true, optionsEmptyOrNotLast, isFinished))
                     {
                         return false;
                     }
 
-                    bool onLastLine = true;
-                    if (ancientEv != null)
-                    {
-                        PropertyInfo pLast = ancientEv.GetType().GetProperty("IsOnLastLine");
-                        if (pLast != null && pLast.PropertyType == typeof(bool))
-                        {
-                            onLastLine = (bool)pLast.GetValue(ancientEv, null);
-                        }
-                    }
                     if (hitboxActive || !onLastLine)
                     {
+                        _lastAncientDialogueActiveTicks = DateTime.UtcNow.Ticks;
                         if (now < _postAct3ActionAt) return true;
-                        _postAct3ActionAt = now + ActionDelay(0.45);
-                        try { HeadlessClimbRuntime.NotifyProgress("ancient_dialogue"); } catch { }
+                        _postAct3ActionAt = now + ActionDelay(0.55);
+                        try { HeadlessClimbRuntime.NotifyProgress("ancient_dialogue"); } catch (Exception exPrg2) { BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] NotifyProgress(ancient_dialogue) failed: " + exPrg2.Message); }
                         MethodInfo mClick = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout), "OnDialogueHitboxClicked");
                         if (mClick != null)
                         {
                             var ps = mClick.GetParameters();
                             object[] args = (ps != null && ps.Length == 1) ? new object[] { null } : new object[0];
                             mClick.Invoke(ancientLayout, args);
-                            LogInfo("[AiTeammate][AutoClimb] NAncientEventLayout dialogue advanced");
+                            LogInfo(string.Format("[AiTeammate][AutoClimb] NAncientEventLayout dialogue advanced act={0} floor={1} onLastLine={2} opts={3} arch={4}",
+                                curActIdx, curFloor, onLastLine, optionsCount, isTheArchitect));
                             return true;
                         }
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] HandlePostAct3VictoryAndCredits error: " + ex.Message);
+            }
             return false;
         }
 
@@ -8152,12 +8215,32 @@ namespace AiTeammate
             }
             CombatManager cm = CombatManager.Instance;
             bool isChangingRooms = RunManager.Instance != null && RunManager.Instance.IsChangingRooms;
+            var syncState = (RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null)
+                ? RunManager.Instance.ActionQueueSynchronizer.CombatState
+                : MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.NotInCombat;
             bool syncNotIdle = RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null &&
-                RunManager.Instance.ActionQueueSynchronizer.CombatState != MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.NotInCombat;
-            if (isChangingRooms || syncNotIdle || (cm != null && cm.IsStarting))
+                syncState != MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.NotInCombat;
+            bool cmStarting = cm != null && cm.IsStarting;
+            if (isChangingRooms || syncNotIdle || cmStarting)
             {
                 if (cm == null || !cm.IsInProgress)
                 {
+                    if (_autoClimbBlockSince < 0.0)
+                    {
+                        _autoClimbBlockSince = now;
+                        _autoClimbLastBlockLogAt = now;
+                    }
+                    else if (now - _autoClimbBlockSince >= 5.0 && now - _autoClimbLastBlockLogAt >= 5.0)
+                    {
+                        _autoClimbLastBlockLogAt = now;
+                        RunState rsBlk = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                        int blkAct = rsBlk != null ? rsBlk.CurrentActIndex : -1;
+                        int blkFloor = rsBlk != null ? rsBlk.TotalFloor : -1;
+                        string blkRoom = (rsBlk != null && rsBlk.CurrentRoom != null) ? rsBlk.CurrentRoom.GetType().Name : "none";
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][AutoClimb] transition-blocked elapsed={0:F1}s isChangingRooms={1} syncNotIdle={2} syncState={3} cmStarting={4} act={5} floor={6} room={7}",
+                            now - _autoClimbBlockSince, isChangingRooms, syncNotIdle, syncState, cmStarting, blkAct, blkFloor, blkRoom));
+                    }
                     if (_autoClimbWasInCombat)
                     {
                         bool p1DeadEarly = false;
@@ -8173,6 +8256,7 @@ namespace AiTeammate
                     return true;
                 }
             }
+            _autoClimbBlockSince = -1.0;
             if (cm != null && cm.IsInProgress)
             {
                 if (!_autoClimbWasInCombat)
@@ -8348,8 +8432,25 @@ namespace AiTeammate
 
             if (rs.CurrentRoom is MegaCrit.Sts2.Core.Rooms.EventRoom && RunManager.Instance.EventSynchronizer != null)
             {
+                // v1.5.0-S3: Periodically drive P2+ event state machine from the main loop so
+                // empty-options-timeout and sub-choice completions are never orphaned.
+                if (!ObserverMode.IsObserverOnlyActive() && rs.Players != null && rs.Players.Count >= 2
+                    && !IsAncientDialogueActivelyPlaying(1.5)
+                    && now - _lastP2EventTickAt >= 0.5)
+                {
+                    _lastP2EventTickAt = now;
+                    try
+                    {
+                        FlowCoordinator.ResolveAllBotsPendingEvent(RunManager.Instance.EventSynchronizer);
+                    }
+                    catch (Exception exP2Ev)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] ResolveAllBotsPendingEvent tick failed: " + exP2Ev.Message);
+                    }
+                }
+
                 EventModel localEv = null;
-                try { localEv = RunManager.Instance.EventSynchronizer.GetLocalEvent(); } catch { }
+                try { localEv = RunManager.Instance.EventSynchronizer.GetLocalEvent(); } catch (Exception exLocEv) { BattleTraceRecorder.SafePrintErr("[AiTeammate][AutoClimb] GetLocalEvent failed: " + exLocEv.Message); }
 
                 // #5.188 Task 2: an event that hands control to a bespoke sub-screen (the crystal
                 // sphere divination grid is the live example) keeps `CurrentOptions` populated

@@ -813,6 +813,9 @@ namespace AiTeammate
             public HashSet<CardModel> Used;
             public HashSet<int> UsedPotionSlots;
             public LearnedValueStore.SimCombatOverlay Sim;
+            public double LastEvalCrossTurnAdj;
+            public double LastEvalNetHpLoss;
+            public bool LastEvalIsBossOrElite;
         }
 
         /// <summary>
@@ -5637,6 +5640,19 @@ namespace AiTeammate
                 pureOverblockSteps5276);
             double coopBlackboardAdj5320 = CoopIntentBlackboard5_320.EvaluateTerminalAdjustment(
                 cs, actor, node.Sim, baseBlk, totalBlk, remainingIncoming, netHpLoss, effectiveHp, boardCleared, hasOverblockExemption5276);
+            double crossTurnTtkAdj5325 = 0.0;
+            bool crossTurnIsBossOrElite5325 = false;
+            if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+            {
+                var ctSnap5325 = rcTerm != null ? rcTerm.CrossTurnSnap : null;
+                crossTurnIsBossOrElite5325 = (ctSnap5325 != null && ctSnap5325.IsBossOrElite);
+                crossTurnTtkAdj5325 = CrossTurnBossPredictor5_325.EvaluateLiveTerminalAdjustment(
+                    cs, actor, node.Sim, ctSnap5325,
+                    baseBlk, totalBlk, remainingIncoming, netHpLoss, effectiveHp, lethalIncomingPenalty, boardCleared);
+            }
+            node.LastEvalCrossTurnAdj = crossTurnTtkAdj5325;
+            node.LastEvalNetHpLoss = netHpLoss;
+            node.LastEvalIsBossOrElite = crossTurnIsBossOrElite5325;
             double finalScore5193 = simDamage * simDamageWeight
                 - hiveDazedPenalty5254
                 - pureOverblockPenalty5276
@@ -5681,6 +5697,7 @@ namespace AiTeammate
                 + coopSynergyAdj5205
                 + coopBlackboardAdj5320
                 + scalingHorizonAdj5205
+                + crossTurnTtkAdj5325
                 + shivTermBonus
                 - collateralTerm
                 + investTerm
@@ -6521,6 +6538,15 @@ namespace AiTeammate
                     h = Fnv1aMixInt(h, sim.SimLostLuteProccd ? 1 : 0);
                     h = Fnv1aMixInt(h, sim.SimJoyInHand);
                     h = Fnv1aMixInt(h, sim.SimSorrowInHand);
+                    var rcHash5325 = LearnedValueStore.GetActiveBeamRootCache(cs);
+                    if (rcHash5325 != null && rcHash5325.CrossTurnSnap != null && rcHash5325.CrossTurnSnap.IsActive)
+                    {
+                        int ttkCrossCount5325;
+                        int crossMitMask5325;
+                        CrossTurnBossPredictor5_325.ComputeBeamHashBuckets(rcHash5325.CrossTurnSnap, sim, out ttkCrossCount5325, out crossMitMask5325);
+                        h = Fnv1aMixInt(h, ttkCrossCount5325);
+                        h = Fnv1aMixInt(h, crossMitMask5325);
+                    }
                 }
 
                 // Order-independent commutative hash of remaining hand cards (sum + xor)
@@ -8427,6 +8453,16 @@ namespace AiTeammate
 
                 if (!isReadOnlyPreview && !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
                 {
+                    if (bestComplete != null && Math.Abs(bestComplete.LastEvalCrossTurnAdj) > 1e-6)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][CrossTurn] turn={0} actor={1} crossTurnAdj={2:F2} netHpLoss={3:F1} isBossOrElite={4}",
+                            cs.RoundNumber,
+                            actorTag,
+                            bestComplete.LastEvalCrossTurnAdj,
+                            bestComplete.LastEvalNetHpLoss,
+                            bestComplete.LastEvalIsBossOrElite ? 1 : 0));
+                    }
                     CoopIntentBlackboard5_320.PublishPlanIntent(
                         cs, p2,
                         bestComplete != null ? bestComplete.Sim : null,

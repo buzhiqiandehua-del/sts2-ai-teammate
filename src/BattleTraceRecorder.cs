@@ -8062,6 +8062,7 @@ namespace AiTeammate
             public Dictionary<Creature, bool> AdaptablePhaseReviveMap;
             public bool HasPreSnap;
             public CombatCrossAttnReranker5_226.CoopTeamSnapshot PreSnap;
+            public CrossTurnBossPredictor5_325.CrossTurnRootSnapshot CrossTurnSnap;
         }
 
         [ThreadStatic]
@@ -8145,6 +8146,15 @@ namespace AiTeammate
                     next.HasPreSnap = true;
                 }
                 catch { next.HasPreSnap = false; }
+                try
+                {
+                    next.CrossTurnSnap = CrossTurnBossPredictor5_325.BuildRootSnapshot(cs, actor);
+                }
+                catch (Exception exCt)
+                {
+                    next.CrossTurnSnap = null;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][CrossTurn] BuildRootSnapshot failed: " + exCt.Message);
+                }
             }
             _beamRootCache = next;
             return prev;
@@ -14448,7 +14458,8 @@ namespace AiTeammate
                 anyAliveUnvulnNoArtifactEnemy);
             if (cardAppliesVulnerable && isCoopActiveScoring && vulnCreditAllowed && teammatePlayableDamage > 0)
             {
-                score += 30.0;
+                double vulnDecay5325 = (unblockedDamage <= 0) ? 1.0 : (unblockedDamage >= 12 ? 0.40 : (1.0 - (unblockedDamage / 12.0) * 0.60));
+                score += 30.0 * vulnDecay5325;
             }
             if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && (targetHasVulnerable || aoeHitsVulnerable))
             {
@@ -15154,7 +15165,8 @@ namespace AiTeammate
             }
             else if (isCoopActiveScoring && target == null && isAllEnemiesCard && cardAppliesVulnerable && handHasAffordableAttack && anyAliveUnvulnNoArtifactEnemy)
             {
-                score += 26.0;
+                double vulnDecayAoe5325 = (unblockedDamage <= 0) ? 1.0 : (unblockedDamage >= 12 ? 0.40 : (1.0 - (unblockedDamage / 12.0) * 0.60));
+                score += 26.0 * vulnDecayAoe5325;
             }
             if (hasCorruption && card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill)
             {
