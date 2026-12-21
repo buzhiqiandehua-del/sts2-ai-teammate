@@ -1,4 +1,4 @@
-# AiTeammate v1.4.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.4.1 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,24 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v1.4.1 更新说明（热修复）
+
+本次热修复精准解决社区反馈的两个第三方 Mod 联机/共存问题，并加固移动端原生触控拖动与初始化容错；战斗逻辑、宏观策略与冻结权重保持 100% 不变：
+
+1. **CoopVision 2.0.0 本地多人共存闪退修复（Issue #4）**
+   - 在 `LocalLoopbackTestNetHost.HandleHostBytesToBot` 入口新增 `IsKnownVanillaPacketHeader` 校验（`length >= 9` 且首字节必须在 `MessageTypes` 已注册范围内），拦截 `CoopVision 2.0.0` 向虚拟 AI peer 广播的首字节 `254` 等非原版自定义协议包，不再送入 `NetMessageBus.TryDeserializeMessage` 刷屏报错。
+   - 增加按首字节去重节流日志与 `SafePrintErr` 异常隔离。
+
+2. **STS2-RitsuLib v0.6.24+ 添加 AI 连接超时修复（Issue #5）**
+   - 新增零硬依赖反射兼容层 `RitsuLibNetChecksumCompat`，在本地多人与联机混排的 3 处 `HandshakeSucceeded` 准入点之前主动通知 RitsuLib 为虚拟 AI peer 分配 `NetChecksums` 连接代际令牌，彻底消除 `message generation 0, active 0` 导致的 `LobbyJoinTimeout`（「unknown 无法加入，连接超时」）。
+   - `HybridVirtualPeerPump.EnqueueBotMessageToHost` 优先经由 `NetMessageBus.SerializeMessage<T>` 序列化，保证 RitsuLib 等 Mod 的消息尾扩展 Postfix 对虚拟 AI 同样生效；未装 RitsuLib 时自动安全跳过。
+
+3. **移动端原生触控拖动与初始化防连坐加固**
+   - 修复 `AiTeammateUiToggleOverlay.OnPanelGuiInput` 中 `InputEventScreenTouch` / `InputEventScreenDrag` 混用局部与全局坐标的 Bug，改为基于局部锚点的相对增量位移并加入 `6px` 防误触拖动阈值（轻点展开不再误锁自动归位）。
+   - 将 `LocalDuoHost.Init()` 内全部 Harmony 补丁拆分为独立 `TryInstallPatch` 异常隔离，并保护 `ModEntry.Init()` 顶层 `new Harmony(...)`，确保安卓兼容层下单条补丁失败绝不连坐阻断悬浮球挂载与 `HybridMultiplayerHostBridge`。
+
+> ⚠️ **手机端安装醒目提醒**：安卓启动器导入 Mod 为**整目录替换**，**手机端更新必须直接安装 `AiTeammate-v1.4.1-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**（否则会丢失 ONNX 权重与 ORT 运行库）。
 
 ## v1.4.0 更新说明
 
@@ -244,10 +262,10 @@
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
 2. **首次安装 / 手机端更新（推荐 Full 完整包）**：
-   - 下载 Release 中的 `AiTeammate-v1.4.0-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
-   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.4.0-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
+   - 下载 Release 中的 `AiTeammate-v1.4.1-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.4.1-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
 3. **PC 老用户覆盖升级（CoreOnly 轻量包）**：
-   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.4.0-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
+   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` / `v1.4.0` 完整版与权重的用户，只需下载 `AiTeammate-v1.4.1-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -258,6 +276,18 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.4.1 (Hotfix: CoopVision 2.0.0 Byte-254, RitsuLib v0.6.24+ NetChecksums, Mobile Touch & Init Hardening)
+1. **CoopVision 2.0.0 Local Co-op Coexistence Fix (Issue #4)**:
+   - Added `IsKnownVanillaPacketHeader` validation (`length >= 9` and registered `MessageTypes` ID) in `LocalLoopbackTestNetHost.HandleHostBytesToBot` to drop non-vanilla/third-party packets (such as CoopVision's byte `254` recommend packets) before `NetMessageBus.TryDeserializeMessage`.
+   - Added per-byte deduplicated diagnostic logging and `SafePrintErr` exception isolation.
+2. **STS2-RitsuLib v0.6.24+ `LobbyJoinTimeout` Fix (Issue #5)**:
+   - Added zero-dependency soft-reflection bridge `RitsuLibNetChecksumCompat` called before all 3 `HandshakeSucceeded` virtual-bot admission sites so RitsuLib allocates a valid `NetChecksums` connection generation token (preventing `message generation 0, active 0` drops).
+   - Routed `HybridVirtualPeerPump.EnqueueBotMessageToHost` through `NetMessageBus.SerializeMessage<T>` when available so tail-extension postfixes run on virtual bot join packets; safely no-ops when RitsuLib is absent.
+3. **Mobile Native Touch Drag & Init Hardening**:
+   - Fixed `InputEventScreenTouch` / `InputEventScreenDrag` local-vs-parent coordinate mixing in `AiTeammateUiToggleOverlay.OnPanelGuiInput` with relative delta tracking and a `6px` drag threshold so taps no longer lock auto-anchoring.
+   - Split all Harmony patches in `LocalDuoHost.Init()` into isolated `TryInstallPatch` blocks and guarded `new Harmony(...)` in `ModEntry.Init()` so a single patch failure never blocks overlay mounting or `HybridMultiplayerHostBridge`.
+- **Android / Mobile Install Reminder**: Android mod launchers perform **full directory replacement** on import. **Mobile users MUST install `AiTeammate-v1.4.1-Full.zip` directly and must NOT overwrite with `CoreOnly.zip`.**
 
 ### What's New in v1.4.0 (4P Macro Coop & Sustain Overhaul, Act 2 Tactics & Deadlock Fixes, Multiplayer Host Button Hardening)
 Verified with the **`Lockbox60` blind benchmark** and 100% bit-identical frozen weights (zero impact on vanilla 1P solo mode):
@@ -393,8 +423,8 @@ Verified with the **`Lockbox60` blind benchmark** and 100% bit-identical frozen 
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.4.0-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
-3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.4.0-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
+2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.4.1-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
+3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.4.1-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
 
 ## License
 - **AiTeammate**: [MIT License](LICENSE)
