@@ -208,9 +208,16 @@ namespace AiTeammate
                     try
                     {
                         if (c.DynamicVars != null && c.DynamicVars.Damage != null)
-                            d = Math.Max(0.0, (double)c.DynamicVars.Damage.BaseValue + str);
+                        {
+                            double perHit = Math.Max(0.0, (double)c.DynamicVars.Damage.BaseValue + str);
+                            int hits = ReadCardHitMultiplierSafe(c);
+                            d = perHit * hits;
+                        }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Coop] EstimateAllyPotentialDamage failed: " + ex.Message);
+                    }
                     if (d > bestDmg)
                     {
                         bestDmg = d;
@@ -267,22 +274,101 @@ namespace AiTeammate
             return total;
         }
 
-        private static bool CardAppliesVulnerable(CardModel card)
+        public static int ReadCardHitMultiplierSafe(CardModel card)
+        {
+            if (card == null || card.DynamicVars == null) return 1;
+            try
+            {
+                if (card.DynamicVars.ContainsKey("Hits") && card.DynamicVars["Hits"] != null)
+                    return Math.Max(1, (int)card.DynamicVars["Hits"].BaseValue);
+                if (card.DynamicVars.ContainsKey("HitCount") && card.DynamicVars["HitCount"] != null)
+                    return Math.Max(1, (int)card.DynamicVars["HitCount"].BaseValue);
+                if (card.DynamicVars.ContainsKey("Repeat") && card.DynamicVars["Repeat"] != null)
+                    return Math.Max(1, (int)card.DynamicVars["Repeat"].BaseValue);
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coop] ReadCardHitMultiplierSafe failed: " + ex.Message);
+            }
+            return 1;
+        }
+
+        public static int AggregateTeammatePlayableDamagePure(IList<double> dmgByAlly, IList<bool> canActByAlly)
+        {
+            if (dmgByAlly == null || canActByAlly == null || dmgByAlly.Count == 0) return 0;
+            int n = Math.Min(dmgByAlly.Count, canActByAlly.Count);
+            var active = new List<double>(n);
+            for (int i = 0; i < n; i++)
+            {
+                if (canActByAlly[i] && dmgByAlly[i] > 0.0) active.Add(dmgByAlly[i]);
+            }
+            if (active.Count == 0) return 0;
+            int posCnt;
+            return (int)Math.Round(AggregateDiminishingDescending(active, 1.0, 0.55, 0.35, out posCnt));
+        }
+
+        public static bool ShouldCreditVulnerableTargetPure(
+            bool targetIsNull,
+            bool isAllEnemies,
+            bool targetAlive,
+            bool targetHasVulnerable,
+            int targetArtifact,
+            bool anyAliveUnvulnNoArtifactEnemy)
+        {
+            if (!targetIsNull)
+            {
+                return targetAlive && !targetHasVulnerable && targetArtifact <= 0;
+            }
+            return isAllEnemies && anyAliveUnvulnNoArtifactEnemy;
+        }
+
+        public static bool CardAppliesVulnerableIdPure(string cardId)
+        {
+            if (string.IsNullOrEmpty(cardId)) return false;
+            string u = cardId.Trim().ToUpperInvariant();
+            if (u.StartsWith("CARD.", StringComparison.Ordinal)) u = u.Substring(5);
+            int plus = u.IndexOf('+');
+            if (plus >= 0) u = u.Substring(0, plus);
+            return u == "BASH"
+                || u == "UPPERCUT"
+                || u == "SHOCKWAVE"
+                || u == "THUNDERCLAP"
+                || u == "TREMBLE"
+                || u == "TAUNT"
+                || u == "BREAK"
+                || u == "TERROR"
+                || u == "BEAM_CELL"
+                || u == "TRIP"
+                || u == "CRUSH_UNDER"
+                || u.IndexOf("VULNERABLE", StringComparison.Ordinal) >= 0;
+        }
+
+        public static bool CardAppliesVulnerable(CardModel card)
         {
             if (card == null) return false;
             try
             {
-                if (card.DynamicVars != null && card.DynamicVars.Vulnerable != null && card.DynamicVars.Vulnerable.BaseValue > 0)
-                    return true;
+                if (card.DynamicVars != null)
+                {
+                    if (card.DynamicVars.ContainsKey("Vulnerable") && card.DynamicVars["Vulnerable"] != null && card.DynamicVars["Vulnerable"].BaseValue > 0)
+                        return true;
+                    if (card.DynamicVars.ContainsKey("VulnerablePower") && card.DynamicVars["VulnerablePower"] != null && card.DynamicVars["VulnerablePower"].BaseValue > 0)
+                        return true;
+                    foreach (var dvKey in card.DynamicVars.Keys)
+                    {
+                        if (dvKey != null && dvKey.IndexOf("VulnerablePower", StringComparison.OrdinalIgnoreCase) >= 0
+                            && card.DynamicVars[dvKey] != null && card.DynamicVars[dvKey].BaseValue > 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
             }
-            catch { }
-            string u = card.Id != null ? card.Id.Entry.ToUpperInvariant() : "";
-            return u.IndexOf("BASH", StringComparison.Ordinal) >= 0
-                || u.IndexOf("TERROR", StringComparison.Ordinal) >= 0
-                || u.IndexOf("BEAM_CELL", StringComparison.Ordinal) >= 0
-                || u.IndexOf("TRIP", StringComparison.Ordinal) >= 0
-                || u.IndexOf("THUNDERCLAP", StringComparison.Ordinal) >= 0
-                || u.IndexOf("SHOCKWAVE", StringComparison.Ordinal) >= 0;
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coop] CardAppliesVulnerable probe failed: " + ex.Message);
+            }
+            return CardAppliesVulnerableIdPure(card.Id != null ? card.Id.Entry : null);
         }
 
         private static bool CardAppliesWeak(CardModel card)

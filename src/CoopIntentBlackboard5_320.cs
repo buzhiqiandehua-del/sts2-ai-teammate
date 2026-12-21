@@ -285,23 +285,7 @@ namespace AiTeammate
 
         private static bool CardAppliesVulnerable(CardModel card)
         {
-            if (card == null) return false;
-            try
-            {
-                if (card.DynamicVars != null && card.DynamicVars.Vulnerable != null && card.DynamicVars.Vulnerable.BaseValue > 0)
-                    return true;
-            }
-            catch (Exception ex)
-            {
-                BattleTraceRecorder.SafePrintErr("[AiTeammate][Blackboard] CardAppliesVulnerable probe failed: " + ex.Message);
-            }
-            string u = (card.Id != null && card.Id.Entry != null) ? card.Id.Entry.ToUpperInvariant() : "";
-            return u.IndexOf("BASH", StringComparison.Ordinal) >= 0
-                || u.IndexOf("TERROR", StringComparison.Ordinal) >= 0
-                || u.IndexOf("BEAM_CELL", StringComparison.Ordinal) >= 0
-                || u.IndexOf("TRIP", StringComparison.Ordinal) >= 0
-                || u.IndexOf("THUNDERCLAP", StringComparison.Ordinal) >= 0
-                || u.IndexOf("SHOCKWAVE", StringComparison.Ordinal) >= 0;
+            return CoopTurnSynergy5_205.CardAppliesVulnerable(card);
         }
 
         private static bool CardAppliesWeak(CardModel card)

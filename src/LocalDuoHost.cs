@@ -10240,6 +10240,12 @@ namespace AiTeammate
                                 return false;
                             }
                             AlphaDefectMacroObs.ShopOfferItem pickedItem = adOffers[adShop.ChosenIndex];
+                            var adRelicEntry = pickedItem != null ? pickedItem.EntryObject as MegaCrit.Sts2.Core.Entities.Merchant.MerchantRelicEntry : null;
+                            if (adRelicEntry != null && (!FlowCoordinator.IsShopRelicSafeForBackgroundPurchase(adRelicEntry.Model) || RelicSemanticRegistry.IsVetoedForCoopActor(adRelicEntry.Model, p1, rs, "shop")))
+                            {
+                                BattleTraceRecorder.SafePrint("[AiTeammate][AutoClimb] Shop P1 AlphaDefect blocked unsafe/vetoed relic id=" + ((adRelicEntry.Model != null && adRelicEntry.Model.Id != null) ? adRelicEntry.Model.Id.ToString() : "null"));
+                                return false;
+                            }
                             bestEntry = pickedItem.EntryObject;
                             bestName = pickedItem.Label;
                             bestScore = adShop.ChosenLogit;
@@ -10369,6 +10375,11 @@ namespace AiTeammate
                         if (!FlowCoordinator.IsShopRelicSafeForBackgroundPurchase(rm))
                         {
                             LogInfo("[AiTeammate][AutoClimb] Shop P1 skip unsafe-shop-relic id=" + rm.Id);
+                            continue;
+                        }
+                        if (RelicSemanticRegistry.IsVetoedForCoopActor(rm, p1, FlowCoordinator.GetRunState(), "shop"))
+                        {
+                            BattleTraceRecorder.SafePrint("[AiTeammate][AutoClimb] Shop P1 skip coop-vetoed-relic id=" + rm.Id);
                             continue;
                         }
                         string relId = rm.Id.Entry;
@@ -14602,19 +14613,36 @@ namespace AiTeammate
 
                         if (reward is RelicReward)
                         {
+                            bool skipVetoedRelic = false;
                             try
                             {
                                 RelicReward rr = (RelicReward)reward;
                                 RelicModel rm = rr != null ? rr.Relic : null;
+                                IRunState rsRel = FlowCoordinator.GetRunState();
                                 if (rm != null && rm.Id != null)
                                 {
-                                    double relicScore = RelicSemanticRegistry.ScoreRelicForDraft(rm, p2, FlowCoordinator.GetRunState(), "treasure");
-                                    GD.Print(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                                        "[AiTeammate][LocalDuo] P2 RelicReward pick relic={0} score={1:F1}",
-                                        rm.Id.Entry, relicScore));
+                                    double relicScore = RelicSemanticRegistry.ScoreRelicForDraft(rm, p2, rsRel, "treasure");
+                                    if (!ObserverMode.IsObserverOnlyActive() && rsRel != null && rsRel.Players != null && rsRel.Players.Count >= 2
+                                        && (RelicSemanticRegistry.IsHarmfulForActor(rm, p2, rsRel) || RelicSemanticRegistry.LastRelicWasFatalVeto))
+                                    {
+                                        skipVetoedRelic = true;
+                                        BattleTraceRecorder.SafePrint(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                            "[AiTeammate][LocalDuo] P2 RelicReward skip vetoed relic={0} score={1:F1}",
+                                            rm.Id.Entry, relicScore));
+                                    }
+                                    else
+                                    {
+                                        GD.Print(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                            "[AiTeammate][LocalDuo] P2 RelicReward pick relic={0} score={1:F1}",
+                                            rm.Id.Entry, relicScore));
+                                    }
                                 }
                             }
-                            catch { }
+                            catch (Exception exRel)
+                            {
+                                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] P2 RelicReward eval error: " + exRel.Message);
+                            }
+                            if (skipVetoedRelic) continue;
                         }
 
                         try

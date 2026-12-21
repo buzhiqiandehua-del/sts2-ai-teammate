@@ -1360,6 +1360,10 @@ namespace AiTeammate
 					num = 0.0;
 				}
 			}
+			else if (RelicSemanticRegistry.IsVetoedForCoopActor(relic, p2, GetRunState(), "shop"))
+			{
+				num = 0.0;
+			}
 			return num;
 		}
 
@@ -7800,10 +7804,10 @@ namespace AiTeammate
 							break;
 						}
 						MerchantRelicEntry pickedRelicEntry = picked.EntryObject as MerchantRelicEntry;
-						if (pickedRelicEntry != null && !IsShopRelicSafeForBackgroundPurchase(pickedRelicEntry.Model))
+						if (pickedRelicEntry != null && (!IsShopRelicSafeForBackgroundPurchase(pickedRelicEntry.Model) || RelicSemanticRegistry.IsVetoedForCoopActor(pickedRelicEntry.Model, p2, runState, "shop")))
 						{
 							BattleTraceRecorder.SafePrint(string.Format(
-								"[AiTeammate][Shop] Blocked unsafe background shop relic in AlphaDefect loop relic={0}",
+								"[AiTeammate][Shop] Blocked unsafe/vetoed background shop relic in AlphaDefect loop relic={0}",
 								(pickedRelicEntry.Model != null && pickedRelicEntry.Model.Id != null) ? pickedRelicEntry.Model.Id.ToString() : "null"));
 							adCompletedLoop = true;
 							break;
@@ -7988,6 +7992,11 @@ namespace AiTeammate
 						if (!IsShopRelicSafeForBackgroundPurchase(model))
 						{
 							GD.Print("[AiTeammate][Flow] shop-native-rl skip unsafe-shop-relic id=" + model.Id);
+							continue;
+						}
+						if (RelicSemanticRegistry.IsVetoedForCoopActor(model, p2, GetRunState(), "shop"))
+						{
+							BattleTraceRecorder.SafePrint("[AiTeammate][Flow] shop-native-rl skip coop-vetoed-relic id=" + model.Id);
 							continue;
 						}
 						string entry = model.Id.Entry;
@@ -10754,7 +10763,7 @@ namespace AiTeammate
 						{
 							double num2 = RelicSemanticRegistry.ScoreRelicForDraft(relicModel, GetPlayer2(), GetRunState(), "ancient");
 							num = 20.0 + num2 * 0.38;
-							if (RelicSemanticRegistry.IsHarmfulForActor(relicModel, GetPlayer2(), GetRunState()))
+							if (RelicSemanticRegistry.IsHarmfulForActor(relicModel, GetPlayer2(), GetRunState()) || RelicSemanticRegistry.IsVetoedForCoopActor(relicModel, GetPlayer2(), GetRunState(), "ancient"))
 							{
 								num = Math.Min(num, 6.0);
 							}

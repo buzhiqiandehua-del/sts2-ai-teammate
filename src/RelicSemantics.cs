@@ -88,6 +88,11 @@ namespace AiTeammate
         public int ActIndex;
         public int TotalFloor;
         public string ActorClass = "";
+        public int PartySize = 1;
+        public int ActorMaxEnergy = 3;
+        public int TeamWeakOrStrDownCount;
+        public int TeamDefenseSupportCount;
+        public bool IsHybridHumanRoom;
     }
 
     /// <summary>Snapshot of the actor's relics for one combat.</summary>
@@ -349,7 +354,162 @@ namespace AiTeammate
             if (string.Equals(d.ActorClass, "DEFECT", StringComparison.OrdinalIgnoreCase)) d.HasOrbs = true;
             if (string.Equals(d.ActorClass, "NECROBINDER", StringComparison.OrdinalIgnoreCase)) d.HasOsty = true;
             if (string.Equals(d.ActorClass, "REGENT", StringComparison.OrdinalIgnoreCase)) d.HasStar = true;
+
+            try
+            {
+                if (actor.MaxEnergy > 0) d.ActorMaxEnergy = actor.MaxEnergy;
+            }
+            catch (Exception exEn)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] read ActorMaxEnergy failed: " + exEn.Message);
+            }
+
+            if (!ObserverMode.IsObserverOnlyActive() && runState != null && runState.Players != null && runState.Players.Count >= 2)
+            {
+                d.PartySize = runState.Players.Count;
+                try
+                {
+                    bool hasHuman = false;
+                    bool hasBot = false;
+                    if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        hasBot = true;
+                        for (int pi = 0; pi < runState.Players.Count; pi++)
+                        {
+                            Player pl = runState.Players[pi];
+                            if (pl != null && !HybridRoomRoster.IsHybridRealMultiplayerBot(pl.NetId))
+                            {
+                                hasHuman = true;
+                                break;
+                            }
+                        }
+                        if (!hasHuman) hasHuman = true;
+                    }
+                    else if (!LocalDuoHost.IsAutoClimbP1Active)
+                    {
+                        for (int pi = 0; pi < runState.Players.Count; pi++)
+                        {
+                            Player pl = runState.Players[pi];
+                            if (pl == null) continue;
+                            if (LocalSquadManager5_209.IsAiBot(pl)) hasBot = true;
+                            else hasHuman = true;
+                        }
+                    }
+                    d.IsHybridHumanRoom = hasHuman && hasBot;
+                }
+                catch (Exception exHyb)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] BuildDeckProfile hybrid check failed: " + exHyb.Message);
+                    d.IsHybridHumanRoom = false;
+                }
+
+                try
+                {
+                    for (int pi = 0; pi < runState.Players.Count; pi++)
+                    {
+                        Player pl = runState.Players[pi];
+                        if (pl == null || pl.Deck == null || pl.Deck.Cards == null) continue;
+                        var pCards = pl.Deck.Cards;
+                        for (int ci = 0; ci < pCards.Count; ci++)
+                        {
+                            CardModel pc = pCards[ci];
+                            if (pc == null) continue;
+                            if (IsTeamWeakOrStrDownCard(pc)) d.TeamWeakOrStrDownCount++;
+                            if (IsTeamDefenseSupportCard(pc)) d.TeamDefenseSupportCount++;
+                        }
+                    }
+                }
+                catch (Exception exTeam)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] BuildDeckProfile team hedge scan failed: " + exTeam.Message);
+                }
+            }
             return d;
+        }
+
+        private static bool IsTeamWeakOrStrDownCard(CardModel c)
+        {
+            if (c == null) return false;
+            try
+            {
+                if (c.DynamicVars != null)
+                {
+                    if (c.DynamicVars.ContainsKey("Weak") && c.DynamicVars["Weak"] != null && c.DynamicVars["Weak"].BaseValue > 0) return true;
+                    if (c.DynamicVars.ContainsKey("WeakPower") && c.DynamicVars["WeakPower"] != null && c.DynamicVars["WeakPower"].BaseValue > 0) return true;
+                    if (c.DynamicVars.ContainsKey("StrengthLoss") && c.DynamicVars["StrengthLoss"] != null && c.DynamicVars["StrengthLoss"].BaseValue > 0) return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] IsTeamWeakOrStrDownCard var probe failed: " + ex.Message);
+            }
+            string u = (c.Id != null && c.Id.Entry != null) ? c.Id.Entry.ToUpperInvariant() : "";
+            if (u.StartsWith("CARD.", StringComparison.Ordinal)) u = u.Substring(5);
+            int plus = u.IndexOf('+');
+            if (plus >= 0) u = u.Substring(0, plus);
+            return u == "NEUTRALIZE" || u == "SUCKER_PUNCH" || u == "CLOTHESLINE" || u == "UPPERCUT"
+                || u == "GO_FOR_THE_EYES" || u == "LEG_SWEEP" || u == "PIERCING_WAIL" || u == "DARK_SHACKLES"
+                || u == "DISARM" || u == "MALAISE" || u == "BLIND" || u == "SUPPRESS" || u == "VITRIOL"
+                || u == "HAZE" || u == "ENFEEBLING_TOUCH" || u == "MANGLE" || u == "SHARED_FATE"
+                || u == "CRUSH_UNDER";
+        }
+
+        private static bool IsTeamDefenseSupportCard(CardModel c)
+        {
+            if (c == null) return false;
+            if (c.TargetType == TargetType.AllAllies || c.TargetType == TargetType.AnyAlly || c.TargetType == TargetType.AnyPlayer)
+            {
+                if (c.Type == CardType.Skill || c.Type == CardType.Power) return true;
+            }
+            string u = (c.Id != null && c.Id.Entry != null) ? c.Id.Entry.ToUpperInvariant() : "";
+            if (u.StartsWith("CARD.", StringComparison.Ordinal)) u = u.Substring(5);
+            int plus = u.IndexOf('+');
+            if (plus >= 0) u = u.Substring(0, plus);
+            return u == "RALLY" || u == "HUDDLE" || u == "LIFT" || u == "IMPERVIOUS"
+                || u == "AFTERIMAGE" || u == "WRAITH_FORM" || u == "APPARITION" || u == "BUFFER"
+                || u == "DEMONIC_SHIELD" || u == "BEACON_OF_HOPE" || u == "LEG_SWEEP";
+        }
+
+        private static bool IsExtremeBrimstone3P(RelicDeckProfile d)
+        {
+            return d != null && d.AttackCount >= 12 && d.AvgCost <= 1.2 && d.TeamWeakOrStrDownCount >= 4;
+        }
+
+        public static double ComputePhilosophersStoneCoopDelta(RelicDeckProfile d)
+        {
+            if (d == null || d.PartySize < 2) return 0.0;
+            double delta = 0.0;
+            if (d.PartySize == 2) delta -= 10.0;
+            else if (d.PartySize == 3) delta -= 20.0;
+            else delta -= 30.0;
+
+            if (d.ActIndex <= 1 && d.NonBasicDefenseCount < 3) delta -= 14.0;
+            if (d.HpRatio < 0.55) delta -= 24.0;
+
+            int hedgeCount = Math.Max(0, d.TeamWeakOrStrDownCount) + Math.Max(0, d.TeamDefenseSupportCount);
+            if (hedgeCount > 0) delta += Math.Min(14.0, hedgeCount * 3.5);
+
+            int maxEn = d.ActorMaxEnergy > 0 ? d.ActorMaxEnergy : 3;
+            if (maxEn <= 3)
+            {
+                bool highLeverage = d.AvgCost >= 1.30
+                    || d.HighCostCount >= 3
+                    || d.DrawCardCount >= 2
+                    || d.TeamDefenseSupportCount >= 2;
+                if (highLeverage)
+                {
+                    double lev = 10.0;
+                    if (d.AvgCost >= 1.45) lev += 4.0;
+                    else if (d.AvgCost >= 1.30) lev += 2.0;
+                    if (d.DrawCardCount >= 2 || d.TeamDefenseSupportCount >= 2) lev += 2.0;
+                    delta += Math.Min(16.0, lev);
+                }
+            }
+            else if (maxEn >= 4)
+            {
+                delta -= 14.0;
+            }
+            return delta;
         }
 
         static bool Owns(Player actor, string id)
@@ -443,7 +603,16 @@ namespace AiTeammate
                     v -= 6.0;
                     break;
                 case "PHILOSOPHERS_STONE":
-                    if ((d.ActIndex <= 1 && d.NonBasicDefenseCount < 3) || d.HpRatio < 0.55) v -= 24.0;
+                    if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2)
+                    {
+                        double psDelta = ComputePhilosophersStoneCoopDelta(d);
+                        if (psDelta <= -30.0) return psDelta;
+                        v += psDelta;
+                    }
+                    else
+                    {
+                        if ((d.ActIndex <= 1 && d.NonBasicDefenseCount < 3) || d.HpRatio < 0.55) v -= 24.0;
+                    }
                     break;
                 case "ECTOPLASM":
                     if (d.ActIndex <= 0) v -= 26.0;
@@ -485,7 +654,35 @@ namespace AiTeammate
                     if (d.DrawCardCount >= 3) v -= 26.0;
                     break;
                 case "BRIMSTONE":
-                    v += (d.AttackCount >= 10 && d.AvgCost <= 1.3) ? 10.0 : -12.0;
+                    if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2)
+                    {
+                        if (d.IsHybridHumanRoom) return Math.Min(v - 150.0, -100.0);
+                        v += (d.AttackCount >= 10 && d.AvgCost <= 1.3) ? 10.0 : -12.0;
+                        if (d.PartySize >= 3)
+                        {
+                            if (IsExtremeBrimstone3P(d))
+                            {
+                                v -= 45.0;
+                            }
+                            else
+                            {
+                                return Math.Min(v - 95.0, -35.0);
+                            }
+                        }
+                        else
+                        {
+                            v -= 38.0;
+                            if (d.AttackCount >= 10 && d.AvgCost <= 1.25 && d.TeamWeakOrStrDownCount >= 2)
+                            {
+                                v += 18.0 + Math.Min(8.0, (d.TeamWeakOrStrDownCount - 2) * 4.0);
+                            }
+                            if (v < 0.0) return v;
+                        }
+                    }
+                    else
+                    {
+                        v += (d.AttackCount >= 10 && d.AvgCost <= 1.3) ? 10.0 : -12.0;
+                    }
                     break;
                 case "BREAD":
                     v -= isAct1 ? 14.0 : 6.0;
@@ -727,6 +924,18 @@ namespace AiTeammate
             if (k == "MUMMIFIED_HAND" && d.PowerCount < 2) return true;
             if (k == "SNECKO_SKULL" && !d.HasPoison) return true;
             if (k == "TINGSHA" && !d.HasDiscard) return true;
+            if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2)
+            {
+                if (k == "BRIMSTONE")
+                {
+                    if (d.IsHybridHumanRoom) return true;
+                    if (d.PartySize >= 3 && !IsExtremeBrimstone3P(d)) return true;
+                }
+                else if (k == "PHILOSOPHERS_STONE")
+                {
+                    if (ComputePhilosophersStoneCoopDelta(d) <= -30.0) return true;
+                }
+            }
             return false;
         }
 
@@ -740,6 +949,23 @@ namespace AiTeammate
             RelicDeckProfile d = BuildDeckProfile(actor, runState);
             if (IsAntiSynergy(id, d)) return true;
             if (id == "SOZU" && (Owns(actor, "WHITE_BEAST_STATUE") || Owns(actor, "POTION_BELT"))) return true;
+            if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2 && (id == "BRIMSTONE" || id == "PHILOSOPHERS_STONE"))
+            {
+                if (EvaluateMacroValueWithProfile(id, d, actor) <= -30.0) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Side-effect-free coop veto check for shop / treasure / ancient entry points.</summary>
+        public static bool IsVetoedForCoopActor(RelicModel relic, Player actor, IRunState runState, string context)
+        {
+            if (ObserverMode.IsObserverOnlyActive() || relic == null || runState == null || runState.Players == null || runState.Players.Count < 2)
+                return false;
+            string id = Norm(relic.Id != null ? relic.Id.Entry : null);
+            RelicDeckProfile d = BuildDeckProfile(actor, runState);
+            if (IsAntiSynergy(id, d)) return true;
+            if (id == "SOZU" && (Owns(actor, "WHITE_BEAST_STATUE") || Owns(actor, "POTION_BELT"))) return true;
+            if (EvaluateMacroValueWithProfile(id, d, actor) <= -30.0) return true;
             return false;
         }
 

@@ -12426,16 +12426,24 @@ namespace AiTeammate
             bool allAliveIntangible = aliveEnemyCount > 0 && aliveIntangibleCount == aliveEnemyCount;
 
             Player teammate = null;
-            if (cs != null && cs.Players != null)
+            int teammatePlayableDamage = 0;
+            bool isCoopActiveScoring = !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2;
+            if (isCoopActiveScoring)
             {
-                for (int pi = 0; pi < cs.Players.Count; pi++)
+                List<Player> livingAllies = CoopTurnSynergy5_205.FindLivingAllies(cs, actor);
+                if (livingAllies.Count > 0)
                 {
-                    var pl = cs.Players[pi];
-                    if (pl != null && pl != actor && pl.Creature != null && pl.Creature.IsAlive)
+                    teammate = livingAllies[0];
+                    var allyDmgs = new List<double>(livingAllies.Count);
+                    var allyCanAct = new List<bool>(livingAllies.Count);
+                    for (int pi = 0; pi < livingAllies.Count; pi++)
                     {
-                        teammate = pl;
-                        break;
+                        Player pl = livingAllies[pi];
+                        bool canAct = CoopTurnSynergy5_205.CanAllyStillAct(pl);
+                        allyCanAct.Add(canAct);
+                        allyDmgs.Add(canAct ? (double)EstimatePlayableAttackDamage(pl, target, sim) : 0.0);
                     }
+                    teammatePlayableDamage = CoopTurnSynergy5_205.AggregateTeammatePlayableDamagePure(allyDmgs, allyCanAct);
                 }
             }
             int teammateHp = (teammate != null && teammate.Creature != null) ? teammate.Creature.CurrentHp : actorHp;
@@ -12444,7 +12452,6 @@ namespace AiTeammate
             int teammateBlock = (teammate != null && teammate.Creature != null) ? teammate.Creature.Block : 0;
 
             int estimatedPlayableDamage = EstimatePlayableAttackDamage(actor, target, sim);
-            int teammatePlayableDamage = EstimatePlayableAttackDamage(teammate, target, sim);
             int teamTotalPlayableDamage = estimatedPlayableDamage + teammatePlayableDamage;
 
             bool hasLethalOnTarget = target != null && target.IsAlive && target.CurrentHp > 0
@@ -12596,9 +12603,23 @@ namespace AiTeammate
             // "Free window": nothing gets through this turn and there is no kill to press for.
             bool safeWindow = unblockedDamage <= 0 && !lethalAvailableThisTurn;
 
-            bool cardAppliesVulnerable = idUpper.Contains("BASH") || idUpper.Contains("UPPERCUT") ||
-                idUpper.Contains("TERROR") || idUpper.Contains("SHOCKWAVE") || idUpper.Contains("TRIP") ||
-                idUpper.Contains("VULNERABLE");
+            bool cardAppliesVulnerable = CoopTurnSynergy5_205.CardAppliesVulnerable(card);
+            bool isAllEnemiesCard = card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AllEnemies;
+            bool anyAliveUnvulnNoArtifactEnemy = false;
+            if (isCoopActiveScoring && cardAppliesVulnerable && target == null && isAllEnemiesCard && cs != null && cs.Enemies != null)
+            {
+                for (int vei = 0; vei < cs.Enemies.Count; vei++)
+                {
+                    Creature ve = cs.Enemies[vei];
+                    if (ve == null || !ve.IsAlive || ve.CurrentHp <= 0) continue;
+                    bool veVuln = HasPowerEntry(ve, "VULNERABLE") || (sim != null && sim.SimAddedVulnerable.Contains(ve));
+                    if (!veVuln && GetArtifactStacks(ve) <= 0)
+                    {
+                        anyAliveUnvulnNoArtifactEnemy = true;
+                        break;
+                    }
+                }
+            }
             // #5.176: PIERCING_WAIL is NOT Weak - it applies PiercingWailPower (temporary Strength
             // LOSS to every enemy), which is simulated separately below. Treating it as Weak made it
             // inherit flat Weak bonuses even when the whole enemy board had no attack intent.
@@ -14418,7 +14439,14 @@ namespace AiTeammate
                 }
             }
 
-            if (cardAppliesVulnerable && target != null && !targetHasVulnerable && teammatePlayableDamage > 0)
+            bool vulnCreditAllowed = CoopTurnSynergy5_205.ShouldCreditVulnerableTargetPure(
+                target == null,
+                isAllEnemiesCard,
+                target != null && target.IsAlive && target.CurrentHp > 0,
+                targetHasVulnerable,
+                target != null ? GetArtifactStacks(target) : 0,
+                anyAliveUnvulnNoArtifactEnemy);
+            if (cardAppliesVulnerable && isCoopActiveScoring && vulnCreditAllowed && teammatePlayableDamage > 0)
             {
                 score += 30.0;
             }
@@ -15094,7 +15122,7 @@ namespace AiTeammate
                     if (hu.Contains("BODY_SLAM") && hAff) handHasBodySlam = true;
                     if (hAff && EstimateCardEffectiveBlock(hc, actor, sim) > 0.0) handHasAffordableBlock = true;
                     if (hAff && hc.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && !hu.Contains("BODY_SLAM")) handHasAffordableAttack = true;
-                    if (hAff && (hu.Contains("BASH") || hu.Contains("UPPERCUT") || hu.Contains("THUNDERCLAP") || hu.Contains("TAUNT") || hu.Contains("TREMBLE") || hu.Contains("MOLTEN_FIST") || hu.Contains("BREAK")))
+                    if (hAff && (CoopTurnSynergy5_205.CardAppliesVulnerable(hc) || hu.Contains("MOLTEN_FIST")))
                         handHasAffordableVulnOpener = true;
                     if (hAff && !hu.Contains("BATTLE_TRANCE") && (hu.Contains("POMMEL_STRIKE") || hu.Contains("SHRUG_IT_OFF") || hu.Contains("BURNING_PACT") || hu.Contains("OFFERING") || hu.Contains("PILLAGE")))
                         handHasAffordableDrawBeforeTrance = true;
@@ -15123,6 +15151,10 @@ namespace AiTeammate
             {
                 if (cardAppliesVulnerable && handHasAffordableAttack) score += 26.0;
                 else if (!cardAppliesVulnerable && handHasAffordableVulnOpener && isAttackCard && effDamage >= 12.0 && !cardLethalOnTgt) score -= 18.0;
+            }
+            else if (isCoopActiveScoring && target == null && isAllEnemiesCard && cardAppliesVulnerable && handHasAffordableAttack && anyAliveUnvulnNoArtifactEnemy)
+            {
+                score += 26.0;
             }
             if (hasCorruption && card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill)
             {
