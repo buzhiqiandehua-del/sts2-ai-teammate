@@ -423,6 +423,43 @@ namespace AiTeammate
             return result;
         }
 
+        public static TeammateYieldInfo SelectMoreUrgentYield(TeammateYieldInfo currentBest, TeammateYieldInfo candidate)
+        {
+            if (candidate == null || !candidate.Viable) return currentBest ?? new TeammateYieldInfo();
+            if (currentBest == null || !currentBest.Viable) return candidate;
+
+            double candMag = Math.Abs(candidate.ScoreAdjust);
+            double bestMag = Math.Abs(currentBest.ScoreAdjust);
+            if (candMag > bestMag) return candidate;
+            if (candMag < bestMag) return currentBest;
+
+            int candRank = candidate.StealsKill ? 3 : (candidate.PrecisionTrim ? 2 : (candidate.ShouldYield ? 1 : 0));
+            int bestRank = currentBest.StealsKill ? 3 : (currentBest.PrecisionTrim ? 2 : (currentBest.ShouldYield ? 1 : 0));
+            if (candRank > bestRank) return candidate;
+            if (candRank < bestRank) return currentBest;
+
+            return candidate.TeammateFatalDamage > currentBest.TeammateFatalDamage ? candidate : currentBest;
+        }
+
+        public static TeammateYieldInfo EvaluateBestTeammateFatalYield(CombatState cs, Player actor,
+            LearnedValueStore.SimCombatOverlay sim)
+        {
+            var best = new TeammateYieldInfo();
+            if (ObserverMode.IsObserverOnlyActive() || cs == null || cs.Players == null || cs.Players.Count < 2 || actor == null)
+            {
+                return best;
+            }
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player mate = cs.Players[i];
+                if (mate == null || mate == actor) continue;
+                if (mate.Creature == null || !mate.Creature.IsAlive) continue;
+                TeammateYieldInfo yi = EvaluateTeammateFatalYield(cs, actor, mate, sim);
+                best = SelectMoreUrgentYield(best, yi);
+            }
+            return best;
+        }
+
         static string IdBestFatal(Player teammate, Creature target, LearnedValueStore.SimCombatOverlay sim)
         {
             try

@@ -173,6 +173,19 @@ namespace AiTeammate
             return CoopTurnPhase.EndTurn;
         }
 
+        public static ulong PickLowestNetId(IList<ulong> netIds)
+        {
+            if (netIds == null || netIds.Count == 0) return 0UL;
+            ulong lowest = 0UL;
+            for (int i = 0; i < netIds.Count; i++)
+            {
+                ulong nid = netIds[i];
+                if (nid == 0UL) continue;
+                if (lowest == 0UL || nid < lowest) lowest = nid;
+            }
+            return lowest;
+        }
+
         public static ulong PickNextNetIdRoundRobin(IList<ulong> netIds, ulong lastActedNetId)
         {
             if (netIds == null || netIds.Count == 0) return 0UL;
@@ -222,6 +235,27 @@ namespace AiTeammate
             IDictionary<ulong, long> deferStartMs,
             long nowMs)
         {
+            return ShouldActorDeferEndTurn(
+                candidateNetId,
+                teamActors,
+                allAliveEnemiesVulnerable,
+                cyclePlaysByActor,
+                deferCounts,
+                deferStartMs,
+                nowMs,
+                false);
+        }
+
+        public static bool ShouldActorDeferEndTurn(
+            ulong candidateNetId,
+            IList<ActorPhaseSnapshot> teamActors,
+            bool allAliveEnemiesVulnerable,
+            IDictionary<ulong, int> cyclePlaysByActor,
+            IDictionary<ulong, int> deferCounts,
+            IDictionary<ulong, long> deferStartMs,
+            long nowMs,
+            bool deterministicMode)
+        {
             if (candidateNetId == 0UL) return false;
             if (!HasTeammateInSetupOrCycle(candidateNetId, teamActors, allAliveEnemiesVulnerable, cyclePlaysByActor))
             {
@@ -231,10 +265,13 @@ namespace AiTeammate
             if (deferCounts != null) deferCounts.TryGetValue(candidateNetId, out count);
             if (count >= MaxEndTurnDefersPerBot) return false;
 
-            long startMs;
-            if (deferStartMs != null && deferStartMs.TryGetValue(candidateNetId, out startMs) && startMs > 0L)
+            if (!deterministicMode)
             {
-                if ((nowMs - startMs) >= MaxEndTurnDeferMs) return false;
+                long startMs;
+                if (deferStartMs != null && deferStartMs.TryGetValue(candidateNetId, out startMs) && startMs > 0L)
+                {
+                    if ((nowMs - startMs) >= MaxEndTurnDeferMs) return false;
+                }
             }
             return true;
         }
@@ -253,6 +290,36 @@ namespace AiTeammate
             IDictionary<ulong, int> deferCounts,
             IDictionary<ulong, long> deferStartMs,
             long nowMs)
+        {
+            return SelectNextActorCore(
+                candidateActors,
+                teamActors,
+                allAliveEnemiesVulnerable,
+                lastActedNetId,
+                currentCycleOwnerNetId,
+                cyclePlaysByActor,
+                deferCounts,
+                deferStartMs,
+                nowMs,
+                false);
+        }
+
+        /// <summary>
+        /// Deterministic-capable cooperative actor selector.
+        /// When deterministicMode=true, wall-clock timeouts are disabled (count cap only)
+        /// and all same-tier ties break strictly by ascending NetId for 100% seed reproducibility.
+        /// </summary>
+        public static CoopScheduleDecision SelectNextActorCore(
+            IList<ActorPhaseSnapshot> candidateActors,
+            IList<ActorPhaseSnapshot> teamActors,
+            bool allAliveEnemiesVulnerable,
+            ulong lastActedNetId,
+            ulong currentCycleOwnerNetId,
+            IDictionary<ulong, int> cyclePlaysByActor,
+            IDictionary<ulong, int> deferCounts,
+            IDictionary<ulong, long> deferStartMs,
+            long nowMs,
+            bool deterministicMode)
         {
             var result = new CoopScheduleDecision
             {
@@ -285,7 +352,9 @@ namespace AiTeammate
 
             if (lethalIds.Count > 0)
             {
-                result.ChosenNetId = PickNextNetIdRoundRobin(lethalIds, lastActedNetId);
+                result.ChosenNetId = deterministicMode
+                    ? PickLowestNetId(lethalIds)
+                    : PickNextNetIdRoundRobin(lethalIds, lastActedNetId);
                 result.Phase = CoopTurnPhase.LethalBypass;
                 result.Reason = "lethal_bypass";
                 return result;
@@ -307,12 +376,16 @@ namespace AiTeammate
                 }
                 if (weakSetupIds.Count > 0)
                 {
-                    result.ChosenNetId = PickNextNetIdRoundRobin(weakSetupIds, lastActedNetId);
+                    result.ChosenNetId = deterministicMode
+                        ? PickLowestNetId(weakSetupIds)
+                        : PickNextNetIdRoundRobin(weakSetupIds, lastActedNetId);
                     result.Phase = CoopTurnPhase.TeamSetup;
                     result.Reason = "team_setup_weak_first";
                     return result;
                 }
-                result.ChosenNetId = PickNextNetIdRoundRobin(setupIds, lastActedNetId);
+                result.ChosenNetId = deterministicMode
+                    ? PickLowestNetId(setupIds)
+                    : PickNextNetIdRoundRobin(setupIds, lastActedNetId);
                 result.Phase = CoopTurnPhase.TeamSetup;
                 result.Reason = "team_setup";
                 return result;
@@ -332,23 +405,29 @@ namespace AiTeammate
                         }
                     }
                 }
-                result.ChosenNetId = PickNextNetIdRoundRobin(cycleIds, currentCycleOwnerNetId != 0UL ? currentCycleOwnerNetId : lastActedNetId);
+                result.ChosenNetId = deterministicMode
+                    ? PickLowestNetId(cycleIds)
+                    : PickNextNetIdRoundRobin(cycleIds, currentCycleOwnerNetId != 0UL ? currentCycleOwnerNetId : lastActedNetId);
                 result.Phase = CoopTurnPhase.CycleSetup;
                 result.Reason = "cycle_setup_start";
                 return result;
             }
             if (dmgBlockIds.Count > 0)
             {
-                result.ChosenNetId = PickNextNetIdRoundRobin(dmgBlockIds, lastActedNetId);
+                result.ChosenNetId = deterministicMode
+                    ? PickLowestNetId(dmgBlockIds)
+                    : PickNextNetIdRoundRobin(dmgBlockIds, lastActedNetId);
                 result.Phase = CoopTurnPhase.DamageOrBlock;
-                result.Reason = "damage_or_block_rr";
+                result.Reason = deterministicMode ? "damage_or_block_det" : "damage_or_block_rr";
                 return result;
             }
             if (endIds.Count > 0)
             {
-                ulong candEndId = PickNextNetIdRoundRobin(endIds, lastActedNetId);
+                ulong candEndId = deterministicMode
+                    ? PickLowestNetId(endIds)
+                    : PickNextNetIdRoundRobin(endIds, lastActedNetId);
                 IList<ActorPhaseSnapshot> teamScope = (teamActors != null && teamActors.Count > 0) ? teamActors : candidateActors;
-                if (ShouldActorDeferEndTurn(candEndId, teamScope, allAliveEnemiesVulnerable, cyclePlaysByActor, deferCounts, deferStartMs, nowMs))
+                if (ShouldActorDeferEndTurn(candEndId, teamScope, allAliveEnemiesVulnerable, cyclePlaysByActor, deferCounts, deterministicMode ? null : deferStartMs, deterministicMode ? 0L : nowMs, deterministicMode))
                 {
                     result.ChosenNetId = candEndId;
                     result.Phase = CoopTurnPhase.DeferEndTurn;
@@ -769,8 +848,19 @@ namespace AiTeammate
             ulong lastActedBotId,
             long nowMs)
         {
+            return PickNextCombatBot(cs, cm, previousActiveBotId, lastActedBotId, nowMs, false);
+        }
+
+        public static CoopScheduleDecision PickNextCombatBot(
+            CombatState cs,
+            CombatManager cm,
+            ulong previousActiveBotId,
+            ulong lastActedBotId,
+            long nowMs,
+            bool deterministicMode)
+        {
             var empty = new CoopScheduleDecision { ChosenNetId = 0UL, Phase = CoopTurnPhase.EndTurn, ShouldDeferEndTurn = false, Reason = "no_state" };
-            if (cs == null || cm == null || cs.Players == null) return empty;
+            if (ObserverMode.IsObserverOnlyActive() || cs == null || cm == null || cs.Players == null || cs.Players.Count < 2) return empty;
             ResetForNewRound(cs.RoundNumber);
 
             bool allVuln = AllAliveEnemiesVulnerable(cs);
@@ -801,19 +891,21 @@ namespace AiTeammate
                     botSnaps,
                     teamSnaps,
                     allVuln,
-                    lastActedBotId,
+                    deterministicMode ? 0UL : lastActedBotId,
                     _activeCycleOwnerNetId,
                     _cyclePlaysInRound,
                     _endTurnDefers,
-                    _endTurnDeferStartMs,
-                    nowMs);
+                    deterministicMode ? null : _endTurnDeferStartMs,
+                    deterministicMode ? 0L : nowMs,
+                    deterministicMode);
 
                 if (decision.Phase == CoopTurnPhase.DeferEndTurn && decision.ChosenNetId != 0UL)
                 {
                     int curDefers;
                     _endTurnDefers.TryGetValue(decision.ChosenNetId, out curDefers);
                     _endTurnDefers[decision.ChosenNetId] = curDefers + 1;
-                    if (!_endTurnDeferStartMs.ContainsKey(decision.ChosenNetId) || _endTurnDeferStartMs[decision.ChosenNetId] <= 0L)
+                    if (!deterministicMode
+                        && (!_endTurnDeferStartMs.ContainsKey(decision.ChosenNetId) || _endTurnDeferStartMs[decision.ChosenNetId] <= 0L))
                     {
                         _endTurnDeferStartMs[decision.ChosenNetId] = nowMs;
                     }
@@ -832,16 +924,80 @@ namespace AiTeammate
 
             if (shouldLog)
             {
-                try
+                BattleTraceRecorder.SafePrint(string.Format(
+                    "[AiTeammate][Coord] coop-phase-pick round={0} owner=P{1} phase={2} prev=P{3}{4}",
+                    cs.RoundNumber,
+                    decision.ChosenNetId,
+                    decision.Phase.ToString(),
+                    previousActiveBotId,
+                    deterministicMode ? " det=1" : ""));
+            }
+            return decision;
+        }
+
+        /// <summary>
+        /// Deterministic team-wide (P1..P4) cooperative scheduler for headless multiplayer combat.
+        /// Uses ascending NetId tie-break and count-only DeferEndTurn caps (zero wall-clock dependency).
+        /// </summary>
+        public static CoopScheduleDecision PickNextHeadlessTeamActor(CombatState cs, CombatManager cm)
+        {
+            var empty = new CoopScheduleDecision { ChosenNetId = 0UL, Phase = CoopTurnPhase.EndTurn, ShouldDeferEndTurn = false, Reason = "no_state" };
+            if (ObserverMode.IsObserverOnlyActive() || cs == null || cm == null || cs.Players == null || cs.Players.Count < 2) return empty;
+            ResetForNewRound(cs.RoundNumber);
+
+            bool allVuln = AllAliveEnemiesVulnerable(cs);
+            var allSnaps = new List<ActorPhaseSnapshot>(cs.Players.Count);
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player p = cs.Players[i];
+                if (p == null) continue;
+                allSnaps.Add(BuildPlayerSnapshot(cs, cm, p));
+            }
+
+            CoopScheduleDecision decision;
+            bool shouldLog = false;
+            ulong prevLoggedOwner = 0UL;
+            lock (_stateLock)
+            {
+                prevLoggedOwner = _lastLoggedOwnerNetId;
+                decision = SelectNextActorCore(
+                    allSnaps,
+                    allSnaps,
+                    allVuln,
+                    0UL,
+                    _activeCycleOwnerNetId,
+                    _cyclePlaysInRound,
+                    _endTurnDefers,
+                    null,
+                    0L,
+                    true);
+
+                if (decision.Phase == CoopTurnPhase.DeferEndTurn && decision.ChosenNetId != 0UL)
                 {
-                    Godot.GD.Print(string.Format(
-                        "[AiTeammate][Coord] coop-phase-pick round={0} owner=P{1} phase={2} prev=P{3}",
-                        cs.RoundNumber,
-                        decision.ChosenNetId,
-                        decision.Phase.ToString(),
-                        previousActiveBotId));
+                    int curDefers;
+                    _endTurnDefers.TryGetValue(decision.ChosenNetId, out curDefers);
+                    _endTurnDefers[decision.ChosenNetId] = curDefers + 1;
                 }
-                catch { }
+
+                if (_lastLoggedPhaseRound != cs.RoundNumber
+                    || _lastLoggedOwnerNetId != decision.ChosenNetId
+                    || _lastLoggedPhase != decision.Phase)
+                {
+                    _lastLoggedPhaseRound = cs.RoundNumber;
+                    _lastLoggedOwnerNetId = decision.ChosenNetId;
+                    _lastLoggedPhase = decision.Phase;
+                    shouldLog = decision.ChosenNetId != 0UL;
+                }
+            }
+
+            if (shouldLog)
+            {
+                BattleTraceRecorder.SafePrint(string.Format(
+                    "[AiTeammate][Coord] coop-phase-pick round={0} owner=P{1} phase={2} prev=P{3} det=1 headlessTeam=1",
+                    cs.RoundNumber,
+                    decision.ChosenNetId,
+                    decision.Phase.ToString(),
+                    prevLoggedOwner));
             }
             return decision;
         }

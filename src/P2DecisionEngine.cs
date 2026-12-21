@@ -5555,17 +5555,11 @@ namespace AiTeammate
                     metaScalingTerminalAdjust178 += MetaScalingCardPolicy.ScoreUnplayedMetaCards(
                         remainingHand178, node.Energy, 1, true);
                 }
-                if (cs != null && cs.Players != null)
+                if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
                 {
-                    for (int pi178 = 0; pi178 < cs.Players.Count; pi178++)
-                    {
-                        var mate178 = cs.Players[pi178];
-                        if (mate178 == null || mate178 == actor) continue;
-                        TeammateYieldInfo yi178 = MetaScalingCardPolicy.EvaluateTeammateFatalYield(
-                            cs, actor, mate178, node.Sim);
-                        metaScalingTerminalAdjust178 += yi178.ScoreAdjust;
-                        break;
-                    }
+                    TeammateYieldInfo yi178 = MetaScalingCardPolicy.EvaluateBestTeammateFatalYield(
+                        cs, actor, node.Sim);
+                    metaScalingTerminalAdjust178 += yi178.ScoreAdjust;
                 }
             }
             catch { }

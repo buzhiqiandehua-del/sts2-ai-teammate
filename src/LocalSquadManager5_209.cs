@@ -236,12 +236,26 @@ namespace AiTeammate
             return best;
         }
 
-        public static CoopPhaseScheduler5_232.CoopScheduleDecision LastPhaseDecision { get; private set; }
+        public static bool IsHeadlessLegacyOrderEnabled()
+        {
+            try
+            {
+                string env = Environment.GetEnvironmentVariable("AITEAMMATE_HEADLESS_LEGACY_ORDER");
+                return !string.IsNullOrEmpty(env) && env.Trim() == "1";
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] read AITEAMMATE_HEADLESS_LEGACY_ORDER failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static CoopPhaseScheduler5_232.CoopScheduleDecision LastPhaseDecision { get; set; }
 
         public static Player PickNextActiveCombatBot(CombatState cs, CombatManager cm)
         {
-            if (cs == null || cm == null || cs.Players == null) return null;
-            if (ObserverMode.IsObserverOnlyActive() || !HybridRoomRoster.HasAnyManagedAiBot()) return null;
+            if (ObserverMode.IsObserverOnlyActive() || cs == null || cm == null || cs.Players == null || cs.Players.Count < 2) return null;
+            if (!HybridRoomRoster.HasAnyManagedAiBot()) return null;
 
             // Defensive backstop: even if SetupPlayerTurnPostfix was skipped, never carry a bot
             // cursor across a round or combat boundary.
@@ -249,39 +263,67 @@ namespace AiTeammate
 
             if (HeadlessClimbRuntime.IsHeadlessActive)
             {
-                var botSnaps = new List<BotTurnSnapshot>();
-                for (int i = 0; i < cs.Players.Count; i++)
+                if (IsHeadlessLegacyOrderEnabled())
                 {
-                    Player bp = cs.Players[i];
-                    if (bp == null || !IsAiBot(bp)) continue;
-                    bool alive = bp.Creature != null && bp.Creature.IsAlive && bp.Creature.CurrentHp > 0;
-                    bool ready = true;
-                    try { ready = cm.IsPlayerReadyToEndTurn(bp); } catch { ready = true; }
-                    botSnaps.Add(new BotTurnSnapshot
+                    var botSnaps = new List<BotTurnSnapshot>();
+                    for (int i = 0; i < cs.Players.Count; i++)
                     {
-                        NetId = bp.NetId,
-                        IsAlive = alive,
-                        IsReadyToEndTurn = ready
-                    });
+                        Player bp = cs.Players[i];
+                        if (bp == null || !IsAiBot(bp)) continue;
+                        bool alive = bp.Creature != null && bp.Creature.IsAlive && bp.Creature.CurrentHp > 0;
+                        bool ready = true;
+                        try { ready = cm.IsPlayerReadyToEndTurn(bp); }
+                        catch (Exception ex)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] IsPlayerReadyToEndTurn failed: " + ex.Message);
+                            ready = true;
+                        }
+                        botSnaps.Add(new BotTurnSnapshot
+                        {
+                            NetId = bp.NetId,
+                            IsAlive = alive,
+                            IsReadyToEndTurn = ready
+                        });
+                    }
+                    ulong detBotId = PickNextHeadlessSlot(botSnaps);
+                    LastPhaseDecision = new CoopPhaseScheduler5_232.CoopScheduleDecision
+                    {
+                        ChosenNetId = detBotId,
+                        Phase = detBotId != 0UL ? CoopPhaseScheduler5_232.CoopTurnPhase.DamageOrBlock : CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn,
+                        ShouldDeferEndTurn = false,
+                        Reason = "headless_sequential"
+                    };
+                    if (detBotId != _activeCombatBotNetId)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2} mode=legacy",
+                            cs.RoundNumber, detBotId, _activeCombatBotNetId));
+                    }
+                    _activeCombatBotNetId = detBotId;
+                    if (detBotId == 0UL) return null;
+                    for (int i = 0; i < cs.Players.Count; i++)
+                    {
+                        if (cs.Players[i] != null && cs.Players[i].NetId == detBotId) return cs.Players[i];
+                    }
+                    return null;
                 }
-                ulong detBotId = PickNextHeadlessSlot(botSnaps);
-                LastPhaseDecision = new CoopPhaseScheduler5_232.CoopScheduleDecision
+
+                var detDecision = CoopPhaseScheduler5_232.PickNextCombatBot(cs, cm, _activeCombatBotNetId, _lastActedBotNetId, 0L, true);
+                LastPhaseDecision = detDecision;
+                if (detDecision.ShouldDeferEndTurn)
                 {
-                    ChosenNetId = detBotId,
-                    Phase = detBotId != 0UL ? CoopPhaseScheduler5_232.CoopTurnPhase.DamageOrBlock : CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn,
-                    ShouldDeferEndTurn = false,
-                    Reason = "headless_sequential"
-                };
-                if (detBotId != _activeCombatBotNetId)
-                {
-                    Godot.GD.Print(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2}",
-                        cs.RoundNumber, detBotId, _activeCombatBotNetId));
+                    return null;
                 }
-                _activeCombatBotNetId = detBotId;
-                if (detBotId == 0UL) return null;
+                ulong nextDetId = detDecision.ChosenNetId;
+                if (nextDetId != _activeCombatBotNetId)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2} mode=det_phase",
+                        cs.RoundNumber, nextDetId, _activeCombatBotNetId));
+                }
+                _activeCombatBotNetId = nextDetId;
+                if (nextDetId == 0UL) return null;
                 for (int i = 0; i < cs.Players.Count; i++)
                 {
-                    if (cs.Players[i] != null && cs.Players[i].NetId == detBotId) return cs.Players[i];
+                    if (cs.Players[i] != null && cs.Players[i].NetId == nextDetId) return cs.Players[i];
                 }
                 return null;
             }

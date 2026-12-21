@@ -4062,7 +4062,14 @@ namespace AiTeammate
                 _autoTestNextActionAt = now + ActionDelay(0.65);
                 var p1CardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(bestCard, p1, p1AllVuln);
                 CoopPhaseScheduler5_232.NotifyCardPlayed(cs.RoundNumber, p1.NetId, p1CardPhase);
-                if (p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
+                if (HeadlessClimbRuntime.IsHeadlessActive
+                    && !ObserverMode.IsObserverOnlyActive()
+                    && cs.Players != null
+                    && cs.Players.Count >= 2)
+                {
+                    InvalidateBotCombatPlans("headless-p1-card-" + p1CardPhase);
+                }
+                else if (p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
                     || p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.CycleSetup
                     || IsDebuffOrSetupCard(bestCard))
                 {
@@ -5802,6 +5809,14 @@ namespace AiTeammate
             return true;
         }
 
+        private static bool CanSwapLocalContextForBot(Player bot)
+        {
+            if (ObserverMode.IsObserverOnlyActive()) return false;
+            if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return false;
+            if (bot != null && HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(bot)) return false;
+            return true;
+        }
+
         private static bool TryDispatchBotActionStep(
             CombatState cs,
             Player p2,
@@ -5832,16 +5847,25 @@ namespace AiTeammate
                 _lastDispatchedPotionBotId = p2.NetId;
                 _lastDispatchedPotion = nextPlay.PotionModel;
                 _lastDispatchedPotionRound = cs.RoundNumber;
-                ulong? prevNetId = LocalContext.NetId;
+                bool allowPotCtxSwap = CanSwapLocalContextForBot(p2);
+                ulong? prevNetId = allowPotCtxSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedPotCtx = false;
                 try
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2.NetId; }
+                    if (allowPotCtxSwap)
+                    {
+                        LocalContext.NetId = p2.NetId;
+                        swappedPotCtx = true;
+                    }
                     var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(nextPlay.PotionModel, nextPlay.TargetCreature, true);
                     RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(potAct);
                 }
                 finally
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    if (swappedPotCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevNetId;
+                    }
                 }
                 _p2LastPotionRound = cs.RoundNumber;
                 _p2LastPotionTicks = nowTicks;
@@ -5864,10 +5888,16 @@ namespace AiTeammate
             {
                 int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
                 CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, p2);
-                ulong? prevNetId = LocalContext.NetId;
+                bool allowCardCtxSwap = CanSwapLocalContextForBot(p2);
+                ulong? prevNetId = allowCardCtxSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedCardCtx = false;
                 try
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2.NetId; }
+                    if (allowCardCtxSwap)
+                    {
+                        LocalContext.NetId = p2.NetId;
+                        swappedCardCtx = true;
+                    }
                     var action = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(nextPlay.CardModel, nextPlay.TargetCreature);
                     RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(action);
                     string stepActorTag = (HeadlessClimbRuntime.IsHeadlessActive && p2 != null && p2.NetId >= 2UL)
@@ -5886,7 +5916,10 @@ namespace AiTeammate
                 }
                 finally
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    if (swappedCardCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevNetId;
+                    }
                 }
                 CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(p2.NetId, nextPlay.CardModel, cs.RoundNumber, combatGen, beforeFp);
                 _p2LastPlayedCardInstance = nextPlay.CardModel;
@@ -5896,7 +5929,14 @@ namespace AiTeammate
                 LocalSquadManager5_209.RecordCombatBotActed(p2.NetId);
                 var botCardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(nextPlay.CardModel, p2, CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs));
                 CoopPhaseScheduler5_232.NotifyCardPlayed(cs.RoundNumber, p2.NetId, botCardPhase);
-                if (botCardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
+                if (HeadlessClimbRuntime.IsHeadlessActive
+                    && !ObserverMode.IsObserverOnlyActive()
+                    && cs.Players != null
+                    && cs.Players.Count >= 2)
+                {
+                    InvalidateBotCombatPlans("headless-bot-card-" + botCardPhase);
+                }
+                else if (botCardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
                     || botCardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.CycleSetup
                     || IsDebuffOrSetupCard(nextPlay.CardModel))
                 {
@@ -6269,16 +6309,25 @@ namespace AiTeammate
                 }
                 else
                 {
-                    ulong? prevNetId = LocalContext.NetId;
+                    bool allowUndoCtxSwap = CanSwapLocalContextForBot(bot);
+                    ulong? prevNetId = allowUndoCtxSwap ? LocalContext.NetId : (ulong?)null;
+                    bool swappedUndoCtx = false;
                     try
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                        if (allowUndoCtxSwap)
+                        {
+                            LocalContext.NetId = bot.NetId;
+                            swappedUndoCtx = true;
+                        }
                         var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
                         RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
                     }
                     finally
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                        if (swappedUndoCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                        {
+                            LocalContext.NetId = prevNetId;
+                        }
                     }
                 }
 
@@ -6345,16 +6394,25 @@ namespace AiTeammate
                 }
                 else
                 {
-                    ulong? prevNetId = LocalContext.NetId;
+                    bool allowUndoCtxSwap = CanSwapLocalContextForBot(bot);
+                    ulong? prevNetId = allowUndoCtxSwap ? LocalContext.NetId : (ulong?)null;
+                    bool swappedUndoCtx = false;
                     try
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                        if (allowUndoCtxSwap)
+                        {
+                            LocalContext.NetId = bot.NetId;
+                            swappedUndoCtx = true;
+                        }
                         var undoAct = new MegaCrit.Sts2.Core.GameActions.UndoEndPlayerTurnAction(bot, ResolvePlayerTurnNumber(bot, cs));
                         RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(undoAct);
                     }
                     finally
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                        if (swappedUndoCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                        {
+                            LocalContext.NetId = prevNetId;
+                        }
                     }
                 }
 
@@ -6395,16 +6453,25 @@ namespace AiTeammate
             _lastDispatchedPotion = plan.Potion;
             _lastDispatchedPotionRound = cs.RoundNumber;
 
-            ulong? prevPotNetId = LocalContext.NetId;
+            bool allowRescuePotCtxSwap = CanSwapLocalContextForBot(bot);
+            ulong? prevPotNetId = allowRescuePotCtxSwap ? LocalContext.NetId : (ulong?)null;
+            bool swappedRescuePotCtx = false;
             try
             {
-                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = bot.NetId; }
+                if (allowRescuePotCtxSwap)
+                {
+                    LocalContext.NetId = bot.NetId;
+                    swappedRescuePotCtx = true;
+                }
                 var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(plan.Potion, plan.TargetCreature, true);
                 RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(potAct);
             }
             finally
             {
-                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevPotNetId; }
+                if (swappedRescuePotCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                {
+                    LocalContext.NetId = prevPotNetId;
+                }
             }
 
             P1EmergencyPotionRescue.MarkRescuePotionExecuted(combatGen, cs.RoundNumber, bot.NetId, nowMs);
@@ -6496,16 +6563,25 @@ namespace AiTeammate
             if (TurnCoordinator.TryRegisterP2EndTurnForRound(idleBot.NetId, cs.RoundNumber, "SoloSurvivorIdleRecovery", out dedupReason))
             {
                 int endTurnNumber = ResolvePlayerTurnNumber(idleBot, cs);
-                ulong? prevEndNetId = LocalContext.NetId;
+                bool allowIdleEndCtxSwap = CanSwapLocalContextForBot(idleBot);
+                ulong? prevEndNetId = allowIdleEndCtxSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedIdleEndCtx = false;
                 try
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = idleBot.NetId; }
+                    if (allowIdleEndCtxSwap)
+                    {
+                        LocalContext.NetId = idleBot.NetId;
+                        swappedIdleEndCtx = true;
+                    }
                     var endAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(idleBot, endTurnNumber);
                     RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(endAct);
                 }
                 finally
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevEndNetId; }
+                    if (swappedIdleEndCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevEndNetId;
+                    }
                 }
                 TurnCoordinator.HasCompletedDeploymentThisTurn = true;
                 RecordBotEndTurnSnapshot(idleBot, cs);
@@ -6520,6 +6596,56 @@ namespace AiTeammate
 
         private static double _p1DragDeferStartedAtSec = 0.0;
         public const double MaxP1DragDeferSec = 4.0;
+        private static double _renderBusyWaitStartedAtSec = 0.0;
+        private static double _lastRenderBusyLogAtSec = -10.0;
+        public const double MaxRenderBusyWaitSec = 8.0;
+
+        public static bool ShouldWaitForRenderActionOrOverlay(
+            bool isHeadless,
+            bool executorRunning,
+            int overlayScreenCount,
+            double busyWaitSec,
+            double maxWaitSec)
+        {
+            if (isHeadless) return false;
+            if (!executorRunning && overlayScreenCount <= 0) return false;
+            if (maxWaitSec > 0.0 && busyWaitSec >= maxWaitSec) return false;
+            return true;
+        }
+
+        private static bool IsRenderActionOrOverlayBusySafe(out bool executorRunning, out int overlayScreenCount)
+        {
+            executorRunning = false;
+            overlayScreenCount = 0;
+            try
+            {
+                if (RunManager.Instance != null)
+                {
+                    var actionExecutor = RunManager.Instance.ActionExecutor;
+                    if (actionExecutor != null && actionExecutor.IsRunning)
+                    {
+                        executorRunning = true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] render-busy actionExecutor probe failed: " + ex.Message);
+            }
+            try
+            {
+                var stack = MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance;
+                if (stack != null && GodotObject.IsInstanceValid(stack) && stack.ScreenCount > 0)
+                {
+                    overlayScreenCount = stack.ScreenCount;
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] render-busy overlay probe failed: " + ex.Message);
+            }
+            return executorRunning || overlayScreenCount > 0;
+        }
         private static double _lastMobileSearchAtSec = -10.0;
         public const double MobileSmoothSearchCooldownSec = 0.25;
 
@@ -6595,6 +6721,8 @@ namespace AiTeammate
             CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
             P1EmergencyPotionRescue.ResetAll();
             ResetP1DragDeferState();
+            _renderBusyWaitStartedAtSec = 0.0;
+            _lastRenderBusyLogAtSec = -10.0;
             ResetMobileSmoothSearchCooldown();
         }
 
@@ -6646,6 +6774,46 @@ namespace AiTeammate
             {
                 _playPhaseIdleSinceSec = 0.0;
                 return false;
+            }
+            if (!ObserverMode.IsObserverOnlyActive()
+                && cs.Players != null
+                && cs.Players.Count >= 2
+                && !HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                bool execRunning;
+                int overlayCount;
+                if (IsRenderActionOrOverlayBusySafe(out execRunning, out overlayCount))
+                {
+                    if (_renderBusyWaitStartedAtSec <= 0.0)
+                    {
+                        _renderBusyWaitStartedAtSec = now;
+                    }
+                    double busyWaitSec = now - _renderBusyWaitStartedAtSec;
+                    if (ShouldWaitForRenderActionOrOverlay(false, execRunning, overlayCount, busyWaitSec, MaxRenderBusyWaitSec))
+                    {
+                        if ((now - _lastRenderBusyLogAtSec) >= 2.0)
+                        {
+                            _lastRenderBusyLogAtSec = now;
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "[AiTeammate][Coord] render-busy-wait executorRunning={0} overlayScreens={1} waitSec={2:F1}",
+                                execRunning, overlayCount, busyWaitSec));
+                        }
+                        return false;
+                    }
+                    if ((now - _lastRenderBusyLogAtSec) >= 2.0)
+                    {
+                        _lastRenderBusyLogAtSec = now;
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            "[AiTeammate][Watchdog] render-busy-wait-cap-reached executorRunning={0} overlayScreens={1} waitSec={2:F1}",
+                            execRunning, overlayCount, busyWaitSec));
+                    }
+                }
+                else
+                {
+                    _renderBusyWaitStartedAtSec = 0.0;
+                }
             }
             if (FlowCoordinator.CheckCombatReviewPause(cs)) return false;
 
@@ -6727,16 +6895,25 @@ namespace AiTeammate
                     && TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, "StallWatchdog8s", out wdDedup))
                 {
                     int wdTurn = ResolvePlayerTurnNumber(p2, cs);
-                    ulong? prevWdNetId = LocalContext.NetId;
+                    bool allowWdCtxSwap = CanSwapLocalContextForBot(p2);
+                    ulong? prevWdNetId = allowWdCtxSwap ? LocalContext.NetId : (ulong?)null;
+                    bool swappedWdCtx = false;
                     try
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2.NetId; }
+                        if (allowWdCtxSwap)
+                        {
+                            LocalContext.NetId = p2.NetId;
+                            swappedWdCtx = true;
+                        }
                         var wdEndAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(p2, wdTurn);
                         RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(wdEndAct);
                     }
                     finally
                     {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevWdNetId; }
+                        if (swappedWdCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                        {
+                            LocalContext.NetId = prevWdNetId;
+                        }
                     }
                     RecordBotEndTurnSnapshot(p2, cs);
                     InvalidateBotCombatPlans("watchdog-8s-endturn");
@@ -7130,16 +7307,25 @@ namespace AiTeammate
                 return false;
             }
 
-            ulong? prevEndNetId = LocalContext.NetId;
+            bool allowEndCtxSwap = CanSwapLocalContextForBot(p2);
+            ulong? prevEndNetId = allowEndCtxSwap ? LocalContext.NetId : (ulong?)null;
+            bool swappedEndCtx = false;
             try
             {
-                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = p2.NetId; }
+                if (allowEndCtxSwap)
+                {
+                    LocalContext.NetId = p2.NetId;
+                    swappedEndCtx = true;
+                }
                 var endAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(p2, endTurnNumber);
                 RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(endAct);
             }
             finally
             {
-                if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevEndNetId; }
+                if (swappedEndCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                {
+                    LocalContext.NetId = prevEndNetId;
+                }
             }
             botEndTurnGuard.Observe(endTurnNumber);
             TurnCoordinator.HasCompletedDeploymentThisTurn = true;
@@ -7393,6 +7579,10 @@ namespace AiTeammate
                         if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
                     }
                     _autoTestNextActionAt = now + ActionDelay(0.25);
+                    if (!ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
+                    {
+                        InvalidateBotCombatPlans("headless-p1-potion");
+                    }
                     LogInfo(string.Format("[AiTeammate][Potion] P1 used potion={0} slot={1} target={2} score={3:F1}",
                         bestPot.Id != null ? bestPot.Id.Entry : "unknown",
                         bestPotSlot,
@@ -7436,7 +7626,14 @@ namespace AiTeammate
                 _autoTestNextActionAt = now + ActionDelay(0.25);
                 var p1CardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(bestCard, p1, CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs));
                 CoopPhaseScheduler5_232.NotifyCardPlayed(cs.RoundNumber, p1.NetId, p1CardPhase);
-                if (p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
+                if (HeadlessClimbRuntime.IsHeadlessActive
+                    && !ObserverMode.IsObserverOnlyActive()
+                    && cs.Players != null
+                    && cs.Players.Count >= 2)
+                {
+                    InvalidateBotCombatPlans("headless-p1-card-" + p1CardPhase);
+                }
+                else if (p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.TeamSetup
                     || p1CardPhase == CoopPhaseScheduler5_232.CoopTurnPhase.CycleSetup
                     || IsDebuffOrSetupCard(bestCard))
                 {
@@ -7586,25 +7783,39 @@ namespace AiTeammate
                 return true;
             }
 
-            var slots = new List<LocalSquadManager5_209.BotTurnSnapshot>(cs.Players != null ? cs.Players.Count : 0);
-            if (cs.Players != null)
+            ulong nextSlotId = 0UL;
+            bool useDeterministicCoopScheduler = !ObserverMode.IsObserverOnlyActive()
+                && cs.Players != null
+                && cs.Players.Count >= 2
+                && !LocalSquadManager5_209.IsHeadlessLegacyOrderEnabled();
+            if (useDeterministicCoopScheduler)
             {
-                for (int i = 0; i < cs.Players.Count; i++)
-                {
-                    Player pl = cs.Players[i];
-                    if (pl == null) continue;
-                    bool alive = pl.Creature != null && pl.Creature.IsAlive && pl.Creature.CurrentHp > 0;
-                    bool ready = true;
-                    try { ready = cm.IsPlayerReadyToEndTurn(pl); } catch { ready = true; }
-                    slots.Add(new LocalSquadManager5_209.BotTurnSnapshot
-                    {
-                        NetId = pl.NetId,
-                        IsAlive = alive,
-                        IsReadyToEndTurn = ready
-                    });
-                }
+                var schedDecision = CoopPhaseScheduler5_232.PickNextHeadlessTeamActor(cs, cm);
+                LocalSquadManager5_209.LastPhaseDecision = schedDecision;
+                nextSlotId = schedDecision.ShouldDeferEndTurn ? 0UL : schedDecision.ChosenNetId;
             }
-            ulong nextSlotId = LocalSquadManager5_209.PickNextHeadlessSlot(slots);
+            else
+            {
+                var slots = new List<LocalSquadManager5_209.BotTurnSnapshot>(cs.Players != null ? cs.Players.Count : 0);
+                if (cs.Players != null)
+                {
+                    for (int i = 0; i < cs.Players.Count; i++)
+                    {
+                        Player pl = cs.Players[i];
+                        if (pl == null) continue;
+                        bool alive = pl.Creature != null && pl.Creature.IsAlive && pl.Creature.CurrentHp > 0;
+                        bool ready = true;
+                        try { ready = cm.IsPlayerReadyToEndTurn(pl); } catch { ready = true; }
+                        slots.Add(new LocalSquadManager5_209.BotTurnSnapshot
+                        {
+                            NetId = pl.NetId,
+                            IsAlive = alive,
+                            IsReadyToEndTurn = ready
+                        });
+                    }
+                }
+                nextSlotId = LocalSquadManager5_209.PickNextHeadlessSlot(slots);
+            }
             if (nextSlotId == 0UL) return false;
 
             if (_headlessLastSlotRound != cs.RoundNumber || _headlessLastSlotGen != curCombatGen || _headlessLastSlotNetId != nextSlotId)
