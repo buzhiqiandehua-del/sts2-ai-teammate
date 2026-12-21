@@ -619,8 +619,9 @@ def main() -> int:
           and "NetReadyToBeginEnemyTurnAction" in cs_bridge and "TryDrainPendingCombatSyncRetries" in cs_bridge,
           "HybridMultiplayerHostBridge implements CombatSync retry + EnemyTurnReady auto-reply")
     check("panel.AnchorLeft = 1f;" in cs_bridge and "panel.AnchorRight = 1f;" in cs_bridge
-          and "panel.OffsetTop = 108f;" in cs_bridge and "new Vector2(24f, 150f)" not in cs_bridge,
-          "InjectHybridLobbyUi uses top-right anchor (below AI [+]) without top-left overlap")
+          and "float topMargin = 108f + safeInsetTop;" in cs_bridge and "panel.OffsetTop = topMargin;" in cs_bridge
+          and "new Vector2(24f, 150f)" not in cs_bridge,
+          "InjectHybridLobbyUi uses top-right anchor (below AI [+] + safeInsetTop) without top-left overlap")
 
     cs_mod = (REPO / "src" / "AiTeammateMod.cs").read_text(encoding="utf-8")
     check("ResolveManagedBotActionOwner(" in cs_mod and "LocalContext.NetId = p1NetId;" in cs_mod,

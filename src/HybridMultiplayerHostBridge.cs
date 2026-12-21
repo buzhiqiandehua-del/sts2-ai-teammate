@@ -497,6 +497,8 @@ namespace AiTeammate
         private static readonly List<string> _recentExceptions = new List<string>(16);
         private static readonly PacketWriter _sharedWriter = new PacketWriter();
         private static readonly PacketReader _sharedReader = new PacketReader();
+        private static readonly FieldInfo _fieldHostMessageBus = typeof(NetHostGameService).GetField("_messageBus", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly MethodInfo _mSerializeTypedViaBus = typeof(HybridVirtualPeerPump).GetMethod("SerializeTypedViaBus", BindingFlags.Static | BindingFlags.NonPublic);
         private static bool _isFlushing = false;
         private static int _totalEnqueuedCount = 0;
         private static int _totalFlushedCount = 0;
@@ -702,6 +704,39 @@ namespace AiTeammate
             }
         }
 
+        private static byte[] SerializeTypedViaBus<T>(NetMessageBus bus, ulong senderId, T message) where T : INetMessage
+        {
+            int len = 0;
+            byte[] buf = bus.SerializeMessage<T>(senderId, message, out len);
+            if (buf == null || len <= 0 || buf.Length < len) return null;
+            byte[] copy = new byte[len];
+            Buffer.BlockCopy(buf, 0, copy, 0, len);
+            return copy;
+        }
+
+        private static byte[] SerializeBotMessagePacketForHost(NetHostGameService hostSvc, INetMessage message, ulong senderId)
+        {
+            if (message == null || senderId == 0UL) return null;
+            if (hostSvc != null && _fieldHostMessageBus != null && _mSerializeTypedViaBus != null)
+            {
+                try
+                {
+                    NetMessageBus bus = _fieldHostMessageBus.GetValue(hostSvc) as NetMessageBus;
+                    if (bus != null)
+                    {
+                        MethodInfo concrete = _mSerializeTypedViaBus.MakeGenericMethod(message.GetType());
+                        byte[] busBytes = concrete.Invoke(null, new object[] { bus, senderId, message }) as byte[];
+                        if (busBytes != null && busBytes.Length >= 9)
+                        {
+                            return busBytes;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return SerializeBotMessagePacket(message, senderId);
+        }
+
         public static bool EnqueueBotMessageToHost(NetHostGameService hostSvc, ulong botNetId, INetMessage message, string tag = null, int channel = 0)
         {
             if (hostSvc == null) hostSvc = HybridRoomRoster.GetActiveHostService();
@@ -710,7 +745,7 @@ namespace AiTeammate
             {
                 return false;
             }
-            byte[] packetBytes = SerializeBotMessagePacket(message, botNetId);
+            byte[] packetBytes = SerializeBotMessagePacketForHost(hostSvc, message, botNetId);
             if (packetBytes == null || packetBytes.Length < 9) return false;
 
             NetTransferMode mode = NetTransferMode.Reliable;
@@ -2950,6 +2985,7 @@ namespace AiTeammate
                     failReason = "missing-HandshakeSucceeded";
                     return false;
                 }
+                RitsuLibNetChecksumCompat.NotifyHostVirtualPeerConnected(hostSvc, assignedNetId);
                 mHandshakeOk.Invoke(hostSvc, new object[] { assignedNetId, hostSvc.LocalVersion });
             }
             catch (Exception exHs)
@@ -3427,6 +3463,7 @@ namespace AiTeammate
                     {
                         try
                         {
+                            RitsuLibNetChecksumCompat.NotifyHostVirtualPeerConnected(hostSvc, botNetId);
                             mHandshakeOk.Invoke(hostSvc, new object[] { botNetId, hostSvc.LocalVersion });
                         }
                         catch (Exception exHs)

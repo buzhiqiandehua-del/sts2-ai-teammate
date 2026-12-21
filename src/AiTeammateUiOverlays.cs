@@ -392,6 +392,25 @@ namespace AiTeammate
 
 		private Vector2 _dragOffset = Vector2.Zero;
 
+		private Vector2 _touchDragStartPanelPos = Vector2.Zero;
+
+		private const float TouchDragThresholdPx = 6f;
+
+		public static void ComputeTouchDragUpdate(
+			Vector2 currentPanelPos,
+			Vector2 dragAnchorLocal,
+			Vector2 currentTouchLocal,
+			Vector2 touchStartPanelPos,
+			float thresholdPx,
+			out Vector2 nextPanelPos,
+			out bool crossedThreshold)
+		{
+			Vector2 delta = currentTouchLocal - dragAnchorLocal;
+			nextPanelPos = currentPanelPos + delta;
+			Vector2 totalMove = nextPanelPos - touchStartPanelPos;
+			crossedThreshold = (totalMove.X * totalMove.X + totalMove.Y * totalMove.Y) >= (thresholdPx * thresholdPx);
+		}
+
 		private static bool _hotkeysRegistered = false;
 
 		private static CombatState _lastObservedTreeCombatRef;
@@ -780,8 +799,8 @@ namespace AiTeammate
 				if (touch.Pressed)
 				{
 					_isDragging = true;
-					_hasUserDragged = true;
-					_dragOffset = touch.Position - _panel.Position;
+					_dragOffset = touch.Position;
+					_touchDragStartPanelPos = _panel.Position;
 				}
 				else
 				{
@@ -791,8 +810,21 @@ namespace AiTeammate
 			InputEventScreenDrag drag = @event as InputEventScreenDrag;
 			if (drag != null && _isDragging)
 			{
-				Vector2 position = drag.Position - _dragOffset;
-				ClampPanelPositionToViewport(position);
+				Vector2 nextPos;
+				bool crossed;
+				ComputeTouchDragUpdate(
+					_panel.Position,
+					_dragOffset,
+					drag.Position,
+					_touchDragStartPanelPos,
+					TouchDragThresholdPx,
+					out nextPos,
+					out crossed);
+				ClampPanelPositionToViewport(nextPos);
+				if (crossed)
+				{
+					_hasUserDragged = true;
+				}
 			}
 		}
 
