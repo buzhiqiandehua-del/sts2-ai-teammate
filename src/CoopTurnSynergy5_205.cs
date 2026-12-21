@@ -348,7 +348,8 @@ namespace AiTeammate
                         }
                     }
                 }
-                if (vulnTgt != null && vulnTgt.IsAlive && vulnTgt.CurrentHp > 0)
+                if (vulnTgt != null && vulnTgt.IsAlive && vulnTgt.CurrentHp > 0
+                    && !CoopIntentBlackboard5_320.IsEnemyDebuffCoveredByTeammate(cs, actor.NetId, vulnTgt, false))
                 {
                     bool alreadyVuln = LearnedValueStore.HasPowerExact(vulnTgt, "VULNERABLE_POWER", "VulnerablePower");
                     double effHp = vulnTgt.CurrentHp + vulnTgt.Block;
@@ -359,7 +360,8 @@ namespace AiTeammate
             // 2. Team-Aware Weak / StrengthLoss (aggregate across all living teammates under attack)
             bool isWeak = CardAppliesWeak(card);
             int strLoss = CardStrengthLossAmount(card);
-            if (isWeak || strLoss > 0)
+            if ((isWeak || strLoss > 0)
+                && (card.TargetType == TargetType.AllEnemies || target == null || !CoopIntentBlackboard5_320.IsEnemyDebuffCoveredByTeammate(cs, actor.NetId, target, true)))
             {
                 Creature debuffTgt = (card.TargetType == TargetType.AllEnemies) ? null : target;
                 var allySavedList = new List<double>(allies.Count);
@@ -381,7 +383,8 @@ namespace AiTeammate
             }
 
             // 3. Shared Focus & Joint Lethal (combined follow-up across all living teammates)
-            if (card.Type == CardType.Attack && target != null && target.IsAlive && target.CurrentHp > 0 && anyAllyDmg)
+            if (card.Type == CardType.Attack && target != null && target.IsAlive && target.CurrentHp > 0 && anyAllyDmg
+                && !CoopIntentBlackboard5_320.IsEnemyExpectedKilledByTeammate(cs, actor.NetId, target))
             {
                 double effHp = target.CurrentHp + target.Block;
                 double selfBurst = EstimateSelfMaxBurst(actor);
@@ -434,7 +437,8 @@ namespace AiTeammate
                 double maxEffHp = 0.0;
                 foreach (Creature en in sim.SimAddedVulnerable)
                 {
-                    if (en != null && en.IsAlive && en.CurrentHp > 0)
+                    if (en != null && en.IsAlive && en.CurrentHp > 0
+                        && !CoopIntentBlackboard5_320.IsEnemyDebuffCoveredByTeammate(cs, actor.NetId, en, false))
                     {
                         double ehp = en.CurrentHp + en.Block;
                         if (ehp > maxEffHp) maxEffHp = ehp;

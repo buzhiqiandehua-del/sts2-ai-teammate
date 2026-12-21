@@ -5520,6 +5520,7 @@ namespace AiTeammate
             public int EnemyHpSum;
             public int CoopStateVersion;
             public long BoardSignature;
+            public string BlackboardSig;
             public List<NativePlannedAction> Steps;
             public int NextIdx;
         }
@@ -5871,6 +5872,7 @@ namespace AiTeammate
                 _p2LastPotionTicks = nowTicks;
                 _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.55 : 0.18);
                 LocalSquadManager5_209.RecordCombatBotActed(p2.NetId);
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, p2.NetId, null, nextPlay.TargetCreature);
                 InvalidateBotCombatPlans("bot-potion");
                 string potIdStr = nextPlay.PotionModel.Id != null ? nextPlay.PotionModel.Id.Entry : "unknown";
                 LogInfo(string.Format("[AiTeammate][Potion] P{0} used potion={1} slot={2} target={3}",
@@ -5929,6 +5931,7 @@ namespace AiTeammate
                 LocalSquadManager5_209.RecordCombatBotActed(p2.NetId);
                 var botCardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(nextPlay.CardModel, p2, CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs));
                 CoopPhaseScheduler5_232.NotifyCardPlayed(cs.RoundNumber, p2.NetId, botCardPhase);
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, p2.NetId, nextPlay.CardModel, nextPlay.TargetCreature);
                 if (HeadlessClimbRuntime.IsHeadlessActive
                     && !ObserverMode.IsObserverOnlyActive()
                     && cs.Players != null
@@ -6348,6 +6351,7 @@ namespace AiTeammate
                 GetP2EndTurnGuard(bot.NetId).ClearCount();
                 _cachedBotCombatPlans.Remove(bot.NetId);
                 CoopPhaseScheduler5_232.ClearDeferState(bot.NetId);
+                CoopIntentBlackboard5_320.ClearActorIntent(bot.NetId, "bot-undo-endturn");
                 TurnCoordinator.PendingP2EndTurn = false;
                 TurnCoordinator.HasCompletedDeploymentThisTurn = false;
                 _coopPlanStateVersion++;
@@ -6426,6 +6430,7 @@ namespace AiTeammate
                 GetP2EndTurnGuard(bot.NetId).ClearCount();
                 _cachedBotCombatPlans.Remove(bot.NetId);
                 CoopPhaseScheduler5_232.ClearDeferState(bot.NetId);
+                CoopIntentBlackboard5_320.ClearActorIntent(bot.NetId, "bot-undo-endturn");
                 TurnCoordinator.PendingP2EndTurn = false;
                 _coopPlanStateVersion++;
                 _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.15 : 0.12);
@@ -6527,6 +6532,7 @@ namespace AiTeammate
             GetP2EndTurnGuard(idleBot.NetId).ClearCount();
             _cachedBotCombatPlans.Remove(idleBot.NetId);
             CoopPhaseScheduler5_232.ClearDeferState(idleBot.NetId);
+            CoopIntentBlackboard5_320.ClearActorIntent(idleBot.NetId, "idle-recovery");
 
             if (cm.PlayerActionsDisabled)
             {
@@ -6585,6 +6591,7 @@ namespace AiTeammate
                 }
                 TurnCoordinator.HasCompletedDeploymentThisTurn = true;
                 RecordBotEndTurnSnapshot(idleBot, cs);
+                CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, idleBot.NetId);
                 InvalidateBotCombatPlans("idle-recovery-endturn");
                 TurnCoordinator.RefreshP1EndTurnButtonState("idle-recovery-endturn");
                 _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.9 : 0.18);
@@ -6710,6 +6717,7 @@ namespace AiTeammate
             _playPhaseIdleRound = -1;
             _cachedBotCombatPlans.Clear();
             _botEndTurnSnapshots.Clear();
+            CoopIntentBlackboard5_320.ResetAll();
             _p1HeadlessUndoRound = -1;
             _p1HeadlessUndoCombatGen = -1;
             _p1HeadlessUndoCountThisRound = 0;
@@ -6916,6 +6924,7 @@ namespace AiTeammate
                         }
                     }
                     RecordBotEndTurnSnapshot(p2, cs);
+                    CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, p2.NetId);
                     InvalidateBotCombatPlans("watchdog-8s-endturn");
                     TurnCoordinator.RefreshP1EndTurnButtonState("watchdog-8s-endturn");
                     _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.5 : 0.18);
@@ -6926,6 +6935,7 @@ namespace AiTeammate
             long nowTicks = (long)Time.GetTicksMsec();
             int enemyHpSum = SumAliveEnemyHp(cs);
             long boardSig = ComputeCoopBoardSignature(cs, p2);
+            string bbSig = CoopIntentBlackboard5_320.GetTeammateIntentVersionSignature(cs, p2.NetId);
             List<NativePlannedAction> plan = null;
             int planStartIdx = 0;
             CachedBotCombatPlan cachedPlan = null;
@@ -6936,6 +6946,7 @@ namespace AiTeammate
                 cachedPlan.EnemyHpSum == enemyHpSum &&
                 cachedPlan.CoopStateVersion == _coopPlanStateVersion &&
                 cachedPlan.BoardSignature == boardSig &&
+                cachedPlan.BlackboardSig == bbSig &&
                 cachedPlan.Steps != null &&
                 cachedPlan.NextIdx < cachedPlan.Steps.Count)
             {
@@ -6968,6 +6979,7 @@ namespace AiTeammate
                         EnemyHpSum = enemyHpSum,
                         CoopStateVersion = _coopPlanStateVersion,
                         BoardSignature = boardSig,
+                        BlackboardSig = bbSig,
                         Steps = plan,
                         NextIdx = 0
                     };
@@ -7330,6 +7342,7 @@ namespace AiTeammate
             botEndTurnGuard.Observe(endTurnNumber);
             TurnCoordinator.HasCompletedDeploymentThisTurn = true;
             RecordBotEndTurnSnapshot(p2, cs);
+            CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, p2.NetId);
             InvalidateBotCombatPlans("bot-endturn");
             TurnCoordinator.RefreshP1EndTurnButtonState("native-bot-endturn");
             _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.9 : 0.18);
@@ -7414,6 +7427,7 @@ namespace AiTeammate
                 if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
             }
             _p1HeadlessUndoCountThisRound++;
+            CoopIntentBlackboard5_320.ClearActorIntent(p1.NetId, "headless-p1-undo-endturn");
             _autoTestNextActionAt = now + ActionDelay(0.25);
             LogInfo(string.Format("[AiTeammate][Coop] Headless P1 auto UndoEndTurn triggered (card={0}, energy={1}) -> resuming P1 play!",
                 undoTriggerCard.Id != null ? undoTriggerCard.Id.Entry : "unknown",
@@ -7467,6 +7481,7 @@ namespace AiTeammate
                             if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetIdPot; }
                         }
                         _autoTestNextActionAt = now + ActionDelay(0.25);
+                        CoopIntentBlackboard5_320.NotifyActionDispatched(cs, p1.NetId, null, step.TargetCreature);
                         InvalidateBotCombatPlans("p1-potion");
                         LogInfo(string.Format("[AiTeammate][Potion] P1 beam-planned potion={0} slot={1} target={2}",
                             step.PotionModel.Id != null ? step.PotionModel.Id.Entry : "unknown",
@@ -7581,6 +7596,7 @@ namespace AiTeammate
                     _autoTestNextActionAt = now + ActionDelay(0.25);
                     if (!ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
                     {
+                        CoopIntentBlackboard5_320.NotifyActionDispatched(cs, p1.NetId, null, bestPotTarget);
                         InvalidateBotCombatPlans("headless-p1-potion");
                     }
                     LogInfo(string.Format("[AiTeammate][Potion] P1 used potion={0} slot={1} target={2} score={3:F1}",
@@ -7626,6 +7642,7 @@ namespace AiTeammate
                 _autoTestNextActionAt = now + ActionDelay(0.25);
                 var p1CardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(bestCard, p1, CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs));
                 CoopPhaseScheduler5_232.NotifyCardPlayed(cs.RoundNumber, p1.NetId, p1CardPhase);
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, p1.NetId, bestCard, bestTarget);
                 if (HeadlessClimbRuntime.IsHeadlessActive
                     && !ObserverMode.IsObserverOnlyActive()
                     && cs.Players != null
@@ -7658,6 +7675,7 @@ namespace AiTeammate
                     if (EndTurnHandlerFallbackPatch.IsP1TurnActive())
                     {
                         LogInfo("[AiTeammate][AutoClimb] Headless P1 no playable cards -> ending turn");
+                        CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, p1.NetId);
                         InvalidateBotCombatPlans("p1-endturn");
                         EndTurnHandlerFallbackPatch.Submit("headless-p1-deterministic-endturn");
                         _autoTestNextActionAt = now + ActionDelay(0.25);

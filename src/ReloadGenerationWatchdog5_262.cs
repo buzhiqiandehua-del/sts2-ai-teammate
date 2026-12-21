@@ -217,6 +217,11 @@ namespace AiTeammate
             }
 
             try { CoopPhaseScheduler5_232.ResetAll(); } catch { }
+            try { CoopIntentBlackboard5_320.ResetAll(); }
+            catch (Exception exBb)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Watchdog] CoopIntentBlackboard reset failed: " + exBb.Message);
+            }
             try { HumanFirstTurnGate.ResetAll(reason ?? "fast-sl-reload"); } catch { }
             try { CombatCardBlacklistAndWatchdog.ResetAll(reason ?? "fast-sl-reload"); } catch { }
             try { ModCompatModalAndVoteGuard.ResetAll(reason ?? "fast-sl-reload"); } catch { }

@@ -4871,18 +4871,24 @@ namespace AiTeammate
             int relicCardsPlayed = 0;
             int relicAttacksPlayed = 0;
             int relicSkillsPlayed = 0;
+            int simCardsDelta = 0;
+            int simAttacksDelta = 0;
+            int simSkillsDelta = 0;
             try
             {
                 relicCardsPlayed = node.Sim != null ? node.Sim.SimCardsPlayedThisTurn : 0;
                 relicAttacksPlayed = node.Sim != null ? node.Sim.SimAttacksPlayedThisTurn : 0;
                 relicSkillsPlayed = node.Sim != null ? node.Sim.SimSkillsPlayedThisTurn : 0;
+                simCardsDelta = node.Sim != null ? Math.Max(0, node.Sim.SimCardsPlayedThisTurn - node.Sim.SimRootCardsPlayedThisTurn) : 0;
+                simAttacksDelta = node.Sim != null ? Math.Max(0, node.Sim.SimAttacksPlayedThisTurn - node.Sim.SimRootAttacksPlayedThisTurn) : 0;
+                simSkillsDelta = node.Sim != null ? Math.Max(0, node.Sim.SimSkillsPlayedThisTurn - node.Sim.SimRootSkillsPlayedThisTurn) : 0;
                 int handNow = 0;
                 if (actor != null && actor.PlayerCombatState != null && actor.PlayerCombatState.Hand != null
                     && actor.PlayerCombatState.Hand.Cards != null)
                 {
                     handNow = actor.PlayerCombatState.Hand.Cards.Count;
                 }
-                relicHandAtEnd = Math.Max(0, handNow - relicCardsPlayed);
+                relicHandAtEnd = Math.Max(0, handNow - simCardsDelta);
                 int relicBlk = RelicSemanticRegistry.GetTurnEndBlockBonus(actor, totalBlk, relicHandAtEnd);
                 if (relicBlk > 0) totalBlk += relicBlk;
             }
@@ -5208,7 +5214,7 @@ namespace AiTeammate
                 {
                     if (actor != null && actor.PlayerCombatState != null && actor.PlayerCombatState.Hand != null
                         && actor.PlayerCombatState.Hand.Cards != null)
-                        handAtEndForShivs = Math.Max(0, actor.PlayerCombatState.Hand.Cards.Count - relicCardsPlayed);
+                        handAtEndForShivs = Math.Max(0, actor.PlayerCombatState.Hand.Cards.Count - simCardsDelta);
                 }
                 catch { }
                 int shivRoom = Math.Max(0, 10 - handAtEndForShivs);
@@ -5398,7 +5404,8 @@ namespace AiTeammate
             try
             {
                 relicTurnEndTerm = RelicSemanticRegistry.ScoreTerminalRelicAdjustment(
-                    actor, cs, node.Energy, relicCardsPlayed, relicAttacksPlayed, relicSkillsPlayed, totalBlk, relicHandAtEnd);
+                    actor, cs, node.Energy, relicCardsPlayed, relicAttacksPlayed, relicSkillsPlayed, totalBlk, relicHandAtEnd,
+                    simCardsDelta, simAttacksDelta, simSkillsDelta);
             }
             catch { }
 
@@ -5628,6 +5635,8 @@ namespace AiTeammate
                 hasOverblockExemption5276,
                 boardCleared,
                 pureOverblockSteps5276);
+            double coopBlackboardAdj5320 = CoopIntentBlackboard5_320.EvaluateTerminalAdjustment(
+                cs, actor, node.Sim, baseBlk, totalBlk, remainingIncoming, netHpLoss, effectiveHp, boardCleared, hasOverblockExemption5276);
             double finalScore5193 = simDamage * simDamageWeight
                 - hiveDazedPenalty5254
                 - pureOverblockPenalty5276
@@ -5670,6 +5679,7 @@ namespace AiTeammate
                 + act2BossAdj5200
                 + act2EliteAdj5204
                 + coopSynergyAdj5205
+                + coopBlackboardAdj5320
                 + scalingHorizonAdj5205
                 + shivTermBonus
                 - collateralTerm
@@ -7723,8 +7733,9 @@ namespace AiTeammate
                 string powersSig = BuildActorPowersSignature(p2);
                 int execSteps = 0;
                 ExecutedStepsThisTurnByPlayer.TryGetValue(actorTag, out execSteps);
+                string bbSig5320 = CoopIntentBlackboard5_320.GetTeammateIntentVersionSignature(cs, p2.NetId);
                 string exactSig = curEnergy + "|" + curStars + "|" + string.Join(";", handCardKeys) + "|" + enemiesSig + "|" + powersSig
-                    + "|S:" + execSteps + BuildLiveExtraStateSignature(p2);
+                    + "|S:" + execSteps + "|BB:" + bbSig5320 + BuildLiveExtraStateSignature(p2);
 
                 CachedTurnPlan cached;
                 if (TestPlayableOverride == null && _cachedPlansByActor.TryGetValue(actorTag, out cached)
@@ -7817,6 +7828,17 @@ namespace AiTeammate
                         LearnedValueStore.CountPlayedShivsFromHistory(p2, out shivThisTurn, out shivThisCombat);
                         rootSim.SimShivsPlayedThisTurn = shivThisTurn;
                         rootSim.SimShivsPlayedThisCombat = shivThisCombat;
+                        if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+                        {
+                            int rootCardsTurn, rootAttacksTurn, rootSkillsTurn;
+                            LearnedValueStore.CountPlayedCardsByTypeFromHistory(cs, p2, out rootCardsTurn, out rootAttacksTurn, out rootSkillsTurn);
+                            rootSim.SimCardsPlayedThisTurn = rootCardsTurn;
+                            rootSim.SimRootCardsPlayedThisTurn = rootCardsTurn;
+                            rootSim.SimAttacksPlayedThisTurn = rootAttacksTurn;
+                            rootSim.SimRootAttacksPlayedThisTurn = rootAttacksTurn;
+                            rootSim.SimSkillsPlayedThisTurn = rootSkillsTurn;
+                            rootSim.SimRootSkillsPlayedThisTurn = rootSkillsTurn;
+                        }
                         rootSim.SimBurstRemaining = LearnedValueStore.GetPowerAmount(p2.Creature, "BURST");
                         rootSim.SimBurstActive = rootSim.SimBurstRemaining > 0;
                         rootSim.SimSeekingEdge = LearnedValueStore.HasPowerExact(p2.Creature, "SEEKING_EDGE_POWER", "SeekingEdgePower");
@@ -8401,6 +8423,14 @@ namespace AiTeammate
                 {
                     bestComplete.Steps[i].Action.Ord = i;
                     result.Add(bestComplete.Steps[i]);
+                }
+
+                if (!isReadOnlyPreview && !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+                {
+                    CoopIntentBlackboard5_320.PublishPlanIntent(
+                        cs, p2,
+                        bestComplete != null ? bestComplete.Sim : null,
+                        bestComplete != null ? bestComplete.Steps : null);
                 }
 
                 PerfDiagTracker.RecordBeamSearch(sw.Elapsed.TotalMilliseconds, nodesEvaluated);

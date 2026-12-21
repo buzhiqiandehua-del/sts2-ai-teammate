@@ -142,6 +142,7 @@ namespace AiTeammate
             _activeCombatRound = -1;
             _activeCombatGeneration = -1;
             CoopPhaseScheduler5_232.ResetAll();
+            CoopIntentBlackboard5_320.ResetAll();
         }
 
         /// <summary>
@@ -159,6 +160,7 @@ namespace AiTeammate
                 _activeCombatGeneration = TurnCoordinator.CombatGeneration;
             }
             CoopPhaseScheduler5_232.ResetForNewRound(round);
+            CoopIntentBlackboard5_320.ResetForNewRound(round, TurnCoordinator.CombatGeneration);
         }
 
         /// <summary>

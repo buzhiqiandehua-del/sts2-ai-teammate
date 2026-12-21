@@ -5389,6 +5389,9 @@ namespace AiTeammate
             //     exactly the extra SLOW_POWER stacks the sequence itself has added (each card +1).
             //   SimNextTurnEnergy/Draw/Block = delayed payoff banked for next turn, valued at terminal.
             public int SimCardsPlayedThisTurn;
+            public int SimRootCardsPlayedThisTurn;
+            public int SimRootAttacksPlayedThisTurn;
+            public int SimRootSkillsPlayedThisTurn;
             public int SimNextTurnEnergy;
             public int SimNextTurnDraw;
             public int SimNextTurnBlock;
@@ -5805,6 +5808,9 @@ namespace AiTeammate
                 c.SimSorrowInHand = SimSorrowInHand;
                 c.SimJoyInHand = SimJoyInHand;
                 c.SimCardsPlayedThisTurn = SimCardsPlayedThisTurn;
+                c.SimRootCardsPlayedThisTurn = SimRootCardsPlayedThisTurn;
+                c.SimRootAttacksPlayedThisTurn = SimRootAttacksPlayedThisTurn;
+                c.SimRootSkillsPlayedThisTurn = SimRootSkillsPlayedThisTurn;
                 c.SimNextTurnEnergy = SimNextTurnEnergy;
                 c.SimNextTurnDraw = SimNextTurnDraw;
                 c.SimNextTurnBlock = SimNextTurnBlock;
@@ -9598,6 +9604,91 @@ namespace AiTeammate
                 }
             }
             catch { }
+        }
+
+        /// <summary>
+        /// dev/v1.5.0 Sprint 2 (Pillar 4a): counts total cards, attacks, and skills already played
+        /// by this actor in the current turn from live combat History, floored by Pocketwatch /
+        /// BrilliantScarf counters when present. Strictly gated to co-op (partySize >= 2).
+        /// </summary>
+        public static void CountPlayedCardsByTypeFromHistory(
+            CombatState cs,
+            Player actor,
+            out int cardsThisTurn,
+            out int attacksThisTurn,
+            out int skillsThisTurn)
+        {
+            cardsThisTurn = 0;
+            attacksThisTurn = 0;
+            skillsThisTurn = 0;
+            if (ObserverMode.IsObserverOnlyActive() || cs == null || cs.Players == null || cs.Players.Count < 2)
+            {
+                return;
+            }
+            if (actor == null || actor.Creature == null)
+            {
+                return;
+            }
+            try
+            {
+                var cm = CombatManager.Instance;
+                if (cm != null && cm.History != null)
+                {
+                    System.Collections.IEnumerable finished = GetCardPlaysFinished(cm.History);
+                    if (finished != null)
+                    {
+                        foreach (object obj in finished)
+                        {
+                            if (obj == null) continue;
+                            object entryActor = GetEntryActor(obj);
+                            if (entryActor == null || !object.ReferenceEquals(entryActor, actor.Creature)) continue;
+                            bool happenedThisTurn = false;
+                            try
+                            {
+                                var hpMethod = obj.GetType().GetMethod("HappenedThisTurn",
+                                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                                if (hpMethod != null)
+                                    happenedThisTurn = Convert.ToBoolean(hpMethod.Invoke(obj, new object[] { cs }));
+                            }
+                            catch (Exception exTurn)
+                            {
+                                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] HappenedThisTurn probe failed: " + exTurn.Message);
+                            }
+                            if (!happenedThisTurn) continue;
+                            cardsThisTurn++;
+                            CardModel c = GetFinishedEntryCard(obj);
+                            if (c != null)
+                            {
+                                if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack) attacksThisTurn++;
+                                else if (c.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Skill) skillsThisTurn++;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception exHist)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] CountPlayedCardsByTypeFromHistory history failed: " + exHist.Message);
+            }
+            try
+            {
+                CombatRelicContext rCtx = RelicSemanticRegistry.BuildCombatContext(actor, cs);
+                if (rCtx != null)
+                {
+                    if (rCtx.Has("POCKETWATCH") && rCtx.PocketwatchCounter > cardsThisTurn)
+                    {
+                        cardsThisTurn = rCtx.PocketwatchCounter;
+                    }
+                    if (rCtx.Has("BRILLIANT_SCARF") && rCtx.BrilliantScarfCounter > cardsThisTurn)
+                    {
+                        cardsThisTurn = rCtx.BrilliantScarfCounter;
+                    }
+                }
+            }
+            catch (Exception exRelic)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] CountPlayedCardsByTypeFromHistory relic floor failed: " + exRelic.Message);
+            }
         }
 
         private static System.Collections.IEnumerable GetCardPlaysFinished(object history)
@@ -16579,6 +16670,7 @@ namespace AiTeammate
             score += Act2BossTactics5_200.ScoreCardPlayAdjustment(cs, actor, card, target);
             score += Act2EliteTactics5_204.ScoreCardPlayAdjustment(cs, actor, card, target);
             score += CoopTurnSynergy5_205.ScoreCardPlayAdjustment(cs, actor, card, target);
+            score += CoopIntentBlackboard5_320.ScoreCardPlayAdjustment(cs, actor, card, target, sim);
             score += ScalingHorizonPolicy5_205.ScoreCardPlayAdjustment(cs, actor, card);
 
             return score;
