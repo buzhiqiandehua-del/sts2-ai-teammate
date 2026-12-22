@@ -3951,6 +3951,26 @@ namespace AiTeammate
                 int bestPotSlot = -1;
                 MegaCrit.Sts2.Core.Entities.Creatures.Creature bestPotTarget = null;
                 double bestPotScore = 74.99;
+                if (!ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
+                {
+                    bool p1PotBoss, p1PotElite;
+                    NativeTacticalRlEngine.GetPotionRoomFlags(out p1PotBoss, out p1PotElite);
+                    if (p1PotBoss)
+                    {
+                        int p1ActIdx = 0;
+                        try
+                        {
+                            RunState rsP1 = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                            if (rsP1 != null && rsP1.CurrentActIndex >= 0) p1ActIdx = rsP1.CurrentActIndex;
+                        }
+                        catch (Exception exP1Act)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] P1 act read failed: " + exP1Act.Message);
+                        }
+                        if (p1ActIdx >= 2) bestPotScore = 35.0;
+                        else if (p1ActIdx == 1) bestPotScore = 45.0;
+                    }
+                }
                 for (int si = 0; si < p1.PotionSlots.Count; si++)
                 {
                     PotionModel pot = p1.PotionSlots[si];
@@ -7559,6 +7579,26 @@ namespace AiTeammate
                 int bestPotSlot = -1;
                 MegaCrit.Sts2.Core.Entities.Creatures.Creature bestPotTarget = null;
                 double bestPotScore = 74.99;
+                if (!ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
+                {
+                    bool p1PotBoss, p1PotElite;
+                    NativeTacticalRlEngine.GetPotionRoomFlags(out p1PotBoss, out p1PotElite);
+                    if (p1PotBoss)
+                    {
+                        int p1ActIdx = 0;
+                        try
+                        {
+                            RunState rsP1 = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                            if (rsP1 != null && rsP1.CurrentActIndex >= 0) p1ActIdx = rsP1.CurrentActIndex;
+                        }
+                        catch (Exception exP1Act)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] P1 headless act read failed: " + exP1Act.Message);
+                        }
+                        if (p1ActIdx >= 2) bestPotScore = 35.0;
+                        else if (p1ActIdx == 1) bestPotScore = 45.0;
+                    }
+                }
                 for (int si = 0; si < p1.PotionSlots.Count; si++)
                 {
                     PotionModel pot = p1.PotionSlots[si];
@@ -8525,8 +8565,24 @@ namespace AiTeammate
                     _eventFinishedStallSince = 0.0;
                     _autoTestNextActionAt = now + ActionDelay(1.2);
                     int chosenIdx = ChooseMacroEventOptionIndex(localEv, rs.TotalFloor);
+                    if (localEv.IsFinished)
+                    {
+                        return true;
+                    }
                     LogInfo("[AiTeammate][AutoClimb] EventRoom choosing option " + chosenIdx + " for P1");
-                    RunManager.Instance.EventSynchronizer.ChooseLocalOption(chosenIdx);
+                    try
+                    {
+                        RunManager.Instance.EventSynchronizer.ChooseLocalOption(chosenIdx);
+                    }
+                    catch (InvalidOperationException exEvFin)
+                    {
+                        if (exEvFin.Message != null && exEvFin.Message.IndexOf("already finished", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            BattleTraceRecorder.SafePrint("[AiTeammate][Event] local-event-already-finished-suppressed msg=" + exEvFin.Message);
+                            return true;
+                        }
+                        throw;
+                    }
                     return true;
                 }
                 if (localEv != null && (localEv.IsFinished || localEv.CurrentOptions == null || localEv.CurrentOptions.Count == 0))

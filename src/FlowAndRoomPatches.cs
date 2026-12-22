@@ -6219,48 +6219,6 @@ namespace AiTeammate
 					GD.PrintErr(msg);
 				}
 			}
-			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
-			{
-				try
-				{
-					RunState adRsRel = GetRunState() as RunState;
-					MacroDecisionResult adRel = AlphaDefectMacroEngine.EvaluateRelicChoice(p2, adRsRel, relics, takenIndices, false);
-					if (adRel.Success && adRel.ChosenIndex >= 0 && adRel.ChosenIndex < relics.Count && relics[adRel.ChosenIndex] != null)
-					{
-						relicModel = relics[adRel.ChosenIndex];
-						chosenIndex = adRel.ChosenIndex;
-						pickId = relicModel.Id != null ? relicModel.Id.ToString() : "unknown";
-						source = "alphadefect_onnx";
-						List<string> scoreParts = new List<string>();
-						List<string> traceCands = new List<string>();
-						for (int ri = 0; ri < relics.Count; ri++)
-						{
-							if (relics[ri] != null && relics[ri].Id != null)
-							{
-								traceCands.Add("relic:" + relics[ri].Id.Entry);
-								double lg = (adRel.AllLogits != null && ri < adRel.AllLogits.Length) ? adRel.AllLogits[ri] : 0.0;
-								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", relics[ri].Id.Entry, lg));
-							}
-						}
-						if (scoreParts.Count > 0) scoresStr = string.Join(",", scoreParts.ToArray());
-						Player p1Check = GetPlayer1();
-						if (p2 != null && (p1Check == null || !object.ReferenceEquals(p2, p1Check)))
-						{
-							string textEntry = relicModel.Id != null ? relicModel.Id.Entry : pickId;
-							string adAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adRel, p2);
-							MacroTraceRecorder.RecordDecision("P" + p2.NetId, "relic_choice", traceCands, "relic:" + textEntry, "alphadefect_onnx", adAttr);
-							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] relic-choice owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, textEntry, adRel.ChosenLogit, adRel.StateValue, adRel.FrameOovCount));
-						}
-						return relicModel;
-					}
-				}
-				catch (Exception exAdRel)
-				{
-					string msg = "[AiTeammate][AlphaDefect] relic evaluate fallback: " + exAdRel.GetType().Name + ": " + exAdRel.Message;
-					HeadlessClimbRuntime.Log(msg);
-					GD.PrintErr(msg);
-				}
-			}
 			try
 			{
 				Assembly assembly = FindLiveSpireStrategistAssembly();
@@ -11259,7 +11217,7 @@ namespace AiTeammate
 					}
 				}
 			}
-			return ResolveP2PendingEvent(synchronizer, managedBotPlayers[managedBotPlayers.Count - 1]);
+			return false;
 		}
 
 		public static bool ResolveP2PendingEvent(object synchronizer, Player p2)
@@ -11518,6 +11476,15 @@ namespace AiTeammate
 				if (string.Equals(reason, "repeatable-options-exhausted", StringComparison.Ordinal))
 				{
 					AbortP2Event(p2, "repeatable-options-exhausted");
+					return true;
+				}
+				if (GetEventBoolProperty(obj, "IsFinished"))
+				{
+					if (ShouldLogEventController("event-submit-already-finished", eventIdentity))
+					{
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-submit-already-finished-suppressed owner=P{0} ev={1}", p2.NetId, eventIdentity));
+					}
+					CompleteP2Event(p2, text3, "native-IsFinished-before-submit");
 					return true;
 				}
 				MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "ChooseOptionForEvent", new Type[2]
@@ -13184,9 +13151,9 @@ namespace AiTeammate
 						string scoresStr;
 						RelicModel result = FlowCoordinator.EvaluateRelicSelection(player3, relics, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
 						AutopilotFuse.MarkResolved("relic", fingerprint);
-						if (source == "core")
+						if (source == "core" || source == "alphadefect_onnx")
 						{
-							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason=core scores={1} relic={2}", chosenIndex, scoresStr ?? "none", pickId));
+							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason={1} scores={2} relic={3}", chosenIndex, source, scoresStr ?? "none", pickId));
 						}
 						else
 						{
@@ -13591,9 +13558,9 @@ namespace AiTeammate
 							{
 								AutopilotFuse.MarkResolved("relic", fingerprint);
 							}
-							if (source == "core")
+							if (source == "core" || source == "alphadefect_onnx")
 							{
-								GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason=core scores={3} relic={4}", player2.NetId, pickId, num2, scoresStr ?? "none", pickId));
+								GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=B owner=P{0} pick={1} idx={2} reason={3} scores={4} relic={5}", player2.NetId, pickId, num2, source, scoresStr ?? "none", pickId));
 							}
 							else
 							{

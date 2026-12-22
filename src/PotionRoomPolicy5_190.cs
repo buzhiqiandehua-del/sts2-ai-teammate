@@ -62,6 +62,7 @@ namespace AiTeammate
         public bool IsBossApproach;          // Directive #5.239: last 3 floors before act Boss
         public bool GroundHasPotionDrop;     // true when swapping out of a full belt keeps value
         public bool PotionAllowsEliteSetup;  // Necrobinder summon/doom/tempo potions allowed in Elite setup turns
+        public bool AllowFruitJuiceInCombat; // v1.5.0 Sprint 4: allow FRUIT_JUICE in safe 2P+ combat
     }
 
     public static class PotionRoomPolicy5_190
@@ -147,8 +148,12 @@ namespace AiTeammate
         public static PotionNormalReason5_190 NormalGate(PotionGateInput5_190 g)
         {
             if (g == null) return PotionNormalReason5_190.Denied;
-            if (g.PotionIsMetaOnly) return PotionNormalReason5_190.Denied;
             if (g.PotionIsRevive) return PotionNormalReason5_190.Denied;
+            if (g.AllowFruitJuiceInCombat && g.PotionToken == "FRUIT_JUICE" && !IsLethalNow(g))
+            {
+                return PotionNormalReason5_190.BeltFullValue;
+            }
+            if (g.PotionIsMetaOnly) return PotionNormalReason5_190.Denied;
 
             int unblocked = UnblockedIncoming(g);
             int hp = Math.Max(0, g.ActorHp);
@@ -198,7 +203,12 @@ namespace AiTeammate
         public static PotionNormalReason5_190 Evaluate(PotionGateInput5_190 g)
         {
             if (g == null) return PotionNormalReason5_190.Denied;
-            if (g.PotionIsMetaOnly || g.PotionIsRevive) return PotionNormalReason5_190.Denied;
+            if (g.PotionIsRevive) return PotionNormalReason5_190.Denied;
+            if (g.AllowFruitJuiceInCombat && g.PotionToken == "FRUIT_JUICE" && !IsLethalNow(g))
+            {
+                return PotionNormalReason5_190.BeltFullValue;
+            }
+            if (g.PotionIsMetaOnly) return PotionNormalReason5_190.Denied;
             if (g.Room == PotionRoomKind5_190.Boss) return PotionNormalReason5_190.BeltFullValue;
             if (g.Room == PotionRoomKind5_190.Elite)
             {
@@ -219,6 +229,102 @@ namespace AiTeammate
         public static bool Allows(PotionGateInput5_190 g)
         {
             return Evaluate(g) != PotionNormalReason5_190.Denied;
+        }
+
+        public static double ComputeBossPotionScoreBoostPure(
+            int partySize,
+            bool isObserverOnly,
+            bool isBossRoom,
+            int actIndex,
+            int roundNumber,
+            string potionToken,
+            double teamAvgHpRatio,
+            double bossHpRatio,
+            int unblockedDamage)
+        {
+            if (isObserverOnly || partySize < 2 || !isBossRoom) return 0.0;
+            string tok = (potionToken ?? "").Trim().ToUpperInvariant();
+            if (tok == "FAIRY_IN_A_BOTTLE" || tok.IndexOf("FAIRY", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("FOUL_POTION", StringComparison.Ordinal) >= 0)
+            {
+                return 0.0;
+            }
+
+            bool isScalingOrUtility =
+                tok.IndexOf("STRENGTH", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("DEXTERITY", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("CULTIST", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("FOCUS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("SPEED", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ENERGY", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("DUPLICATION", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("LIQUID_MEMORIES", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ENTROPIC_BREW", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("DISTILLED_CHAOS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("POWER", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("SKILL", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ATTACK", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("COLORLESS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("CAPACITY", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ESSENCE_OF_DARKNESS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("SWIFT", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("GAMBLERS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("REGEN", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("HEART_OF_IRON", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("FRUIT_JUICE", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("BLESSING", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ANCIENT", StringComparison.Ordinal) >= 0;
+
+            if (actIndex >= 2)
+            {
+                if (isScalingOrUtility)
+                {
+                    return (roundNumber <= 4) ? 55.0 : 35.0;
+                }
+                return 35.0 + ((unblockedDamage > 0 || bossHpRatio < 0.40) ? 15.0 : 0.0);
+            }
+
+            if (actIndex == 1)
+            {
+                double boost = (isScalingOrUtility && roundNumber <= 3) ? 32.0 : 12.0;
+                if (teamAvgHpRatio < 0.75 || roundNumber >= 4 || bossHpRatio < 0.35)
+                {
+                    boost += 28.0;
+                }
+                return boost;
+            }
+
+            return 0.0;
+        }
+
+        public static double ComputeBossPotionTerminalBonusPure(
+            int partySize,
+            bool isObserverOnly,
+            bool isBossRoom,
+            int actIndex,
+            int roundNumber,
+            int potionsUsedCount,
+            double teamAvgHpRatio,
+            double bossHpRatio,
+            double netHpLoss,
+            double effectiveHp,
+            double lethalIncomingPenalty)
+        {
+            if (isObserverOnly || partySize < 2 || !isBossRoom || potionsUsedCount <= 0
+                || lethalIncomingPenalty > 0.0 || (effectiveHp > 0.0 && netHpLoss >= effectiveHp))
+            {
+                return 0.0;
+            }
+            if (actIndex >= 2)
+            {
+                return Math.Min(22.0, potionsUsedCount * ((roundNumber <= 4) ? 12.0 : 8.0));
+            }
+            if (actIndex == 1)
+            {
+                bool urgent = (teamAvgHpRatio < 0.75 || roundNumber >= 4 || bossHpRatio < 0.35);
+                return Math.Min(16.0, potionsUsedCount * (urgent ? 9.0 : 5.0));
+            }
+            return 0.0;
         }
 
         public static string ReasonName(PotionNormalReason5_190 r)

@@ -56,6 +56,7 @@ namespace AiTeammate
             public Creature EnemyRef;
             public string EnemyKey = "";
             public string NormalizedMonsterId = "";
+            public bool IsBoss;
             public bool IsBossOrElite;
             public int MaxHp;
             public int PreEffHp;
@@ -92,11 +93,18 @@ namespace AiTeammate
             public bool QueenHasAmalgamDied;
             public bool QueenAmalgamAlive;
             public bool QueenInEnrageCycle;
+
+            public bool IsAeonglass;
+            public int AeonglassAdditionalStrength;
+            public int AeonglassIncreasingIntensityTotalStrength;
+            public int WitheringPresenceCardsLeft;
         }
 
         public sealed class CrossTurnRootSnapshot
         {
             public bool IsActive;
+            public bool IsBoss;
+            public bool IsElite;
             public bool IsBossOrElite;
             public int PartySize;
             public int LivingPlayers;
@@ -117,6 +125,9 @@ namespace AiTeammate
             public bool IsKnowledgeDemonHighPressure;
             public bool IsInsatiableSandpitUrgent;
             public bool IsQueenEnragedNext;
+            public bool IsAeonglassPresent;
+            public bool IsAeonglassIntensityNext;
+            public int MinWitheringCardsLeft;
         }
 
         private static readonly object _reflectLock = new object();
@@ -153,6 +164,11 @@ namespace AiTeammate
         private static FieldInfo _fiQueenBurnBrightState;
         private static PropertyInfo _piQueenEnragedState;
         private static FieldInfo _fiQueenEnragedState;
+
+        private static PropertyInfo _piAeonAdditionalStrength;
+        private static FieldInfo _fiAeonAdditionalStrength;
+        private static PropertyInfo _piAeonIncreasingIntensityTotalStrength;
+        private static PropertyInfo _piWpDisplayAmount;
 
         private static void EnsureReflectionInitialized()
         {
@@ -213,6 +229,20 @@ namespace AiTeammate
                         _fiQueenBurnBrightState = tQueen.GetField("_burnBrightForMeState", bf);
                         _piQueenEnragedState = tQueen.GetProperty("EnragedState", bf);
                         _fiQueenEnragedState = tQueen.GetField("_enragedState", bf);
+                    }
+
+                    Type tAeon = stsAsm.GetType("MegaCrit.Sts2.Core.Models.Monsters.Aeonglass", false);
+                    if (tAeon != null)
+                    {
+                        _piAeonAdditionalStrength = tAeon.GetProperty("AdditionalStrength", bf);
+                        _fiAeonAdditionalStrength = tAeon.GetField("_additionalStrength", bf);
+                        _piAeonIncreasingIntensityTotalStrength = tAeon.GetProperty("IncreasingIntensityTotalStrength", bf);
+                    }
+
+                    Type tWp = stsAsm.GetType("MegaCrit.Sts2.Core.Models.Powers.WitheringPresencePower", false);
+                    if (tWp != null)
+                    {
+                        _piWpDisplayAmount = tWp.GetProperty("DisplayAmount", bf);
                     }
                 }
                 catch (Exception ex)
@@ -415,6 +445,7 @@ namespace AiTeammate
                 || string.Equals(typeName, "TestSubject", StringComparison.Ordinal))
             {
                 profile.IsTestSubject = true;
+                profile.IsBoss = true;
                 profile.IsBossOrElite = true;
                 int respawns = 0;
                 if (TryReadIntMember(monsterObj, _piTsRespawns, _fiTsRespawns, out respawns))
@@ -455,6 +486,7 @@ namespace AiTeammate
                 || string.Equals(typeName, "KnowledgeDemon", StringComparison.Ordinal))
             {
                 profile.IsKnowledgeDemon = true;
+                profile.IsBoss = true;
                 profile.IsBossOrElite = true;
                 int cc = 0;
                 if (TryReadIntMember(monsterObj, _piKdCurseCounter, _fiKdCurseCounter, out cc))
@@ -471,6 +503,7 @@ namespace AiTeammate
                 || string.Equals(typeName, "TheInsatiable", StringComparison.Ordinal))
             {
                 profile.IsTheInsatiable = true;
+                profile.IsBoss = true;
                 profile.IsBossOrElite = true;
                 bool liq = false;
                 if (TryReadBoolMember(monsterObj, _piTiHasLiquified, _fiTiHasLiquified, out liq))
@@ -482,6 +515,7 @@ namespace AiTeammate
                 || string.Equals(typeName, "Queen", StringComparison.Ordinal))
             {
                 profile.IsQueen = true;
+                profile.IsBoss = true;
                 profile.IsBossOrElite = true;
                 bool amalgamDied = false;
                 if (TryReadBoolMember(monsterObj, _piQueenHasAmalgamDied, _fiQueenHasAmalgamDied, out amalgamDied))
@@ -503,6 +537,23 @@ namespace AiTeammate
                 if (amalgamDied && (enragedState != null || burnBrightState != null))
                 {
                     profile.QueenInEnrageCycle = true;
+                }
+            }
+            else if (upperId.IndexOf("AEONGLASS", StringComparison.Ordinal) >= 0
+                || string.Equals(typeName, "Aeonglass", StringComparison.Ordinal))
+            {
+                profile.IsAeonglass = true;
+                profile.IsBoss = true;
+                profile.IsBossOrElite = true;
+                int addStr = 0;
+                if (TryReadIntMember(monsterObj, _piAeonAdditionalStrength, _fiAeonAdditionalStrength, out addStr))
+                {
+                    profile.AeonglassAdditionalStrength = Math.Max(0, addStr);
+                }
+                int incTotal = 0;
+                if (TryReadIntMember(monsterObj, _piAeonIncreasingIntensityTotalStrength, null, out incTotal))
+                {
+                    profile.AeonglassIncreasingIntensityTotalStrength = Math.Max(0, incTotal);
                 }
             }
         }
@@ -707,14 +758,17 @@ namespace AiTeammate
             bool anyLiving = false;
             int maxEnemyPoison = 0;
 
-            bool encounterBossOrElite = false;
-            bool currentRoomBossOrElite = false;
+            bool encounterIsBoss = false;
+            bool encounterIsElite = false;
+            bool currentRoomIsBoss = false;
+            bool currentRoomIsElite = false;
             try
             {
                 if (cs.Encounter != null)
                 {
                     RoomType ert = cs.Encounter.RoomType;
-                    encounterBossOrElite = (ert == RoomType.Boss || ert == RoomType.Elite);
+                    encounterIsBoss = (ert == RoomType.Boss);
+                    encounterIsElite = (ert == RoomType.Elite);
                 }
             }
             catch (Exception exEnc)
@@ -727,15 +781,20 @@ namespace AiTeammate
                 if (rs != null && rs.CurrentRoom != null)
                 {
                     RoomType rrt = rs.CurrentRoom.RoomType;
-                    currentRoomBossOrElite = (rrt == RoomType.Boss || rrt == RoomType.Elite);
+                    currentRoomIsBoss = (rrt == RoomType.Boss);
+                    currentRoomIsElite = (rrt == RoomType.Elite);
                 }
             }
             catch (Exception exRm)
             {
                 BattleTraceRecorder.SafePrintErr("[AiTeammate][CrossTurn] CurrentRoom.RoomType read failed: " + exRm.Message);
             }
+            bool encounterBossOrElite = encounterIsBoss || encounterIsElite;
+            bool currentRoomBossOrElite = currentRoomIsBoss || currentRoomIsElite;
+            bool roomIsBoss = encounterIsBoss || currentRoomIsBoss;
             bool roomIsBossOrElite = IsEncounterBossOrElitePure(encounterBossOrElite, currentRoomBossOrElite, false);
             bool anyCoreBoss = false;
+            snap.MinWitheringCardsLeft = 0;
 
             if (cs.Enemies != null)
             {
@@ -750,6 +809,7 @@ namespace AiTeammate
                     prof.EnemyKey = CoopIntentBlackboard5_320.GetEnemyKey(e);
                     prof.MaxHp = e.MaxHp;
                     prof.PreEffHp = e.CurrentHp + Math.Max(0, e.Block);
+                    prof.IsBoss = roomIsBoss;
                     prof.IsBossOrElite = roomIsBossOrElite;
 
                     try
@@ -770,8 +830,9 @@ namespace AiTeammate
                         prof.NormalizedMonsterId = entryId.Trim().ToUpperInvariant();
 
                         PopulateBossProfileFromMonster(e.Monster, prof.NormalizedMonsterId, prof);
-                        bool isCoreBoss = prof.IsTestSubject || prof.IsKnowledgeDemon || prof.IsTheInsatiable || prof.IsQueen;
+                        bool isCoreBoss = prof.IsTestSubject || prof.IsKnowledgeDemon || prof.IsTheInsatiable || prof.IsQueen || prof.IsAeonglass;
                         if (isCoreBoss) anyCoreBoss = true;
+                        prof.IsBoss = roomIsBoss || isCoreBoss;
                         prof.IsBossOrElite = IsEncounterBossOrElitePure(encounterBossOrElite, currentRoomBossOrElite, isCoreBoss);
 
                         if (prof.IsTheInsatiable)
@@ -796,6 +857,37 @@ namespace AiTeammate
                             if (prof.TestSubjectMultiClawCount > snap.MaxTestSubjectMultiClaw)
                             {
                                 snap.MaxTestSubjectMultiClaw = prof.TestSubjectMultiClawCount;
+                            }
+                        }
+
+                        if (prof.IsAeonglass)
+                        {
+                            snap.IsAeonglassPresent = true;
+                            int wpLeft = 0;
+                            try
+                            {
+                                object wpObj = LearnedValueStore.FindPowerExact(e, "WitheringPresencePower");
+                                if (wpObj != null && _piWpDisplayAmount != null)
+                                {
+                                    object dispVal = _piWpDisplayAmount.GetValue(wpObj, null);
+                                    if (dispVal is int) wpLeft = (int)dispVal;
+                                }
+                                if (wpLeft <= 0)
+                                {
+                                    wpLeft = LearnedValueStore.GetPowerAmountExact(e, "WITHERING_PRESENCE_POWER", "WitheringPresencePower");
+                                }
+                            }
+                            catch (Exception exWp)
+                            {
+                                BattleTraceRecorder.SafePrintErr("[AiTeammate][CrossTurn] WitheringPresence read failed: " + exWp.Message);
+                            }
+                            if (wpLeft > 0)
+                            {
+                                prof.WitheringPresenceCardsLeft = wpLeft;
+                                if (snap.MinWitheringCardsLeft <= 0 || wpLeft < snap.MinWitheringCardsLeft)
+                                {
+                                    snap.MinWitheringCardsLeft = wpLeft;
+                                }
                             }
                         }
 
@@ -829,6 +921,27 @@ namespace AiTeammate
                                 snap.IsQueenEnragedNext = true;
                             }
                         }
+
+                        if (prof.IsAeonglass && prof.NextMoveStateId != null)
+                        {
+                            string aeonMove = prof.NextMoveStateId.ToUpperInvariant();
+                            if (aeonMove.IndexOf("EYE_LASERS", StringComparison.Ordinal) >= 0)
+                            {
+                                prof.NextIsHeavyThreat = true;
+                                prof.NextIsMultiHit = true;
+                                snap.AnyDeterministicHeavyThreat = true;
+                                snap.AnyMultiHitHeavyThreat = true;
+                            }
+                            else if (aeonMove.IndexOf("EBB", StringComparison.Ordinal) >= 0)
+                            {
+                                prof.NextIsHeavyThreat = true;
+                                snap.AnyDeterministicHeavyThreat = true;
+                            }
+                            else if (aeonMove.IndexOf("INCREASING_INTENSITY", StringComparison.Ordinal) >= 0)
+                            {
+                                snap.IsAeonglassIntensityNext = true;
+                            }
+                        }
                     }
 
                     if (prof.IsNextMoveDeterministic)
@@ -852,6 +965,8 @@ namespace AiTeammate
 
             snap.Profiles = profiles.ToArray();
             snap.ProfileIndexByEnemy = indexMap;
+            snap.IsBoss = roomIsBoss || anyCoreBoss;
+            snap.IsElite = !snap.IsBoss && (encounterIsElite || currentRoomIsElite);
             snap.IsBossOrElite = IsEncounterBossOrElitePure(encounterBossOrElite, currentRoomBossOrElite, anyCoreBoss);
             snap.AllLivingEnemiesNonAttackNextTurn = anyLiving && allNonAttack;
             snap.BaseTeamNextTurnDpr = EstimateTeamNextTurnDprPure(
@@ -1072,6 +1187,154 @@ namespace AiTeammate
             return off + def;
         }
 
+        public static double ApplyTieredSafetyRedlineAndClampPure(
+            double offensiveAdj,
+            double defensiveAdj,
+            int partySize,
+            bool isObserverOnly,
+            bool isBoss,
+            bool isElite,
+            double netHpLoss,
+            double effectiveHp,
+            double lethalIncomingPenalty)
+        {
+            if (isObserverOnly || partySize < 2) return 0.0;
+
+            double off = offensiveAdj;
+            double def = defensiveAdj;
+
+            bool hardRedline = (netHpLoss >= effectiveHp)
+                || (lethalIncomingPenalty > 0.0)
+                || (effectiveHp > 0.0 && netHpLoss >= effectiveHp * 0.70);
+
+            if (hardRedline)
+            {
+                // Absolute survival redline: never reward greedy cross-turn/TTK upside on lethal/near-lethal lines.
+                if (off > 0.0) off = 0.0;
+                if (def > 0.0) def = 0.0;
+            }
+            else if (netHpLoss > 0.0)
+            {
+                double offFactor;
+                double defFactor;
+                if (isBoss)
+                {
+                    offFactor = Clamp01(1.0 - netHpLoss / Math.Max(22.0, effectiveHp * 0.32));
+                    defFactor = Clamp01(1.0 - netHpLoss / Math.Max(32.0, effectiveHp * 0.45));
+                }
+                else if (isElite)
+                {
+                    offFactor = Clamp01(1.0 - netHpLoss / 14.0);
+                    defFactor = Clamp01(1.0 - netHpLoss / 24.0);
+                }
+                else
+                {
+                    // Normal fight: strictly preserve Sprint 3 convergence decay.
+                    offFactor = Clamp01(1.0 - netHpLoss / 10.0);
+                    defFactor = Clamp01(1.0 - netHpLoss / 20.0);
+                }
+                if (off > 0.0) off *= offFactor;
+                if (def > 0.0) def *= defFactor;
+            }
+
+            double adj = off + def;
+            bool isBossOrElite = isBoss || isElite;
+            double lo = isBossOrElite ? BossEliteMinAdjustment : NormalMinAdjustment;
+            double hi = isBossOrElite ? BossEliteMaxAdjustment : NormalMaxAdjustment;
+            if (adj < lo) return lo;
+            if (adj > hi) return hi;
+            return adj;
+        }
+
+        public static void EvaluateBossEarlyScalingAndOverblockPure(
+            int partySize,
+            bool isObserverOnly,
+            bool isBoss,
+            int roundNumber,
+            double simPowerInvestmentValue,
+            double bossRemainingTotalHp,
+            double teamNextTurnDpr,
+            double netHpLoss,
+            double effectiveHp,
+            double lethalIncomingPenalty,
+            int totalBlock,
+            double remainingIncoming,
+            bool actorHasBlockRetention,
+            bool boardCleared,
+            out double scalingBonus,
+            out double overblockPenalty)
+        {
+            scalingBonus = 0.0;
+            overblockPenalty = 0.0;
+            if (isObserverOnly || partySize < 2 || !isBoss || boardCleared) return;
+
+            if (roundNumber >= 1 && roundNumber <= 4
+                && simPowerInvestmentValue > 0.0
+                && lethalIncomingPenalty <= 0.0
+                && effectiveHp > 0.0)
+            {
+                double postHp = effectiveHp - netHpLoss;
+                if (netHpLoss < effectiveHp * 0.45 && postHp >= effectiveHp * 0.35)
+                {
+                    double estRemTurns = Math.Max(1.0, Math.Min(10.0, bossRemainingTotalHp / Math.Max(20.0, teamNextTurnDpr)));
+                    double turnScale = Math.Max(0.4, Math.Min(1.5, estRemTurns / 4.0));
+                    scalingBonus = Math.Min(14.0, simPowerInvestmentValue * 0.22 * turnScale);
+                }
+            }
+
+            if (!actorHasBlockRetention && totalBlock > 0)
+            {
+                double excessBlk = (double)totalBlock - Math.Max(0.0, remainingIncoming);
+                if (excessBlk > 12.0)
+                {
+                    overblockPenalty = Math.Min(8.0, (excessBlk - 12.0) * 0.35);
+                }
+            }
+        }
+
+        public static double EvaluateAeonglassWitheringFillerPenaltyPure(
+            int partySize,
+            bool isObserverOnly,
+            int minWitheringCardsLeft,
+            int simCardsPlayed,
+            int totalSimDamage,
+            int effectiveBlockGain,
+            double simPowerInvestmentValue,
+            bool boardCleared)
+        {
+            if (isObserverOnly || partySize < 2 || boardCleared) return 0.0;
+            if (minWitheringCardsLeft == 1
+                && simCardsPlayed > 0
+                && totalSimDamage < 8
+                && effectiveBlockGain < 6
+                && simPowerInvestmentValue <= 0.0)
+            {
+                return 5.0;
+            }
+            return 0.0;
+        }
+
+        public static double ComputeEnrage4PTerminalPenaltyPure(
+            int partySize,
+            bool isObserverOnly,
+            int enrageSkillsPlayed,
+            int totalAliveEnrageAmt,
+            int livingPlayers,
+            int enemyAttackingHitsThisTurn,
+            bool isBossOrElite,
+            bool savesImminentLethal,
+            bool allEnrageEnemiesDead)
+        {
+            if (isObserverOnly || partySize < 2) return 0.0;
+            if (enrageSkillsPlayed <= 0 || totalAliveEnrageAmt <= 0 || savesImminentLethal || allEnrageEnemiesDead)
+            {
+                return 0.0;
+            }
+            int effPlayers = Math.Max(2, livingPlayers);
+            double perSkill = totalAliveEnrageAmt * (effPlayers * 4.5 + Math.Max(0, enemyAttackingHitsThisTurn) * 3.0 + (isBossOrElite ? 8.0 : 4.0));
+            return Math.Min(350.0, enrageSkillsPlayed * perSkill);
+        }
+
         public static double ApplySplitSafetyRedlineAndClampPure(
             double offensiveAdj,
             double defensiveAdj,
@@ -1171,6 +1434,8 @@ namespace AiTeammate
             int addedMultiWeak = 0;
             int addedMultiVuln = 0;
             int addedPermStrLoss = 0;
+            double bossRemainingTotalHp = 0.0;
+            int totalSimDamage = 0;
 
             for (int i = 0; i < snap.Profiles.Length; i++)
             {
@@ -1187,7 +1452,12 @@ namespace AiTeammate
                 {
                     sim.SimExtraDamage.TryGetValue(prof.EnemyRef, out extraDmg);
                 }
+                totalSimDamage += Math.Max(0, extraDmg);
                 int postEffHp = prof.PreEffHp + Math.Max(0, addedSimBlk) - Math.Max(0, extraDmg);
+                if (postEffHp > 0)
+                {
+                    bossRemainingTotalHp += postEffHp;
+                }
 
                 double teammatePlannedDmg = CoopIntentBlackboard5_320.GetTeammatePlannedDamageForEnemyPure(selfNetId, prof.EnemyKey);
                 bool addedVulnHere = sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(prof.EnemyRef);
@@ -1260,12 +1530,55 @@ namespace AiTeammate
             offensiveAdj += resOff;
             defensiveAdj += resDef;
 
-            return ApplySplitSafetyRedlineAndClampPure(
+            if (snap.IsAeonglassIntensityNext)
+            {
+                if (addedMultiVuln > 0) offensiveAdj += 3.5;
+                if (sim.SimNextTurnEnergy > 0) offensiveAdj += 2.0;
+            }
+            int effBlkGain = Math.Max(0, Math.Min(totalBlk, (int)Math.Ceiling(Math.Max(0.0, remainingIncoming))) - Math.Max(0, baseBlk));
+            double witherFillerPen = EvaluateAeonglassWitheringFillerPenaltyPure(
+                cs.Players.Count,
+                isObs,
+                snap.MinWitheringCardsLeft,
+                sim.SimCardsPlayedThisTurn,
+                totalSimDamage,
+                effBlkGain,
+                sim.SimPowerInvestmentValue,
+                boardCleared);
+            if (witherFillerPen > 0.0)
+            {
+                defensiveAdj -= witherFillerPen;
+            }
+
+            double bossScalingBonus;
+            double bossOverblockPen;
+            EvaluateBossEarlyScalingAndOverblockPure(
+                cs.Players.Count,
+                isObs,
+                snap.IsBoss,
+                cs.RoundNumber,
+                sim.SimPowerInvestmentValue,
+                bossRemainingTotalHp,
+                snap.BaseTeamNextTurnDpr,
+                netHpLoss,
+                effectiveHp,
+                lethalIncomingPenalty,
+                totalBlk,
+                remainingIncoming,
+                snap.ActorHasBlockRetention,
+                boardCleared,
+                out bossScalingBonus,
+                out bossOverblockPen);
+            offensiveAdj += bossScalingBonus;
+            defensiveAdj -= bossOverblockPen;
+
+            return ApplyTieredSafetyRedlineAndClampPure(
                 offensiveAdj,
                 defensiveAdj,
                 cs.Players.Count,
                 isObs,
-                snap.IsBossOrElite,
+                snap.IsBoss,
+                snap.IsElite,
                 netHpLoss,
                 effectiveHp,
                 lethalIncomingPenalty);
