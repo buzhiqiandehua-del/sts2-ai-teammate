@@ -137,6 +137,57 @@ namespace AiTeammate
 
 		private const string HotkeyBugReportAction = "aiteammate_export_bug_report_f11";
 
+		private static StringName _hotkeySearchTreeName;
+
+		private static StringName _hotkeyHoldKillName;
+
+		private static StringName _hotkeyCoopSyncName;
+
+		private static StringName _hotkeyReleaseAiTurnName;
+
+		private static StringName _hotkeyBugReportName;
+
+		private static void EnsureHotkeyStringNames()
+		{
+			if (_hotkeySearchTreeName == null) _hotkeySearchTreeName = new StringName(HotkeySearchTreeAction);
+			if (_hotkeyHoldKillName == null) _hotkeyHoldKillName = new StringName(HotkeyHoldKillAction);
+			if (_hotkeyCoopSyncName == null) _hotkeyCoopSyncName = new StringName(HotkeyCoopSyncAction);
+			if (_hotkeyReleaseAiTurnName == null) _hotkeyReleaseAiTurnName = new StringName(HotkeyReleaseAiTurnAction);
+			if (_hotkeyBugReportName == null) _hotkeyBugReportName = new StringName(HotkeyBugReportAction);
+		}
+
+		public static bool ShouldPollKeyboardHotkeys(bool isMobilePlatform)
+		{
+			return !isMobilePlatform;
+		}
+
+		private bool _hasAnchorLayoutCache = false;
+		private Vector2 _lastAnchorViewportSize = Vector2.Zero;
+		private float _lastAnchorSafeL = 0f;
+		private float _lastAnchorSafeT = 0f;
+		private float _lastAnchorSafeR = 0f;
+		private float _lastAnchorSafeB = 0f;
+		private float _lastAnchorPanelW = 0f;
+		private float _lastAnchorPanelH = 0f;
+		private bool _lastAnchorIsMobile = false;
+
+		public static bool ShouldRecomputeAnchoredLayout(
+			bool hasCache,
+			float vpW, float vpH, float lastVpW, float lastVpH,
+			float safeL, float safeT, float safeR, float safeB,
+			float lastSafeL, float lastSafeT, float lastSafeR, float lastSafeB,
+			float panelW, float panelH, float lastPanelW, float lastPanelH,
+			bool isMobile, bool lastIsMobile)
+		{
+			if (!hasCache) return true;
+			if (isMobile != lastIsMobile) return true;
+			if (Math.Abs(vpW - lastVpW) > 0.5f || Math.Abs(vpH - lastVpH) > 0.5f) return true;
+			if (Math.Abs(safeL - lastSafeL) > 0.5f || Math.Abs(safeT - lastSafeT) > 0.5f
+				|| Math.Abs(safeR - lastSafeR) > 0.5f || Math.Abs(safeB - lastSafeB) > 0.5f) return true;
+			if (Math.Abs(panelW - lastPanelW) > 0.5f || Math.Abs(panelH - lastPanelH) > 0.5f) return true;
+			return false;
+		}
+
 		private static AiTeammateUiToggleOverlay _instance;
 
 		private Control _root;
@@ -539,7 +590,7 @@ namespace AiTeammate
 						_instance._btnPerfMode.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnPerfMode.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnPerfMode.FocusMode = Control.FocusModeEnum.None;
-						_instance._btnPerfMode.TooltipText = "战斗算力模式：高性能(CrossAttn精排) / 流畅(低配省电，跳过精排并收紧40%搜索上限)";
+						_instance._btnPerfMode.TooltipText = "战斗算力模式：高性能(CrossAttn精排) / 流畅(低配省电，跳过精排；移动端限制 240节点/6宽、12ms预算、0.25s冷却)";
 						_instance._btnPerfMode.Pressed += OnPerfModePressed;
 						_instance._vbox.AddChild(_instance._btnPerfMode, false, InternalMode.Disabled);
 						_instance._btnCoopSyncMode = new Button();
@@ -842,6 +893,11 @@ namespace AiTeammate
 
 		private void RepositionPanelAnchored()
 		{
+			RepositionPanelAnchored(false);
+		}
+
+		private void RepositionPanelAnchored(bool force)
+		{
 			if (_hasUserDragged || _root == null || _panel == null)
 			{
 				return;
@@ -856,6 +912,25 @@ namespace AiTeammate
 			TryGetViewportSafeRect(size, out safeL, out safeT, out safeR, out safeB);
 			float panelW = (_panel.Size.X > 10f) ? _panel.Size.X : (isMobile ? 120f : 80f);
 			float panelH = (_panel.Size.Y > 10f) ? _panel.Size.Y : (isMobile ? 52f : 36f);
+			if (!force && !ShouldRecomputeAnchoredLayout(
+				_hasAnchorLayoutCache,
+				size.X, size.Y, _lastAnchorViewportSize.X, _lastAnchorViewportSize.Y,
+				safeL, safeT, safeR, safeB,
+				_lastAnchorSafeL, _lastAnchorSafeT, _lastAnchorSafeR, _lastAnchorSafeB,
+				panelW, panelH, _lastAnchorPanelW, _lastAnchorPanelH,
+				isMobile, _lastAnchorIsMobile))
+			{
+				return;
+			}
+			_hasAnchorLayoutCache = true;
+			_lastAnchorViewportSize = size;
+			_lastAnchorSafeL = safeL;
+			_lastAnchorSafeT = safeT;
+			_lastAnchorSafeR = safeR;
+			_lastAnchorSafeB = safeB;
+			_lastAnchorPanelW = panelW;
+			_lastAnchorPanelH = panelH;
+			_lastAnchorIsMobile = isMobile;
 			float targetX, targetY;
 			ComputeAnchoredPanelPosition(size.X, size.Y, panelW, panelH, isMobile, safeL, safeT, safeR, safeB, out targetX, out targetY);
 			if (Math.Abs(_panel.Position.X - targetX) > 4f || Math.Abs(_panel.Position.Y - targetY) > 4f)
@@ -866,7 +941,7 @@ namespace AiTeammate
 
 		public override void _Ready()
 		{
-			RepositionPanelAnchored();
+			RepositionPanelAnchored(true);
 		}
 
 		private void ApplyCollapsedState()
@@ -936,7 +1011,7 @@ namespace AiTeammate
 				_panel.ResetSize();
 				if (!_hasUserDragged)
 				{
-					RepositionPanelAnchored();
+					RepositionPanelAnchored(true);
 				}
 			}
 		}
@@ -1858,6 +1933,37 @@ namespace AiTeammate
 		}
 
 		private static double _lastLiveUiSyncAtSec = -1.0;
+		private const double LiveUiSyncIntervalSec = 0.15;
+
+		private static void SyncLiveUiState(double slNowSec)
+		{
+			if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
+			if (_lastLiveUiSyncAtSec >= 0.0 && slNowSec >= _lastLiveUiSyncAtSec && (slNowSec - _lastLiveUiSyncAtSec) < LiveUiSyncIntervalSec)
+			{
+				return;
+			}
+			_lastLiveUiSyncAtSec = slNowSec;
+			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
+			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
+			bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
+			LocalSlState slStateNow = LocalRoomRestartSlController.State;
+			bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
+			bool treasureRescueNow = LocalDuoHost.CanShowTreasureRescueUi();
+			if (waitingNow != _instance._lastWaitingForP1Ui
+				|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
+				|| slExpired
+				|| slStateNow != _instance._lastLocalSlStateUi
+				|| slVisibleNow != _instance._lastLocalSlVisibleUi
+				|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi)
+			{
+				_instance._lastWaitingForP1Ui = waitingNow;
+				_instance._lastModCompatNoticeUi = noticeNow;
+				_instance._lastLocalSlStateUi = slStateNow;
+				_instance._lastLocalSlVisibleUi = slVisibleNow;
+				_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
+				UpdateButtons();
+			}
+		}
 
 		public static void TickLiveUiSync()
 		{
@@ -1874,31 +1980,11 @@ namespace AiTeammate
 					}
 					if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
 				}
-				if (_lastLiveUiSyncAtSec >= 0.0 && (slNowSec - _lastLiveUiSyncAtSec) < 0.1) return;
-				_lastLiveUiSyncAtSec = slNowSec;
-				bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
-				string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
-				bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
-				LocalSlState slStateNow = LocalRoomRestartSlController.State;
-				bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
-				bool treasureRescueNow = LocalDuoHost.CanShowTreasureRescueUi();
-				if (waitingNow != _instance._lastWaitingForP1Ui
-					|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
-					|| slExpired
-					|| slStateNow != _instance._lastLocalSlStateUi
-					|| slVisibleNow != _instance._lastLocalSlVisibleUi
-					|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi)
-				{
-					_instance._lastWaitingForP1Ui = waitingNow;
-					_instance._lastModCompatNoticeUi = noticeNow;
-					_instance._lastLocalSlStateUi = slStateNow;
-					_instance._lastLocalSlVisibleUi = slVisibleNow;
-					_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
-					UpdateButtons();
-				}
+				SyncLiveUiState(slNowSec);
 			}
-			catch
+			catch (Exception ex)
 			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][UI] TickLiveUiSync error: " + ex.Message);
 			}
 		}
 
@@ -1907,25 +1993,29 @@ namespace AiTeammate
 		public override void _Process(double delta)
 		{
 			base.Visible = true;
-			if (IsSearchTreeDebugEnabled() && Input.IsActionJustPressed("aiteammate_toggle_search_tree_f6"))
+			if (ShouldPollKeyboardHotkeys(BattleTraceRecorder.IsMobilePlatform()))
 			{
-				ToggleSearchTreeUi("hotkey-F6");
-			}
-			if (Input.IsActionJustPressed("aiteammate_toggle_hold_kill_f9"))
-			{
-				ToggleHoldKill("hotkey-F9");
-			}
-			if (Input.IsActionJustPressed(HotkeyCoopSyncAction))
-			{
-				ToggleCoopWaitForHumanFirst("hotkey-F10");
-			}
-			if (Input.IsActionJustPressed(HotkeyReleaseAiTurnAction))
-			{
-				ReleaseHumanFirstAiTurn("hotkey-F7");
-			}
-			if (Input.IsActionJustPressed(HotkeyBugReportAction))
-			{
-				TriggerBugReportExport("hotkey-F11");
+				EnsureHotkeyStringNames();
+				if (IsSearchTreeDebugEnabled() && Input.IsActionJustPressed(_hotkeySearchTreeName))
+				{
+					ToggleSearchTreeUi("hotkey-F6");
+				}
+				if (Input.IsActionJustPressed(_hotkeyHoldKillName))
+				{
+					ToggleHoldKill("hotkey-F9");
+				}
+				if (Input.IsActionJustPressed(_hotkeyCoopSyncName))
+				{
+					ToggleCoopWaitForHumanFirst("hotkey-F10");
+				}
+				if (Input.IsActionJustPressed(_hotkeyReleaseAiTurnName))
+				{
+					ReleaseHumanFirstAiTurn("hotkey-F7");
+				}
+				if (Input.IsActionJustPressed(_hotkeyBugReportName))
+				{
+					TriggerBugReportExport("hotkey-F11");
+				}
 			}
 			if (_bugReportToastRemainingSec > 0.0)
 			{
@@ -1944,24 +2034,7 @@ namespace AiTeammate
 			}
 			_uiStatePollAccumSec = 0.0;
 			RepositionPanelAnchored();
-			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
-			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
-			double slNowSec = LocalRoomRestartSlController.NowSeconds();
-			bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
-			LocalSlState slStateNow = LocalRoomRestartSlController.State;
-			bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
-			if (waitingNow != _lastWaitingForP1Ui
-				|| !string.Equals(noticeNow, _lastModCompatNoticeUi, StringComparison.Ordinal)
-				|| slExpired
-				|| slStateNow != _lastLocalSlStateUi
-				|| slVisibleNow != _lastLocalSlVisibleUi)
-			{
-				_lastWaitingForP1Ui = waitingNow;
-				_lastModCompatNoticeUi = noticeNow;
-				_lastLocalSlStateUi = slStateNow;
-				_lastLocalSlVisibleUi = slVisibleNow;
-				UpdateButtons();
-			}
+			SyncLiveUiState(LocalRoomRestartSlController.NowSeconds());
 			_treeRefreshAccum += delta;
 			if (_treeUiDirty || _lastRenderedSnapshotVersion != NativeTacticalRlEngine.SnapshotVersion || _treeRefreshAccum >= 0.1)
 			{

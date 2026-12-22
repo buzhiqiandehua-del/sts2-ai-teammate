@@ -203,6 +203,16 @@ namespace AiTeammate
             try { FlowPatches.TreasureVoteRetryPolicy5_237.Reset(); } catch { }
             try { FlowPatches.TreasureRoomRelicProbePatch.Reset(); } catch { }
             try { AutopilotFuse.ResetAll(); } catch { }
+            try { ObserverMode.InvalidateCache(); }
+            catch (Exception exObs)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Watchdog] ObserverMode cache invalidate failed: " + exObs.Message);
+            }
+            try { FlowCoordinator.InvalidateHighPerfEnvCache(); }
+            catch (Exception exHp)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Watchdog] HighPerf env cache invalidate failed: " + exHp.Message);
+            }
 
             try { FlowCoordinator.ResetInFlightEventState(); } catch { }
             try { FlowCoordinator.ForceResetAbandonedRewardTransactionForReload(); } catch { }

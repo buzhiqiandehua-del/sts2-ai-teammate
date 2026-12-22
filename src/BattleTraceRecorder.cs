@@ -6217,17 +6217,114 @@ namespace AiTeammate
             return false;
         }
 
+        private static readonly object _powerTypeCacheLock = new object();
+        private static readonly Dictionary<Type, string> _powerTypeNameCache = new Dictionary<Type, string>();
+        private static readonly Dictionary<Type, int> _powerHotMatchFlagsCache = new Dictionary<Type, int>();
+        private const int HotPowerWeakChecked = 1;
+        private const int HotPowerWeakMatched = 2;
+        private const int HotPowerVulnChecked = 4;
+        private const int HotPowerVulnMatched = 8;
+        private static bool _loggedPowerAmountExactErr = false;
+        public static int PowerTypeNameReflectCount = 0;
+
+        private static string GetCachedPowerTypeName(Type t)
+        {
+            if (t == null) return "";
+            lock (_powerTypeCacheLock)
+            {
+                string cached;
+                if (_powerTypeNameCache.TryGetValue(t, out cached))
+                {
+                    return cached;
+                }
+                PowerTypeNameReflectCount++;
+                cached = t.Name ?? "";
+                _powerTypeNameCache[t] = cached;
+                return cached;
+            }
+        }
+
+        private static bool IsHotPowerTypeMatch(object pw, Type t, string entryExact, string typeNameExact, int checkedBit, int matchedBit)
+        {
+            if (t == null) return false;
+            int flags;
+            lock (_powerTypeCacheLock)
+            {
+                if (_powerHotMatchFlagsCache.TryGetValue(t, out flags) && (flags & checkedBit) != 0)
+                {
+                    return (flags & matchedBit) != 0;
+                }
+            }
+            PowerModel pm = pw as PowerModel;
+            string entry = (pm != null && pm.Id != null && pm.Id.Entry != null) ? pm.Id.Entry : "";
+            string tname = GetCachedPowerTypeName(t);
+            bool matched = (!string.IsNullOrEmpty(entryExact) && string.Equals(entry, entryExact, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(typeNameExact) && string.Equals(tname, typeNameExact, StringComparison.OrdinalIgnoreCase));
+            lock (_powerTypeCacheLock)
+            {
+                int cur;
+                _powerHotMatchFlagsCache.TryGetValue(t, out cur);
+                cur |= checkedBit;
+                if (matched) cur |= matchedBit;
+                _powerHotMatchFlagsCache[t] = cur;
+            }
+            return matched;
+        }
+
+        public static void ResetPowerTypeCacheForTests()
+        {
+            lock (_powerTypeCacheLock)
+            {
+                _powerTypeNameCache.Clear();
+                _powerHotMatchFlagsCache.Clear();
+                PowerTypeNameReflectCount = 0;
+            }
+            _loggedPowerAmountExactErr = false;
+        }
+
+        public static int GetPowerTypeCacheCount()
+        {
+            lock (_powerTypeCacheLock)
+            {
+                return _powerTypeNameCache.Count;
+            }
+        }
+
         public static int GetPowerAmountExact(Creature c, string entryExact, string typeNameExact)
         {
             if (c == null || c.Powers == null) return 0;
             try
             {
+                int hotCheckedBit = 0;
+                int hotMatchedBit = 0;
+                if (string.Equals(entryExact, "WEAK_POWER", StringComparison.Ordinal)
+                    && string.Equals(typeNameExact, "WeakPower", StringComparison.Ordinal))
+                {
+                    hotCheckedBit = HotPowerWeakChecked;
+                    hotMatchedBit = HotPowerWeakMatched;
+                }
+                else if (string.Equals(entryExact, "VULNERABLE_POWER", StringComparison.Ordinal)
+                    && string.Equals(typeNameExact, "VulnerablePower", StringComparison.Ordinal))
+                {
+                    hotCheckedBit = HotPowerVulnChecked;
+                    hotMatchedBit = HotPowerVulnMatched;
+                }
+
                 for (int i = 0; i < c.Powers.Count; i++)
                 {
                     var pw = c.Powers[i];
                     if (pw == null) continue;
+                    Type pt = pw.GetType();
+                    if (hotCheckedBit != 0)
+                    {
+                        if (IsHotPowerTypeMatch(pw, pt, entryExact, typeNameExact, hotCheckedBit, hotMatchedBit))
+                        {
+                            return pw.Amount;
+                        }
+                        continue;
+                    }
                     string entry = (pw.Id != null && pw.Id.Entry != null) ? pw.Id.Entry : "";
-                    string tname = pw.GetType().Name;
+                    string tname = GetCachedPowerTypeName(pt);
                     if ((!string.IsNullOrEmpty(entryExact) && string.Equals(entry, entryExact, StringComparison.OrdinalIgnoreCase)) ||
                         (!string.IsNullOrEmpty(typeNameExact) && string.Equals(tname, typeNameExact, StringComparison.OrdinalIgnoreCase)))
                     {
@@ -6235,7 +6332,14 @@ namespace AiTeammate
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!_loggedPowerAmountExactErr)
+                {
+                    _loggedPowerAmountExactErr = true;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Power] GetPowerAmountExact failed: " + ex.Message);
+                }
+            }
             return 0;
         }
 

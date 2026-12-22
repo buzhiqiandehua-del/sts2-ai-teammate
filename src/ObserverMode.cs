@@ -157,6 +157,7 @@ namespace AiTeammate
 
         /// <summary>
         /// Live wrapper for vanilla singleplayer silent mode. Fails closed (false) on any error.
+        /// Shares the unified TTL-cached DetectRuntime() snapshot with IsObserverOnlyActive().
         /// </summary>
         public static bool IsVanillaSingleplayerSilent()
         {
@@ -164,11 +165,14 @@ namespace AiTeammate
             {
                 bool isHeadlessOrAuto = HeadlessClimbRuntime.IsHeadlessActive || LocalDuoHost.IsDualAiTestEnv();
                 if (isHeadlessOrAuto) return false;
-                ObserverRuntimeInfo info = DetectRuntime();
+                long snapshotSeq;
+                ObserverRuntimeInfo info = GetCachedRuntimeInfo(out snapshotSeq);
                 return IsVanillaSingleplayerSilent(info, isHeadlessOrAuto);
             }
-            catch
+            catch (Exception ex)
             {
+                try { BattleTraceRecorder.SafePrintErr("[AiTeammate][Observer] IsVanillaSingleplayerSilent error: " + ex.Message); }
+                catch (Exception exLog) { Console.WriteLine("[AiTeammate][Observer] IsVanillaSingleplayerSilent error: " + ex.Message + " / " + exLog.Message); }
                 return false;
             }
         }
@@ -176,24 +180,78 @@ namespace AiTeammate
         /// <summary>Live wrapper: reads current game state reflectively (never throws) and delegates to the pure decision.</summary>
         public static bool IsObserverOnlyActive()
         {
-            long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (_hasCachedActive && (nowTicks - _lastCacheTicks) < CacheTtlTicks)
+            long snapshotSeq;
+            ObserverRuntimeInfo rt = GetCachedRuntimeInfo(out snapshotSeq);
+            bool cfgObserverOnly = ObserverOnlyModeRaw;
+            bool cfgAutoObserver = AutoObserverInRemoteMultiplayer;
+            if (_hasCachedActive
+                && _lastActiveEvalSeq == snapshotSeq
+                && _cachedConfigObserverOnlyRaw == cfgObserverOnly
+                && _cachedConfigAutoObserver == cfgAutoObserver)
             {
                 return _cachedActive;
             }
 
-            ObserverRuntimeInfo rt = DetectRuntime();
             LastDetectedRealRemote = IsRealRemoteMultiplayer(rt);
             LastDetectedPartySize = rt.PlayerCount;
-            _cachedConfig.ObserverOnlyMode = ObserverOnlyModeRaw;
-            _cachedConfig.AutoObserverInRemoteMultiplayer = AutoObserverInRemoteMultiplayer;
+            _cachedConfig.ObserverOnlyMode = cfgObserverOnly;
+            _cachedConfig.AutoObserverInRemoteMultiplayer = cfgAutoObserver;
             bool active = IsObserverOnlyActive(_cachedConfig, rt);
             LogDiagnostics(active, rt);
 
             _cachedActive = active;
-            _lastCacheTicks = nowTicks;
+            _cachedConfigObserverOnlyRaw = cfgObserverOnly;
+            _cachedConfigAutoObserver = cfgAutoObserver;
+            _lastActiveEvalSeq = snapshotSeq;
+            _lastCacheTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             _hasCachedActive = true;
             return active;
+        }
+
+        /// <summary>
+        /// Returns the unified TTL-cached ObserverRuntimeInfo snapshot shared by
+        /// IsObserverOnlyActive() and IsVanillaSingleplayerSilent().
+        /// </summary>
+        public static ObserverRuntimeInfo GetCachedRuntimeInfo()
+        {
+            long unusedSeq;
+            return GetCachedRuntimeInfo(out unusedSeq);
+        }
+
+        private static ObserverRuntimeInfo GetCachedRuntimeInfo(out long snapshotSeq)
+        {
+            long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            int verBefore;
+            lock (_cacheLock)
+            {
+                if (_hasCachedRuntimeInfo
+                    && _cachedRuntimeInfo != null
+                    && nowTicks >= _lastRuntimeCacheTicks
+                    && (nowTicks - _lastRuntimeCacheTicks) < CacheTtlTicks)
+                {
+                    snapshotSeq = _runtimeSnapshotSeq;
+                    return _cachedRuntimeInfo;
+                }
+                verBefore = _cacheVersion;
+            }
+
+            ObserverRuntimeInfo fresh = DetectRuntime();
+            lock (_cacheLock)
+            {
+                if (_cacheVersion == verBefore)
+                {
+                    _cachedRuntimeInfo = fresh;
+                    _lastRuntimeCacheTicks = nowTicks;
+                    _hasCachedRuntimeInfo = true;
+                    _runtimeSnapshotSeq++;
+                    snapshotSeq = _runtimeSnapshotSeq;
+                }
+                else
+                {
+                    snapshotSeq = _runtimeSnapshotSeq;
+                }
+            }
+            return fresh;
         }
 
         // ------------------------------------------------------------------------------------
@@ -291,7 +349,7 @@ namespace AiTeammate
         private static int _lastDiagNetType = 0;
         private static int _lastDiagParty = 0;
 
-        // Directive v1.2.1-Perf-1 (Task 1): Static reflection & 16ms TTL caches
+        // Directive v1.2.1-Perf-1 / v1.5.0-Mobile-Phase1: Static reflection & unified 180ms TTL caches
         private static readonly object _cacheLock = new object();
         private static bool _rmReflectionInit = false;
         private static PropertyInfo _rmInstProp;
@@ -305,15 +363,34 @@ namespace AiTeammate
         private static readonly Dictionary<Type, PropertyInfo> _playerNetIdProps = new Dictionary<Type, PropertyInfo>();
 
         private static readonly ObserverModeConfig _cachedConfig = new ObserverModeConfig();
+        private static ObserverRuntimeInfo _cachedRuntimeInfo;
+        private static volatile bool _hasCachedRuntimeInfo = false;
+        private static long _lastRuntimeCacheTicks = 0L;
+        private static int _cacheVersion = 0;
+        private static long _runtimeSnapshotSeq = 0L;
+        private static long _lastActiveEvalSeq = -1L;
+        private static volatile bool _cachedConfigObserverOnlyRaw = false;
+        private static volatile bool _cachedConfigAutoObserver = true;
         private static volatile bool _hasCachedActive = false;
         private static volatile bool _cachedActive = false;
         private static long _lastCacheTicks = 0L;
-        private static readonly long CacheTtlTicks = Math.Max(1L, (long)(System.Diagnostics.Stopwatch.Frequency * 0.016));
+        public static readonly int CacheTtlMs = 180;
+        private static readonly long CacheTtlTicks = Math.Max(1L, (long)(System.Diagnostics.Stopwatch.Frequency * 0.180));
+        public static int DetectRuntimeCallCount = 0;
 
         public static void InvalidateCache()
         {
-            _hasCachedActive = false;
-            _lastCacheTicks = 0L;
+            lock (_cacheLock)
+            {
+                _cacheVersion++;
+                _hasCachedRuntimeInfo = false;
+                _cachedRuntimeInfo = null;
+                _lastRuntimeCacheTicks = 0L;
+                _hasCachedActive = false;
+                _lastActiveEvalSeq = -1L;
+                _lastCacheTicks = 0L;
+            }
+            LocalDuoHost.InvalidateDualAiTestEnvCache();
         }
 
         private static void EnsureRunManagerReflection()
@@ -402,6 +479,7 @@ namespace AiTeammate
         /// <summary>Reflective, fail-safe runtime detection. No hard type dependency on RunManager in tests.</summary>
         public static ObserverRuntimeInfo DetectRuntime()
         {
+            System.Threading.Interlocked.Increment(ref DetectRuntimeCallCount);
             ObserverRuntimeInfo info = new ObserverRuntimeInfo();
             try
             {

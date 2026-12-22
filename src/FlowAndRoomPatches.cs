@@ -306,19 +306,45 @@ namespace AiTeammate
 
 		public static volatile bool UnknownModEventSafeFallback = true;
 
+		private static readonly long HighPerfEnvCacheTtlTicks = Math.Max(1L, (long)(System.Diagnostics.Stopwatch.Frequency * 1.0));
+		private static long _highPerfEnvCacheTicks = 0L;
+		private static volatile int _highPerfEnvCachedState = -1; // -1 unset, 0 none, 1 force false, 2 force true
+		public static int HighPerfEnvReadCount = 0;
+
+		public static void InvalidateHighPerfEnvCache()
+		{
+			_highPerfEnvCachedState = -1;
+			_highPerfEnvCacheTicks = 0L;
+		}
+
 		public static bool IsHighPerformanceCombatAiEffective()
 		{
-			try
+			long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+			int state = _highPerfEnvCachedState;
+			if (state < 0 || nowTicks < _highPerfEnvCacheTicks || (nowTicks - _highPerfEnvCacheTicks) >= HighPerfEnvCacheTtlTicks)
 			{
-				string env = System.Environment.GetEnvironmentVariable("AITEAMMATE_HIGH_PERF_AI");
-				if (!string.IsNullOrEmpty(env))
+				state = 0;
+				try
 				{
-					string t = env.Trim();
-					if (t == "0" || t.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
-					if (t == "1" || t.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+					System.Threading.Interlocked.Increment(ref HighPerfEnvReadCount);
+					string env = System.Environment.GetEnvironmentVariable("AITEAMMATE_HIGH_PERF_AI");
+					if (!string.IsNullOrEmpty(env))
+					{
+						string t = env.Trim();
+						if (t == "0" || t.Equals("false", StringComparison.OrdinalIgnoreCase)) state = 1;
+						else if (t == "1" || t.Equals("true", StringComparison.OrdinalIgnoreCase)) state = 2;
+					}
 				}
+				catch (Exception ex)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][Env] AITEAMMATE_HIGH_PERF_AI read failed: " + ex.Message);
+					state = 0;
+				}
+				_highPerfEnvCachedState = state;
+				_highPerfEnvCacheTicks = nowTicks;
 			}
-			catch { }
+			if (state == 1) return false;
+			if (state == 2) return true;
 			if (!HeadlessClimbRuntime.IsHeadlessActive && IsMobilePlatform() && !HighPerformanceCombatAiExplicitlySet)
 			{
 				return false;
@@ -6607,58 +6633,16 @@ namespace AiTeammate
 						}
 						return;
 					}
-				}
-				catch (Exception exAdCard)
-				{
-					string msg = "[AiTeammate][AlphaDefect] card-reward evaluate fallback: " + exAdCard.GetType().Name + ": " + exAdCard.Message;
-					HeadlessClimbRuntime.Log(msg);
-					GD.PrintErr(msg);
-				}
-			}
-			if (AlphaDefectMacroEngine.IsActiveForPlayer(p2))
-			{
-				try
-				{
-					MacroDecisionResult adCard = AlphaDefectMacroEngine.EvaluateCardRewardOptions(p2, runState, options, true);
-					if (adCard.Success)
+					else
 					{
-						List<string> scoreParts = new List<string>();
-						for (int i = 0; i < options.Count; i++)
-						{
-							if (options[i].Card != null)
-							{
-								double lg = (adCard.AllLogits != null && i < adCard.AllLogits.Length) ? adCard.AllLogits[i] : 0.0;
-								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", options[i].Card.Id.Entry, lg));
-							}
-						}
-						if (adCard.AllLogits != null && adCard.AllLogits.Length > options.Count)
-						{
-							scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "SKIP:{0:F3}", adCard.AllLogits[options.Count]));
-						}
-						scoresStr = string.Join(",", scoreParts.ToArray());
-						source = "alphadefect_onnx";
-						if (adCard.IsSkip)
-						{
-							chosenCard = null;
-							chosenId = "SKIP";
-							chosenIndex = -1;
-							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-skip owner=P{0} logit={1:F4} val={2:F4} oov={3}", p2.NetId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
-						}
-						else
-						{
-							chosenIndex = (adCard.ChosenIndex >= 0 && adCard.ChosenIndex < options.Count) ? adCard.ChosenIndex : 0;
-							chosenCard = options[chosenIndex].Card;
-							chosenId = chosenCard != null ? chosenCard.Id.ToString() : ("fallback-" + chosenIndex);
-							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-pick owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, chosenId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
-						}
-						return;
+						BattleTraceRecorder.SafePrint("[AiTeammate][AlphaDefect] card-reward evaluate returned unsuccessful; falling back to heuristic without duplicate retry");
 					}
 				}
 				catch (Exception exAdCard)
 				{
-					string msg = "[AiTeammate][AlphaDefect] card-reward evaluate fallback: " + exAdCard.GetType().Name + ": " + exAdCard.Message;
+					string msg = "[AiTeammate][AlphaDefect] card-reward evaluate fallback (single attempt): " + exAdCard.GetType().Name + ": " + exAdCard.Message;
 					HeadlessClimbRuntime.Log(msg);
-					GD.PrintErr(msg);
+					BattleTraceRecorder.SafePrintErr(msg);
 				}
 			}
 			DateTime utcNow = DateTime.UtcNow;

@@ -377,22 +377,38 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// M2 Module 3: Returns all living human players in combat (!IsAiBot),
-        /// used across multi-human co-op gates so remote humans are treated first-class alongside Host P1.
+        /// M2 Module 3 / v1.5.0-Mobile-Phase1: Zero-allocation overload that populates a reusable list
+        /// with all living human players in combat (!IsAiBot).
         /// </summary>
-        public static List<Player> GetLivingHumanPlayers(CombatState cs)
+        public static List<Player> FillLivingHumanPlayers(CombatState cs, List<Player> target)
         {
-            var list = new List<Player>();
-            if (cs == null || cs.Players == null) return list;
+            if (target == null)
+            {
+                target = new List<Player>();
+            }
+            else
+            {
+                target.Clear();
+            }
+            if (cs == null || cs.Players == null) return target;
             for (int i = 0; i < cs.Players.Count; i++)
             {
                 Player p = cs.Players[i];
                 if (p != null && !IsAiBot(p) && p.Creature != null && p.Creature.IsAlive && p.Creature.CurrentHp > 0)
                 {
-                    list.Add(p);
+                    target.Add(p);
                 }
             }
-            return list;
+            return target;
+        }
+
+        /// <summary>
+        /// M2 Module 3: Returns all living human players in combat (!IsAiBot),
+        /// used across multi-human co-op gates so remote humans are treated first-class alongside Host P1.
+        /// </summary>
+        public static List<Player> GetLivingHumanPlayers(CombatState cs)
+        {
+            return FillLivingHumanPlayers(cs, new List<Player>());
         }
 
         /// <summary>

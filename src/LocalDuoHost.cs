@@ -1170,7 +1170,7 @@ namespace AiTeammate
                     _endTurnPhaseOneWaitStartTicks = 0;
                     return;
                 }
-                var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+                var livingHumans = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf);
                 bool allHumansReady = true;
                 for (int hi = 0; hi < livingHumans.Count; hi++)
                 {
@@ -1325,14 +1325,27 @@ namespace AiTeammate
                 int curRound = 0;
                 try
                 {
-                    FieldInfo fRound = AccessTools.Field(treasSync.GetType(), "_currentRound");
+                    Type syncType = treasSync.GetType();
+                    if (_cachedTreasureSyncType != syncType)
+                    {
+                        _cachedTreasureCurrentRoundField = AccessTools.Field(syncType, "_currentRound");
+                        _cachedTreasureSyncType = syncType;
+                    }
+                    FieldInfo fRound = _cachedTreasureCurrentRoundField;
                     if (fRound != null)
                     {
                         object rv = fRound.GetValue(treasSync);
                         if (rv is int) curRound = (int)rv;
                     }
                 }
-                catch { }
+                catch (Exception exRound)
+                {
+                    if (!_loggedTreasureRoundReadErr)
+                    {
+                        _loggedTreasureRoundReadErr = true;
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Treasure] _currentRound read failed: " + exRound.Message);
+                    }
+                }
 
                 var bots = LocalSquadManager5_209.GetManagedBotPlayers(rs);
                 if (bots.Count == 0 && rs.Players != null && LocalDuoHost.IsLocalDuoHostActive)
@@ -1599,9 +1612,7 @@ namespace AiTeammate
                     try { TickP2NativeCombat(nowSec); } catch { }
                 }
             }
-            if (System.Environment.GetEnvironmentVariable("AITEAMMATE_AUTO_TEST_DUO") == "1" ||
-                System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_AUTOCLIMB") == "1" ||
-                System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_CLIMB") == "1")
+            if (IsDualAiTestEnv())
             {
                 TickAutoTestDriver();
             }
@@ -1628,10 +1639,7 @@ namespace AiTeammate
             get
             {
                 if (AiTeammate.ObserverMode.IsObserverOnlyActive()) return false;
-                return _autoTestStage >= 3 &&
-                    (System.Environment.GetEnvironmentVariable("AITEAMMATE_AUTO_TEST_DUO") == "1" ||
-                     System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_AUTOCLIMB") == "1" ||
-                     System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_CLIMB") == "1");
+                return _autoTestStage >= 3 && IsDualAiTestEnv();
             }
         }
         private static bool _autoTestHasEnteredRun = false;
@@ -5548,6 +5556,13 @@ namespace AiTeammate
         private static readonly Dictionary<ulong, CachedBotCombatPlan> _cachedBotCombatPlans = new Dictionary<ulong, CachedBotCombatPlan>();
         private static int _coopPlanStateVersion = 0;
         private static int _lastObservedEnemyWeakStacks = -1;
+        private static double _lastEnemyWeakPollAtSec = -10.0;
+        private static CombatState _lastEnemyWeakPollCombatRef;
+        private const double RenderedEnemyWeakPollIntervalSec = 0.1;
+        private static Type _cachedTreasureSyncType;
+        private static FieldInfo _cachedTreasureCurrentRoundField;
+        private static bool _loggedTreasureRoundReadErr = false;
+        private static readonly List<Player> _reusableLivingHumansBuf = new List<Player>(4);
 
         public static int CoopPlanStateVersion { get { return _coopPlanStateVersion; } }
 
@@ -5555,6 +5570,7 @@ namespace AiTeammate
         {
             _coopPlanStateVersion++;
             _cachedBotCombatPlans.Clear();
+            _lastEnemyWeakPollAtSec = -10.0;
         }
 
         private static int ComputeTotalEnemyWeakStacks(CombatState cs)
@@ -6557,7 +6573,7 @@ namespace AiTeammate
 
             if (cm.PlayerActionsDisabled)
             {
-                bool allHumansDead = LocalSquadManager5_209.GetLivingHumanPlayers(cs).Count == 0;
+                bool allHumansDead = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf).Count == 0;
                 if (allHumansDead)
                 {
                     try
@@ -6734,6 +6750,8 @@ namespace AiTeammate
             ResetP2EndTurnBackoff();
             EndTurnReplanGuard5_236.Reset();
             _lastObservedEnemyWeakStacks = -1;
+            _lastEnemyWeakPollAtSec = -10.0;
+            _lastEnemyWeakPollCombatRef = null;
             _playPhaseIdleSinceSec = 0.0;
             _playPhaseIdleRound = -1;
             _cachedBotCombatPlans.Clear();
@@ -6753,6 +6771,7 @@ namespace AiTeammate
             _renderBusyWaitStartedAtSec = 0.0;
             _lastRenderBusyLogAtSec = -10.0;
             ResetMobileSmoothSearchCooldown();
+            ObserverMode.InvalidateCache();
         }
 
         private static bool TickP2NativeCombat(double now)
@@ -6775,13 +6794,23 @@ namespace AiTeammate
                 HumanFirstTurnGate.Evaluate(FlowCoordinator.IsSequentialBotTurnEffective(), HeadlessClimbRuntime.IsHeadlessActive || IsAutoClimbP1Active, true, false, cs != null ? cs.RoundNumber : 0, ReloadGenerationWatchdog5_262.CombatGen, true, false);
                 return false;
             }
-            int enemyWeakStacksNow = ComputeTotalEnemyWeakStacks(cs);
-            if (_lastObservedEnemyWeakStacks >= 0 && enemyWeakStacksNow != _lastObservedEnemyWeakStacks)
+            bool shouldPollWeak = HeadlessClimbRuntime.IsHeadlessActive
+                || _lastObservedEnemyWeakStacks < 0
+                || !object.ReferenceEquals(_lastEnemyWeakPollCombatRef, cs)
+                || now < _lastEnemyWeakPollAtSec
+                || (now - _lastEnemyWeakPollAtSec) >= RenderedEnemyWeakPollIntervalSec;
+            if (shouldPollWeak)
             {
-                InvalidateBotCombatPlans("enemy-weak-changed");
+                int enemyWeakStacksNow = ComputeTotalEnemyWeakStacks(cs);
+                if (_lastObservedEnemyWeakStacks >= 0 && enemyWeakStacksNow != _lastObservedEnemyWeakStacks)
+                {
+                    InvalidateBotCombatPlans("enemy-weak-changed");
+                }
+                _lastObservedEnemyWeakStacks = enemyWeakStacksNow;
+                _lastEnemyWeakPollAtSec = now;
+                _lastEnemyWeakPollCombatRef = cs;
             }
-            _lastObservedEnemyWeakStacks = enemyWeakStacksNow;
-            List<Player> livingHumansGate = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+            List<Player> livingHumansGate = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf);
             Player p1Gate = (cs.Players != null && cs.Players.Count > 0) ? cs.Players[0] : null;
             bool p1DeadOrReady = true;
             if (livingHumansGate.Count > 0)
@@ -7040,7 +7069,7 @@ namespace AiTeammate
             }
 
             Player p1 = (cs.Players != null && cs.Players.Count >= 1) ? cs.Players[0] : null;
-            List<Player> livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+            List<Player> livingHumans = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf);
             bool p1StillActing = false;
             int p1KillRewardDmg = 0;
             bool p1HasKillReward = false;
@@ -12713,16 +12742,43 @@ namespace AiTeammate
             }
         }
 
-        /// <summary>#5.177: env flags that mark an automated local-duo (AI P2) test run.</summary>
+        private static readonly long DualAiEnvCacheTtlTicks = Math.Max(1L, (long)(System.Diagnostics.Stopwatch.Frequency * 1.0));
+        private static long _dualAiEnvCacheTicks = 0L;
+        private static volatile bool _hasDualAiEnvCache = false;
+        private static volatile bool _dualAiEnvCachedVal = false;
+        public static int DualAiEnvReadCount = 0;
+
+        public static void InvalidateDualAiTestEnvCache()
+        {
+            _hasDualAiEnvCache = false;
+            _dualAiEnvCacheTicks = 0L;
+        }
+
+        /// <summary>#5.177: env flags that mark an automated local-duo (AI P2) test run (1.0s TTL cached).</summary>
         public static bool IsDualAiTestEnv()
         {
+            long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_hasDualAiEnvCache && nowTicks >= _dualAiEnvCacheTicks && (nowTicks - _dualAiEnvCacheTicks) < DualAiEnvCacheTtlTicks)
+            {
+                return _dualAiEnvCachedVal;
+            }
+            bool val = false;
             try
             {
-                return System.Environment.GetEnvironmentVariable("AITEAMMATE_AUTO_TEST_DUO") == "1"
+                System.Threading.Interlocked.Increment(ref DualAiEnvReadCount);
+                val = System.Environment.GetEnvironmentVariable("AITEAMMATE_AUTO_TEST_DUO") == "1"
                     || System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_AUTOCLIMB") == "1"
                     || System.Environment.GetEnvironmentVariable("AITEAMMATE_DUAL_AI_CLIMB") == "1";
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Env] IsDualAiTestEnv read failed: " + ex.Message);
+                val = false;
+            }
+            _dualAiEnvCachedVal = val;
+            _dualAiEnvCacheTicks = nowTicks;
+            _hasDualAiEnvCache = true;
+            return val;
         }
 
         /// <summary>
