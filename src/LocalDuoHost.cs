@@ -5855,6 +5855,11 @@ namespace AiTeammate
             return true;
         }
 
+        public static bool CanSwapLocalContextForManualBotAction(Player bot)
+        {
+            return CanSwapLocalContextForBot(bot);
+        }
+
         private static bool TryDispatchBotActionStep(
             CombatState cs,
             Player p2,
