@@ -231,6 +231,12 @@ namespace AiTeammate
 
 		private bool _lastManualPotionVisibleUi = false;
 
+		private bool _lastManualPotionPendingUi = false;
+
+		private string _manualPotionToastText = "";
+
+		private double _manualPotionToastUntilSec = 0.0;
+
 		private bool _manualPotionMenuOpen = false;
 
 		private int _manualPotionLevel = 0;
@@ -1107,13 +1113,36 @@ namespace AiTeammate
 			if (_btnManualPotion != null)
 			{
 				bool mpAllowed = ManualBotPotionCommand5_330.CanShowManualPotionUi();
+				bool mpPending = ManualBotPotionCommand5_330.HasPendingUndoThrowSequence();
+				double nowToastSec = LocalRoomRestartSlController.NowSeconds();
+				bool toastActive = !string.IsNullOrEmpty(_manualPotionToastText) && nowToastSec < _manualPotionToastUntilSec;
+				if (!toastActive && !string.IsNullOrEmpty(_manualPotionToastText))
+				{
+					_manualPotionToastText = "";
+				}
 				_lastManualPotionVisibleUi = mpAllowed;
+				_lastManualPotionPendingUi = mpPending || toastActive;
 				_btnManualPotion.Visible = !_isCollapsed && mpAllowed;
 				if ((_isCollapsed || !mpAllowed) && _manualPotionMenuOpen)
 				{
 					CollapseManualPotionMenu(false);
 				}
-				_btnManualPotion.Text = _manualPotionMenuOpen ? "扔药水 ▾" : "扔药水 ▸";
+				if (_manualPotionMenuOpen)
+				{
+					_btnManualPotion.Text = "扔药水 ▾";
+				}
+				else if (mpPending)
+				{
+					_btnManualPotion.Text = "已撤回回合，正在投药...";
+				}
+				else if (toastActive)
+				{
+					_btnManualPotion.Text = _manualPotionToastText;
+				}
+				else
+				{
+					_btnManualPotion.Text = "扔药水 ▸";
+				}
 			}
 			if (_btnLocalRoomRestart != null)
 			{
@@ -1367,7 +1396,10 @@ namespace AiTeammate
 				{
 					ManualBotSlotInfo info = bots[i];
 					if (info == null) continue;
-					Button btn = CreateManualPotionMenuButton(info.ButtonText, info.Disabled, null);
+					Color? slotColor = (!info.Disabled && info.IsEndedTurn && info.CanUnEndTurn)
+						? (Color?)new Color(1f, 0.90f, 0.65f, 0.98f)
+						: null;
+					Button btn = CreateManualPotionMenuButton(info.ButtonText, info.Disabled, slotColor);
 					if (!info.Disabled)
 					{
 						ulong capturedBotNetId = info.BotNetId;
@@ -1484,15 +1516,26 @@ namespace AiTeammate
 			try
 			{
 				string failReason;
+				bool startedUndoSequence;
 				bool ok = ManualBotPotionCommand5_330.TryExecuteManualBotPotion(
 					botNetId,
 					slotIndex,
 					targetPlayerNetId,
 					targetEnemyCombatId,
-					out failReason);
+					out failReason,
+					out startedUndoSequence);
 				if (ok)
 				{
+					if (startedUndoSequence)
+					{
+						_manualPotionToastText = "已撤回回合，正在投药...";
+						_manualPotionToastUntilSec = LocalRoomRestartSlController.NowSeconds() + 2.5;
+					}
 					CollapseManualPotionMenu(true);
+					if (startedUndoSequence)
+					{
+						UpdateButtons();
+					}
 				}
 				else
 				{
@@ -2446,6 +2489,8 @@ namespace AiTeammate
 			bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
 			bool treasureRescueNow = LocalDuoHost.CanShowTreasureRescueUi();
 			bool manualPotionVisibleNow = ManualBotPotionCommand5_330.CanShowManualPotionUi();
+			bool manualPotionPendingNow = ManualBotPotionCommand5_330.HasPendingUndoThrowSequence()
+				|| (!string.IsNullOrEmpty(_instance._manualPotionToastText) && slNowSec < _instance._manualPotionToastUntilSec);
 			bool manualMenuContextChanged = false;
 			if (_instance._manualPotionMenuOpen)
 			{
@@ -2468,6 +2513,7 @@ namespace AiTeammate
 				|| slVisibleNow != _instance._lastLocalSlVisibleUi
 				|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi
 				|| manualPotionVisibleNow != _instance._lastManualPotionVisibleUi
+				|| manualPotionPendingNow != _instance._lastManualPotionPendingUi
 				|| manualMenuContextChanged)
 			{
 				_instance._lastWaitingForP1Ui = waitingNow;
@@ -2476,6 +2522,7 @@ namespace AiTeammate
 				_instance._lastLocalSlVisibleUi = slVisibleNow;
 				_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
 				_instance._lastManualPotionVisibleUi = manualPotionVisibleNow;
+				_instance._lastManualPotionPendingUi = manualPotionPendingNow;
 				UpdateButtons();
 			}
 		}

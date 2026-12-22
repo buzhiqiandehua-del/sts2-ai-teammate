@@ -27,6 +27,23 @@ namespace AiTeammate
         DirectNoTarget = 5
     }
 
+    public enum ManualPotionUndoPhase
+    {
+        Idle = 0,
+        WaitUndoEndTurn = 1,
+        WaitPotionResolved = 2,
+        ReEndTurn = 3
+    }
+
+    public enum ManualPotionSequenceStepAction
+    {
+        None = 0,
+        EnqueuePotion = 1,
+        EnqueueReEndTurn = 2,
+        AbortAndClear = 3,
+        CompleteAndClear = 4
+    }
+
     public sealed class ManualBotSlotInfo
     {
         public int DisplayNumber;
@@ -35,6 +52,7 @@ namespace AiTeammate
         public int PotionCount;
         public bool IsAlive;
         public bool IsEndedTurn;
+        public bool CanUnEndTurn;
         public bool Disabled;
         public string ButtonText;
     }
@@ -66,9 +84,25 @@ namespace AiTeammate
     public static class ManualBotPotionCommand5_330
     {
         public const long DebounceMinMs = 350L;
+        public const long UndoSequenceTimeoutMs = 3000L;
+
+        private sealed class PendingUndoThrowState
+        {
+            public ManualPotionUndoPhase Phase;
+            public ulong BotNetId;
+            public int SlotIndex;
+            public PotionModel PotionRef;
+            public ulong? TargetPlayerNetId;
+            public uint? TargetEnemyCombatId;
+            public int CombatGen;
+            public int RoundNumber;
+            public object RoomRef;
+            public long PhaseStartedAtUtcMs;
+        }
 
         private static readonly object _execLock = new object();
         private static long _lastExecuteAtUtcMs = 0L;
+        private static PendingUndoThrowState _pendingUndoThrow = null;
 
         // ================================================================
         // Pure offline-testable classifiers (zero live Godot dependencies)
@@ -270,6 +304,239 @@ namespace AiTeammate
             return false;
         }
 
+        /// <summary>
+        /// Pure predicate determining whether an already-ended bot in combat can trigger
+        /// the 3-step auto undo-end-turn -> throw-potion -> re-end-turn sequence.
+        /// </summary>
+        public static bool CanUndoAndThrowPotionPure(
+            bool inCombat,
+            bool isPlayPhase,
+            bool isOverOrEnding,
+            bool endingTurnPhaseOne,
+            bool endingTurnPhaseTwo,
+            bool isEnemyTurnStarted,
+            bool isPlayerSide,
+            bool isTerminalCombatFinalized,
+            bool queueIsEmpty,
+            bool isPlayerReadyToEndTurn,
+            bool canUnEndTurn)
+        {
+            if (!inCombat) return false;
+            if (!isPlayPhase) return false;
+            if (isOverOrEnding || isTerminalCombatFinalized) return false;
+            if (endingTurnPhaseOne || endingTurnPhaseTwo || isEnemyTurnStarted) return false;
+            if (!isPlayerSide) return false;
+            if (!queueIsEmpty) return false;
+            if (!isPlayerReadyToEndTurn) return false;
+            return canUnEndTurn;
+        }
+
+        /// <summary>
+        /// Pure Level-1 bot slot status formatter aligning UI button state with CanUnEndTurn.
+        /// </summary>
+        public static void FormatBotSlotStatusPure(
+            bool inCombat,
+            bool isAlive,
+            int potionCount,
+            bool isEndedTurn,
+            bool canUnEndTurn,
+            bool isBusyWithManualPotion,
+            out bool disabled,
+            out string suffix)
+        {
+            if (!isAlive)
+            {
+                disabled = true;
+                suffix = "(已阵亡)";
+                return;
+            }
+            if (isBusyWithManualPotion)
+            {
+                disabled = true;
+                suffix = "(投药中...)";
+                return;
+            }
+            if (potionCount <= 0)
+            {
+                disabled = true;
+                suffix = "(无药)";
+                return;
+            }
+            if (inCombat && isEndedTurn)
+            {
+                if (canUnEndTurn)
+                {
+                    disabled = false;
+                    suffix = string.Format("({0}药·已结束)", potionCount);
+                }
+                else
+                {
+                    disabled = true;
+                    suffix = "(无法撤回)";
+                }
+                return;
+            }
+            disabled = false;
+            suffix = string.Format("({0}药)", potionCount);
+        }
+
+        /// <summary>
+        /// Pure 3-step state machine transition evaluator (WaitUndoEndTurn -> WaitPotionResolved -> ReEndTurn).
+        /// </summary>
+        public static ManualPotionSequenceStepAction EvaluateUndoThrowSequenceStepPure(
+            ManualPotionUndoPhase phase,
+            bool elapsedTimedOut,
+            bool contextMismatch,
+            bool queueIsEmpty,
+            bool potionConsumed,
+            bool isOverOrEnding,
+            bool isTerminalCombatFinalized,
+            bool hasLivingEnemies,
+            bool isPlayPhase,
+            bool isPlayerSide,
+            bool endingTurnPhaseOneOrTwo,
+            bool isEnemyTurnStarted,
+            bool botIsAlive,
+            bool botIsReadyToEndTurn,
+            out ManualPotionUndoPhase nextPhase,
+            out string reason)
+        {
+            nextPhase = phase;
+            reason = "";
+
+            if (phase == ManualPotionUndoPhase.Idle)
+            {
+                nextPhase = ManualPotionUndoPhase.Idle;
+                reason = "idle";
+                return ManualPotionSequenceStepAction.None;
+            }
+            if (elapsedTimedOut)
+            {
+                nextPhase = ManualPotionUndoPhase.Idle;
+                reason = "timeout";
+                return ManualPotionSequenceStepAction.AbortAndClear;
+            }
+            if (contextMismatch)
+            {
+                nextPhase = ManualPotionUndoPhase.Idle;
+                reason = "context-changed";
+                return ManualPotionSequenceStepAction.AbortAndClear;
+            }
+
+            if (phase == ManualPotionUndoPhase.WaitUndoEndTurn)
+            {
+                if (isOverOrEnding || isTerminalCombatFinalized || !botIsAlive || !isPlayerSide || endingTurnPhaseOneOrTwo || isEnemyTurnStarted)
+                {
+                    nextPhase = ManualPotionUndoPhase.Idle;
+                    reason = "combat-state-invalid-during-undo";
+                    return ManualPotionSequenceStepAction.AbortAndClear;
+                }
+                if (!queueIsEmpty || !isPlayPhase || botIsReadyToEndTurn)
+                {
+                    nextPhase = ManualPotionUndoPhase.WaitUndoEndTurn;
+                    reason = "waiting-undo-complete";
+                    return ManualPotionSequenceStepAction.None;
+                }
+                nextPhase = ManualPotionUndoPhase.WaitPotionResolved;
+                reason = "undo-complete-enqueue-potion";
+                return ManualPotionSequenceStepAction.EnqueuePotion;
+            }
+
+            if (phase == ManualPotionUndoPhase.WaitPotionResolved)
+            {
+                if (isOverOrEnding || isTerminalCombatFinalized || !hasLivingEnemies)
+                {
+                    nextPhase = ManualPotionUndoPhase.Idle;
+                    reason = "combat-ended-skip-reendturn";
+                    return ManualPotionSequenceStepAction.CompleteAndClear;
+                }
+                if (!potionConsumed || !queueIsEmpty)
+                {
+                    nextPhase = ManualPotionUndoPhase.WaitPotionResolved;
+                    reason = "waiting-potion-resolved";
+                    return ManualPotionSequenceStepAction.None;
+                }
+                if (!botIsAlive || !isPlayPhase || !isPlayerSide || endingTurnPhaseOneOrTwo || isEnemyTurnStarted || botIsReadyToEndTurn)
+                {
+                    nextPhase = ManualPotionUndoPhase.Idle;
+                    reason = "skip-reendturn-state-changed";
+                    return ManualPotionSequenceStepAction.CompleteAndClear;
+                }
+                nextPhase = ManualPotionUndoPhase.ReEndTurn;
+                reason = "potion-resolved-enqueue-reendturn";
+                return ManualPotionSequenceStepAction.EnqueueReEndTurn;
+            }
+
+            if (phase == ManualPotionUndoPhase.ReEndTurn)
+            {
+                if (botIsReadyToEndTurn || isOverOrEnding || isTerminalCombatFinalized || !hasLivingEnemies || !botIsAlive || !isPlayPhase || !isPlayerSide || endingTurnPhaseOneOrTwo || isEnemyTurnStarted)
+                {
+                    nextPhase = ManualPotionUndoPhase.Idle;
+                    reason = "reendturn-confirmed";
+                    return ManualPotionSequenceStepAction.CompleteAndClear;
+                }
+                nextPhase = ManualPotionUndoPhase.ReEndTurn;
+                reason = "waiting-reendturn-confirm";
+                return ManualPotionSequenceStepAction.None;
+            }
+
+            nextPhase = ManualPotionUndoPhase.Idle;
+            reason = "unknown-phase";
+            return ManualPotionSequenceStepAction.AbortAndClear;
+        }
+
+        // ================================================================
+        // Pending 3-step sequence suspension queries & lifecycle
+        // ================================================================
+
+        public static bool HasPendingUndoThrowSequence()
+        {
+            lock (_execLock)
+            {
+                return _pendingUndoThrow != null && _pendingUndoThrow.Phase != ManualPotionUndoPhase.Idle;
+            }
+        }
+
+        public static bool IsBotBusyWithManualPotion(ulong botNetId)
+        {
+            if (botNetId == 0UL) return false;
+            lock (_execLock)
+            {
+                return _pendingUndoThrow != null
+                    && _pendingUndoThrow.Phase != ManualPotionUndoPhase.Idle
+                    && _pendingUndoThrow.BotNetId == botNetId;
+            }
+        }
+
+        public static void ClearPendingUndoThrowSequence(string reason)
+        {
+            ulong clearedBot = 0UL;
+            ManualPotionUndoPhase prevPhase = ManualPotionUndoPhase.Idle;
+            lock (_execLock)
+            {
+                if (_pendingUndoThrow != null)
+                {
+                    clearedBot = _pendingUndoThrow.BotNetId;
+                    prevPhase = _pendingUndoThrow.Phase;
+                    _pendingUndoThrow = null;
+                }
+            }
+            if (clearedBot != 0UL)
+            {
+                try
+                {
+                    LocalDuoHost.ClearHybridUndoEndTurnKeyForBot(clearedBot);
+                }
+                catch (Exception exClear)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] ClearHybridUndoEndTurnKeyForBot error: " + exClear.Message);
+                }
+                BattleTraceRecorder.SafePrint(string.Format(
+                    "[AiTeammate][ManualPotion] undo-throw-seq cleared bot=P{0} prevPhase={1} reason={2}",
+                    clearedBot, prevPhase, reason ?? "unknown"));
+            }
+        }
+
         // ================================================================
         // Lightweight visibility & context-change queries (zero potion scan)
         // ================================================================
@@ -378,37 +645,29 @@ namespace AiTeammate
                     displayNum++;
                     bool isAlive = p.Creature != null && p.Creature.IsAlive && p.Creature.CurrentHp > 0;
                     bool isEndedTurn = false;
+                    bool canUnEndTurn = false;
                     if (inCombat && isAlive)
                     {
                         try
                         {
                             isEndedTurn = cm.IsPlayerReadyToEndTurn(p);
+                            if (isEndedTurn)
+                            {
+                                canUnEndTurn = cm.CanUnEndTurn(p);
+                            }
                         }
                         catch (Exception exReady)
                         {
-                            BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] IsPlayerReadyToEndTurn error: " + exReady.Message);
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] IsPlayerReadyToEndTurn/CanUnEndTurn error: " + exReady.Message);
+                            canUnEndTurn = false;
                         }
                     }
                     int potCount = CountActivePotions(p);
                     string charName = GetShortCharacterLabel(p);
-                    bool disabled = !isAlive || (inCombat && isEndedTurn) || potCount <= 0;
+                    bool isBusy = IsBotBusyWithManualPotion(p.NetId);
+                    bool disabled;
                     string suffix;
-                    if (!isAlive)
-                    {
-                        suffix = "(已阵亡)";
-                    }
-                    else if (inCombat && isEndedTurn)
-                    {
-                        suffix = "(已结束)";
-                    }
-                    else if (potCount <= 0)
-                    {
-                        suffix = "(无药)";
-                    }
-                    else
-                    {
-                        suffix = string.Format("({0}药)", potCount);
-                    }
+                    FormatBotSlotStatusPure(inCombat, isAlive, potCount, isEndedTurn, canUnEndTurn, isBusy, out disabled, out suffix);
                     ManualBotSlotInfo info = new ManualBotSlotInfo();
                     info.DisplayNumber = displayNum;
                     info.BotNetId = p.NetId;
@@ -416,6 +675,7 @@ namespace AiTeammate
                     info.PotionCount = potCount;
                     info.IsAlive = isAlive;
                     info.IsEndedTurn = isEndedTurn;
+                    info.CanUnEndTurn = canUnEndTurn;
                     info.Disabled = disabled;
                     info.ButtonText = string.Format("{0}号 · {1} {2}", displayNum, charName, suffix);
                     result.Add(info);
@@ -702,7 +962,26 @@ namespace AiTeammate
             uint? targetEnemyCombatId,
             out string failReason)
         {
+            bool startedUndoSequence;
+            return TryExecuteManualBotPotion(
+                botNetId,
+                slotIndex,
+                targetPlayerNetId,
+                targetEnemyCombatId,
+                out failReason,
+                out startedUndoSequence);
+        }
+
+        public static bool TryExecuteManualBotPotion(
+            ulong botNetId,
+            int slotIndex,
+            ulong? targetPlayerNetId,
+            uint? targetEnemyCombatId,
+            out string failReason,
+            out bool startedUndoSequence)
+        {
             failReason = null;
+            startedUndoSequence = false;
             try
             {
                 // 1. Strict zero-intrusion guards
@@ -722,10 +1001,15 @@ namespace AiTeammate
                     return false;
                 }
 
-                // 3. Global anti-double-click debounce (>= 350ms) + queue/review checks
+                // 3. Global anti-double-click debounce (>= 350ms) + active sequence check + queue/review checks
                 long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
                 lock (_execLock)
                 {
+                    if (_pendingUndoThrow != null && _pendingUndoThrow.Phase != ManualPotionUndoPhase.Idle)
+                    {
+                        failReason = "正在撤回并投药中";
+                        return false;
+                    }
                     if (IsDebounceBlockedPure(_lastExecuteAtUtcMs, nowMs, DebounceMinMs))
                     {
                         failReason = "操作过快";
@@ -779,6 +1063,7 @@ namespace AiTeammate
                 CombatManager cm = CombatManager.Instance;
                 bool inCombat = ComputeWasEnqueuedInCombatPure(cm != null && cm.IsInProgress);
                 CombatState cs = null;
+                bool needsUndoEndTurnSequence = false;
                 if (inCombat)
                 {
                     if (cm.IsOverOrEnding)
@@ -797,11 +1082,6 @@ namespace AiTeammate
                         failReason = "回合正在结束";
                         return false;
                     }
-                    if (cm.IsPlayerReadyToEndTurn(bot))
-                    {
-                        failReason = "该AI已结束回合";
-                        return false;
-                    }
                     if (aqs.CombatState != ActionSynchronizerCombatState.PlayPhase)
                     {
                         failReason = "非出牌阶段";
@@ -811,6 +1091,42 @@ namespace AiTeammate
                     {
                         failReason = "战斗已终结";
                         return false;
+                    }
+                    bool botReadyToEnd = false;
+                    bool botCanUnEnd = false;
+                    try
+                    {
+                        botReadyToEnd = cm.IsPlayerReadyToEndTurn(bot);
+                        if (botReadyToEnd)
+                        {
+                            botCanUnEnd = cm.CanUnEndTurn(bot);
+                        }
+                    }
+                    catch (Exception exReadyCheck)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] IsPlayerReadyToEndTurn/CanUnEndTurn check error: " + exReadyCheck.Message);
+                        failReason = "回合状态检查失败";
+                        return false;
+                    }
+                    if (botReadyToEnd)
+                    {
+                        if (!CanUndoAndThrowPotionPure(
+                            true,
+                            aqs.CombatState == ActionSynchronizerCombatState.PlayPhase,
+                            cm.IsOverOrEnding,
+                            cm.EndingPlayerTurnPhaseOne,
+                            cm.EndingPlayerTurnPhaseTwo,
+                            cm.IsEnemyTurnStarted,
+                            cs.CurrentSide == CombatSide.Player,
+                            TurnCoordinator.IsTerminalCombatFinalized,
+                            aqsSet.IsEmpty,
+                            botReadyToEnd,
+                            botCanUnEnd))
+                        {
+                            failReason = "该AI已结束且无法撤回";
+                            return false;
+                        }
+                        needsUndoEndTurnSequence = true;
                     }
                     string gateReason;
                     if (!TurnCoordinator.ShouldAllowCombatActionEnqueueNow(out gateReason))
@@ -991,10 +1307,57 @@ namespace AiTeammate
                     return false;
                 }
 
-                // 6. Construct UsePotionAction with real-time inCombat flag (NEVER hardcoded true)
+                // 6. Ended-turn combat path: start 3-step auto UndoEndTurn -> UsePotion -> ReEndTurn sequence
+                if (needsUndoEndTurnSequence)
+                {
+                    int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+                    int undoTurnNumber = LocalDuoHost.ResolvePlayerTurnNumber(bot, cs);
+                    bool undoEnqueued = EnqueueUndoEndTurnForBotSafe(bot, combatGen, cs.RoundNumber, undoTurnNumber, aqs);
+                    if (!undoEnqueued)
+                    {
+                        failReason = "撤回结束回合入队失败";
+                        return false;
+                    }
+
+                    TurnCoordinator.ClearPerBotEndTurnStateForBot(bot.NetId, "manual-bot-potion-undo");
+                    TurnCoordinator.InvalidateHybridEndTurnKey(TurnCoordinator.CombatGeneration, cs.RoundNumber, bot.NetId);
+                    LocalDuoHost.InvalidateBotCombatPlans("manual-bot-potion-undo");
+
+                    PendingUndoThrowState seq = new PendingUndoThrowState();
+                    seq.Phase = ManualPotionUndoPhase.WaitUndoEndTurn;
+                    seq.BotNetId = bot.NetId;
+                    seq.SlotIndex = slotIndex;
+                    seq.PotionRef = potion;
+                    seq.TargetPlayerNetId = targetPlayerNetId;
+                    seq.TargetEnemyCombatId = targetEnemyCombatId;
+                    seq.CombatGen = combatGen;
+                    seq.RoundNumber = cs.RoundNumber;
+                    seq.RoomRef = (rs != null) ? rs.CurrentRoom : null;
+                    seq.PhaseStartedAtUtcMs = nowMs;
+
+                    lock (_execLock)
+                    {
+                        _pendingUndoThrow = seq;
+                        _lastExecuteAtUtcMs = nowMs;
+                    }
+
+                    startedUndoSequence = true;
+                    string seqPotId = (potion.Id != null && !string.IsNullOrEmpty(potion.Id.Entry)) ? potion.Id.Entry : potion.GetType().Name;
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][ManualPotion] undo-throw-seq step1=UndoEndTurn bot=P{0} slot={1} potion={2} turn={3} mode={4}",
+                        bot.NetId,
+                        slotIndex,
+                        seqPotId,
+                        undoTurnNumber,
+                        HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(bot) ? "hybrid" : "local"));
+                    return true;
+                }
+
+                // 7. Direct path (not ended turn in combat, or out-of-combat AnyTime):
+                // Construct UsePotionAction with real-time inCombat flag (NEVER hardcoded true)
                 UsePotionAction action = new UsePotionAction(potion, resolvedTarget, inCombat);
 
-                // 7. Dual-mode safe enqueue:
+                // Dual-mode safe enqueue:
                 // - Hybrid multiplayer (!CanSwapLocalContextForManualBotAction): NEVER touch LocalContext.NetId;
                 //   RequestEnqueue routes through ActionQueueOwnerPatch -> HybridVirtualPeerPump.
                 // - LocalDuoHost (CanSwapLocalContextForManualBotAction): safely swap & restore LocalContext.NetId.
@@ -1045,6 +1408,471 @@ namespace AiTeammate
                 failReason = "执行异常";
                 return false;
             }
+        }
+
+        // ================================================================
+        // 3-step state machine driver (invoked safely from LocalDuoHost Tick)
+        // ================================================================
+
+        public static void TickPendingUndoThrowSequence()
+        {
+            PendingUndoThrowState seq;
+            lock (_execLock)
+            {
+                seq = _pendingUndoThrow;
+            }
+            if (seq == null || seq.Phase == ManualPotionUndoPhase.Idle) return;
+
+            try
+            {
+                if (HeadlessClimbRuntime.IsHeadlessActive
+                    || ObserverMode.IsObserverOnlyActive()
+                    || ObserverMode.IsVanillaSingleplayerSilent()
+                    || !HybridRoomRoster.HasAnyManagedAiBot()
+                    || !HybridRoomRoster.IsHostManagedBot(seq.BotNetId))
+                {
+                    ClearPendingUndoThrowSequence("mode-or-roster-changed");
+                    return;
+                }
+
+                long nowMs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                bool elapsedTimedOut = (nowMs - seq.PhaseStartedAtUtcMs) >= UndoSequenceTimeoutMs;
+
+                RunManager rm = RunManager.Instance;
+                RunState rs = (rm != null) ? rm.DebugOnlyGetState() : null;
+                CombatManager cm = CombatManager.Instance;
+                bool inCombat = (cm != null && cm.IsInProgress);
+                CombatState cs = inCombat ? cm.DebugOnlyGetState() : null;
+                ActionQueueSynchronizer aqs = (rm != null) ? rm.ActionQueueSynchronizer : null;
+                ActionQueueSet aqsSet = (rm != null) ? rm.ActionQueueSet : null;
+
+                bool contextMismatch = (rm == null || !rm.IsInProgress || rm.IsGameOver || rm.IsChangingRooms
+                    || rs == null || !inCombat || cs == null || aqs == null || aqsSet == null
+                    || ReloadGenerationWatchdog5_262.CombatGen != seq.CombatGen
+                    || cs.RoundNumber != seq.RoundNumber
+                    || !object.ReferenceEquals(rs.CurrentRoom, seq.RoomRef));
+
+                Player bot = (!contextMismatch) ? FindPlayerByNetId(rs, seq.BotNetId) : null;
+                if (bot == null)
+                {
+                    contextMismatch = true;
+                }
+
+                bool queueIsEmpty = (!contextMismatch) && aqsSet.IsEmpty;
+                bool isOverOrEnding = (!contextMismatch) && cm.IsOverOrEnding;
+                bool isTerminalFinalized = TurnCoordinator.IsTerminalCombatFinalized;
+                bool hasLivingEnemies = (!contextMismatch) && HasAnyLivingEnemy(cs);
+                bool isPlayPhase = (!contextMismatch) && (aqs.CombatState == ActionSynchronizerCombatState.PlayPhase);
+                bool isPlayerSide = (!contextMismatch) && (cs.CurrentSide == CombatSide.Player);
+                bool endingTurnPhaseOneOrTwo = (!contextMismatch) && (cm.EndingPlayerTurnPhaseOne || cm.EndingPlayerTurnPhaseTwo);
+                bool isEnemyTurnStarted = (!contextMismatch) && cm.IsEnemyTurnStarted;
+                bool botIsAlive = (!contextMismatch) && bot.Creature != null && bot.Creature.IsAlive && bot.Creature.CurrentHp > 0;
+                bool botIsReadyToEndTurn = false;
+                if (!contextMismatch && botIsAlive)
+                {
+                    try
+                    {
+                        botIsReadyToEndTurn = cm.IsPlayerReadyToEndTurn(bot);
+                    }
+                    catch (Exception exReady)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] Tick IsPlayerReadyToEndTurn error: " + exReady.Message);
+                        ClearPendingUndoThrowSequence("ready-probe-exception");
+                        return;
+                    }
+                }
+
+                bool potionConsumed = false;
+                if (!contextMismatch && seq.Phase == ManualPotionUndoPhase.WaitPotionResolved)
+                {
+                    PotionModel pRef = seq.PotionRef;
+                    if (pRef == null || pRef.HasBeenRemovedFromState)
+                    {
+                        potionConsumed = true;
+                    }
+                    else
+                    {
+                        int curIdx = bot.GetPotionSlotIndex(pRef);
+                        if (curIdx < 0)
+                        {
+                            potionConsumed = true;
+                        }
+                    }
+                }
+
+                ManualPotionUndoPhase nextPhase;
+                string stepReason;
+                ManualPotionSequenceStepAction stepAction = EvaluateUndoThrowSequenceStepPure(
+                    seq.Phase,
+                    elapsedTimedOut,
+                    contextMismatch,
+                    queueIsEmpty,
+                    potionConsumed,
+                    isOverOrEnding,
+                    isTerminalFinalized,
+                    hasLivingEnemies,
+                    isPlayPhase,
+                    isPlayerSide,
+                    endingTurnPhaseOneOrTwo,
+                    isEnemyTurnStarted,
+                    botIsAlive,
+                    botIsReadyToEndTurn,
+                    out nextPhase,
+                    out stepReason);
+
+                if (stepAction == ManualPotionSequenceStepAction.None)
+                {
+                    return;
+                }
+                if (stepAction == ManualPotionSequenceStepAction.AbortAndClear)
+                {
+                    BattleTraceRecorder.SafePrintErr(string.Format(
+                        "[AiTeammate][ManualPotion] undo-throw-seq aborted bot=P{0} phase={1} reason={2}",
+                        seq.BotNetId, seq.Phase, stepReason));
+                    ClearPendingUndoThrowSequence(stepReason);
+                    return;
+                }
+                if (stepAction == ManualPotionSequenceStepAction.CompleteAndClear)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][ManualPotion] undo-throw-seq completed bot=P{0} phase={1} reason={2}",
+                        seq.BotNetId, seq.Phase, stepReason));
+                    ClearPendingUndoThrowSequence(stepReason);
+                    return;
+                }
+
+                if (stepAction == ManualPotionSequenceStepAction.EnqueuePotion)
+                {
+                    LocalDuoHost.ClearHybridUndoEndTurnKeyForBot(bot.NetId);
+                    PotionModel livePotion;
+                    Creature resolvedTarget;
+                    string revalFail;
+                    if (!TryRevalidatePotionAndTargetForStep2(
+                        rm, rs, cm, cs, bot, seq.SlotIndex, seq.PotionRef,
+                        seq.TargetPlayerNetId, seq.TargetEnemyCombatId,
+                        out livePotion, out resolvedTarget, out revalFail))
+                    {
+                        BattleTraceRecorder.SafePrintErr(string.Format(
+                            "[AiTeammate][ManualPotion] undo-throw-seq step2 revalidation failed bot=P{0} reason={1}",
+                            bot.NetId, revalFail ?? "unknown"));
+                        ClearPendingUndoThrowSequence("step2-revalidation-failed:" + (revalFail ?? "unknown"));
+                        return;
+                    }
+
+                    bool inCombatNow = ComputeWasEnqueuedInCombatPure(cm.IsInProgress);
+                    UsePotionAction potAction = new UsePotionAction(livePotion, resolvedTarget, inCombatNow);
+                    bool allowCtxSwap = LocalDuoHost.CanSwapLocalContextForManualBotAction(bot);
+                    ulong? prevNetId = allowCtxSwap ? LocalContext.NetId : (ulong?)null;
+                    bool swappedCtx = false;
+                    try
+                    {
+                        if (allowCtxSwap)
+                        {
+                            LocalContext.NetId = bot.NetId;
+                            swappedCtx = true;
+                        }
+                        aqs.RequestEnqueue(potAction);
+                    }
+                    finally
+                    {
+                        if (swappedCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                        {
+                            LocalContext.NetId = prevNetId;
+                        }
+                    }
+
+                    LocalDuoHost.InvalidateBotCombatPlans("manual-bot-potion");
+                    AiTeammateUiToggleOverlay.MarkSearchTreeDirty();
+
+                    lock (_execLock)
+                    {
+                        if (object.ReferenceEquals(_pendingUndoThrow, seq))
+                        {
+                            seq.PotionRef = livePotion;
+                            seq.Phase = nextPhase;
+                            seq.PhaseStartedAtUtcMs = nowMs;
+                        }
+                    }
+                    string potId = (livePotion.Id != null && !string.IsNullOrEmpty(livePotion.Id.Entry)) ? livePotion.Id.Entry : livePotion.GetType().Name;
+                    string targetDesc = resolvedTarget != null ? (resolvedTarget.Name ?? "creature") : "none";
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][ManualPotion] undo-throw-seq step2=UsePotion bot=P{0} slot={1} potion={2} target={3} inCombat={4} mode={5}",
+                        bot.NetId, seq.SlotIndex, potId, targetDesc, inCombatNow, allowCtxSwap ? "local" : "hybrid"));
+                    return;
+                }
+
+                if (stepAction == ManualPotionSequenceStepAction.EnqueueReEndTurn)
+                {
+                    int endTurnNumber = LocalDuoHost.ResolvePlayerTurnNumber(bot, cs);
+                    string dedupReason;
+                    TurnCoordinator.TryRegisterP2EndTurnForRound(bot.NetId, cs.RoundNumber, "manual-bot-potion-reend", out dedupReason);
+
+                    bool allowEndCtxSwap = LocalDuoHost.CanSwapLocalContextForManualBotAction(bot);
+                    ulong? prevEndNetId = allowEndCtxSwap ? LocalContext.NetId : (ulong?)null;
+                    bool swappedEndCtx = false;
+                    try
+                    {
+                        if (allowEndCtxSwap)
+                        {
+                            LocalContext.NetId = bot.NetId;
+                            swappedEndCtx = true;
+                        }
+                        EndPlayerTurnAction endAct = new EndPlayerTurnAction(bot, endTurnNumber);
+                        aqs.RequestEnqueue(endAct);
+                    }
+                    finally
+                    {
+                        if (swappedEndCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                        {
+                            LocalContext.NetId = prevEndNetId;
+                        }
+                    }
+
+                    LocalDuoHost.InvalidateBotCombatPlans("manual-bot-potion-reend");
+                    TurnCoordinator.RefreshP1EndTurnButtonState("manual-bot-potion-reend");
+
+                    lock (_execLock)
+                    {
+                        if (object.ReferenceEquals(_pendingUndoThrow, seq))
+                        {
+                            seq.Phase = nextPhase;
+                            seq.PhaseStartedAtUtcMs = nowMs;
+                        }
+                    }
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][ManualPotion] undo-throw-seq step3=ReEndTurn bot=P{0} turn={1} mode={2}",
+                        bot.NetId, endTurnNumber, allowEndCtxSwap ? "local" : "hybrid"));
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] TickPendingUndoThrowSequence error: " + ex.Message);
+                ClearPendingUndoThrowSequence("tick-exception");
+            }
+        }
+
+        private static bool EnqueueUndoEndTurnForBotSafe(
+            Player bot,
+            int combatGen,
+            int roundNumber,
+            int undoTurnNumber,
+            ActionQueueSynchronizer aqs)
+        {
+            if (bot == null || aqs == null) return false;
+            if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(bot))
+            {
+                if (!LocalDuoHost.TryReserveHybridUndoEndTurnKey(combatGen, roundNumber, bot.NetId))
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][ManualPotion] hybrid undo deduped bot=P{0} gen={1} round={2}",
+                        bot.NetId, combatGen, roundNumber));
+                    return false;
+                }
+                UndoEndPlayerTurnAction hybridUndoAct = new UndoEndPlayerTurnAction(bot, undoTurnNumber);
+                if (!HybridVirtualPeerPump.EnqueueBotActionToHost(bot.NetId, hybridUndoAct, "ManualBotPotionUndoEndTurn"))
+                {
+                    LocalDuoHost.ClearHybridUndoEndTurnKeyForBot(bot.NetId);
+                    return false;
+                }
+                return true;
+            }
+
+            bool allowUndoCtxSwap = LocalDuoHost.CanSwapLocalContextForManualBotAction(bot);
+            ulong? prevNetId = allowUndoCtxSwap ? LocalContext.NetId : (ulong?)null;
+            bool swappedUndoCtx = false;
+            try
+            {
+                if (allowUndoCtxSwap)
+                {
+                    LocalContext.NetId = bot.NetId;
+                    swappedUndoCtx = true;
+                }
+                UndoEndPlayerTurnAction localUndoAct = new UndoEndPlayerTurnAction(bot, undoTurnNumber);
+                aqs.RequestEnqueue(localUndoAct);
+                return true;
+            }
+            finally
+            {
+                if (swappedUndoCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                {
+                    LocalContext.NetId = prevNetId;
+                }
+            }
+        }
+
+        private static bool TryRevalidatePotionAndTargetForStep2(
+            RunManager rm,
+            RunState rs,
+            CombatManager cm,
+            CombatState cs,
+            Player bot,
+            int slotIndex,
+            PotionModel expectedPotion,
+            ulong? targetPlayerNetId,
+            uint? targetEnemyCombatId,
+            out PotionModel livePotion,
+            out Creature resolvedTarget,
+            out string failReason)
+        {
+            livePotion = null;
+            resolvedTarget = null;
+            failReason = null;
+
+            if (rm == null || rs == null || cm == null || cs == null || bot == null)
+            {
+                failReason = "state-null";
+                return false;
+            }
+            if (rm.IsPotionUseLocked || !bot.CanUseOrRemovePotions)
+            {
+                failReason = "potion-locked";
+                return false;
+            }
+            if (bot.PotionSlots == null || slotIndex < 0 || slotIndex >= bot.PotionSlots.Count)
+            {
+                failReason = "slot-invalid";
+                return false;
+            }
+            PotionModel pot = bot.PotionSlots[slotIndex];
+            if (pot == null || (expectedPotion != null && !object.ReferenceEquals(pot, expectedPotion)))
+            {
+                failReason = "potion-changed-or-missing";
+                return false;
+            }
+            if (!object.ReferenceEquals(pot.Owner, bot) || bot.GetPotionSlotIndex(pot) < 0)
+            {
+                failReason = "potion-owner-invalid";
+                return false;
+            }
+            if (pot.HasBeenRemovedFromState || pot.IsQueued)
+            {
+                failReason = "potion-removed-or-queued";
+                return false;
+            }
+            bool passesCustom = false;
+            try
+            {
+                passesCustom = pot.PassesCustomUsabilityCheck;
+            }
+            catch (Exception exCustom)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] Step2 PassesCustomUsabilityCheck threw: " + exCustom.Message);
+                failReason = "custom-check-exception";
+                return false;
+            }
+            string modeDisabledReason;
+            ManualPotionTargetUiMode uiMode = ClassifyManualPotionUiModePure(
+                (int)pot.TargetType,
+                (int)pot.Usage,
+                true,
+                passesCustom,
+                pot.IsQueued,
+                pot.HasBeenRemovedFromState,
+                bot.CanUseOrRemovePotions,
+                rm.IsPotionUseLocked,
+                out modeDisabledReason);
+            if (uiMode == ManualPotionTargetUiMode.Disabled)
+            {
+                failReason = string.IsNullOrEmpty(modeDisabledReason) ? "potion-disabled" : modeDisabledReason;
+                return false;
+            }
+
+            if (uiMode == ManualPotionTargetUiMode.DirectNoTarget)
+            {
+                if (targetPlayerNetId.HasValue || targetEnemyCombatId.HasValue)
+                {
+                    failReason = "unexpected-target-for-notarget";
+                    return false;
+                }
+                resolvedTarget = null;
+            }
+            else if (uiMode == ManualPotionTargetUiMode.SelfOnly)
+            {
+                resolvedTarget = bot.Creature;
+            }
+            else if (uiMode == ManualPotionTargetUiMode.PickPlayer || uiMode == ManualPotionTargetUiMode.PickAllyOnly)
+            {
+                if (!targetPlayerNetId.HasValue || targetEnemyCombatId.HasValue)
+                {
+                    failReason = "missing-player-target";
+                    return false;
+                }
+                Player targetPlayer = FindPlayerByNetId(rs, targetPlayerNetId.Value);
+                if (targetPlayer == null || targetPlayer.Creature == null)
+                {
+                    failReason = "player-target-missing";
+                    return false;
+                }
+                resolvedTarget = targetPlayer.Creature;
+            }
+            else if (uiMode == ManualPotionTargetUiMode.PickEnemy)
+            {
+                if (!targetEnemyCombatId.HasValue || targetPlayerNetId.HasValue)
+                {
+                    failReason = "missing-enemy-target";
+                    return false;
+                }
+                resolvedTarget = FindEnemyByCombatId(cs, targetEnemyCombatId.Value);
+                if (resolvedTarget == null)
+                {
+                    failReason = "enemy-target-missing";
+                    return false;
+                }
+            }
+
+            bool targetIsNull = (resolvedTarget == null);
+            bool targetIsAlive = !targetIsNull && resolvedTarget.IsAlive && resolvedTarget.CurrentHp > 0;
+            bool targetIsPlayer = !targetIsNull && resolvedTarget.IsPlayer;
+            bool targetIsSameSide = !targetIsNull && resolvedTarget.Side == bot.Creature.Side;
+            bool targetIsSelf = !targetIsNull && object.ReferenceEquals(resolvedTarget, bot.Creature);
+            bool targetHasCombatId = !targetIsNull && resolvedTarget.CombatId.HasValue;
+
+            if (!IsManualPotionTargetValidPure(
+                (int)pot.TargetType,
+                targetIsNull,
+                targetIsAlive,
+                targetIsPlayer,
+                targetIsSameSide,
+                targetIsSelf,
+                true,
+                targetHasCombatId))
+            {
+                failReason = "target-invalid-pure";
+                return false;
+            }
+
+            bool engineValid = false;
+            try
+            {
+                engineValid = pot.IsValidTarget(resolvedTarget);
+            }
+            catch (Exception exValid)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] Step2 IsValidTarget threw: " + exValid.Message);
+                engineValid = false;
+            }
+            if (!engineValid)
+            {
+                failReason = "target-invalid-engine";
+                return false;
+            }
+
+            livePotion = pot;
+            return true;
+        }
+
+        private static bool HasAnyLivingEnemy(CombatState cs)
+        {
+            if (cs == null || cs.Enemies == null) return false;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                Creature e = cs.Enemies[i];
+                if (e != null && e.IsAlive && e.CurrentHp > 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // ================================================================

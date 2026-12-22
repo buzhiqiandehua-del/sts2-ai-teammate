@@ -1607,6 +1607,10 @@ namespace AiTeammate
                 }
                 // #5.214: In normal rendered play (human P1, non-AutoClimb), drive Bot 2 -> Bot 3 -> Bot 4
                 // via the multi-bot serial engine TickP2NativeCombat regardless of useNativeCombatEngine.
+                if (!HeadlessClimbRuntime.IsHeadlessActive && !ObserverMode.IsObserverOnlyActive() && ManualBotPotionCommand5_330.HasPendingUndoThrowSequence())
+                {
+                    ManualBotPotionCommand5_330.TickPendingUndoThrowSequence();
+                }
                 if (!IsAutoClimbP1Active && TurnCoordinator.ShouldUseMultiBotSerialEngine())
                 {
                     try { TickP2NativeCombat(nowSec); } catch { }
@@ -1625,6 +1629,10 @@ namespace AiTeammate
             if (!HeadlessClimbRuntime.IsHeadlessActive && !IsAutoClimbP1Active)
             {
                 ModCompatModalAndVoteGuard.TickObserveUi(nowSec);
+            }
+            if (!HeadlessClimbRuntime.IsHeadlessActive && ManualBotPotionCommand5_330.HasPendingUndoThrowSequence())
+            {
+                ManualBotPotionCommand5_330.TickPendingUndoThrowSequence();
             }
             if (!IsAutoClimbP1Active && TurnCoordinator.ShouldUseMultiBotSerialEngine())
             {
@@ -6273,6 +6281,7 @@ namespace AiTeammate
             {
                 Player bot = cs.Players[i];
                 if (bot == null || !LocalSquadManager5_209.IsAiBot(bot) || bot.Creature == null || !bot.Creature.IsAlive) continue;
+                if (ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(bot.NetId)) continue;
                 if (!cm.IsPlayerReadyToEndTurn(bot))
                 {
                     ClearHybridUndoEndTurnKeyForBot(bot.NetId);
@@ -6536,6 +6545,10 @@ namespace AiTeammate
         {
             if (cm == null || cs == null) return false;
             Player idleBot = FindFirstAliveUnreadyBot(cs, cm);
+            if (idleBot != null && ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(idleBot.NetId))
+            {
+                return false;
+            }
             bool hasAliveUnreadyBot = idleBot != null;
             if (!hasAliveUnreadyBot)
             {
@@ -6772,6 +6785,7 @@ namespace AiTeammate
             HumanFirstTurnGate.ResetAll("tick-not-in-combat");
             CombatCardBlacklistAndWatchdog.ResetAll("tick-not-in-combat");
             P1EmergencyPotionRescue.ResetAll();
+            ManualBotPotionCommand5_330.ClearPendingUndoThrowSequence("combat-end");
             ResetP1DragDeferState();
             _renderBusyWaitStartedAtSec = 0.0;
             _lastRenderBusyLogAtSec = -10.0;
@@ -6918,6 +6932,10 @@ namespace AiTeammate
             if (TrySoloSurvivorIdleRecovery(now, cm, cs)) return true;
 
             Player p2 = LocalSquadManager5_209.PickNextActiveCombatBot(cs, cm);
+            if (p2 != null && ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(p2.NetId))
+            {
+                p2 = PickNextNonBusyCombatBotFallback(cs, cm);
+            }
             if (p2 == null || p2.Creature == null || !p2.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(p2)) return false;
             // #5.188 T4.5 + #5.213: honor the stale-turn backoff of THIS bot only.
             if (now < GetP2EndTurnBackoffUntil(p2.NetId)) return false;
@@ -7412,6 +7430,30 @@ namespace AiTeammate
         private static ulong _headlessLastSlotNetId = 0UL;
         private static int _headlessLastSlotRound = -1;
         private static int _headlessLastSlotGen = -1;
+
+        private static Player PickNextNonBusyCombatBotFallback(CombatState cs, CombatManager cm)
+        {
+            if (cs == null || cm == null || cs.Players == null) return null;
+            for (int i = 0; i < cs.Players.Count; i++)
+            {
+                Player cand = cs.Players[i];
+                if (cand == null || !LocalSquadManager5_209.IsAiBot(cand)) continue;
+                if (cand.Creature == null || !cand.Creature.IsAlive || cand.Creature.CurrentHp <= 0) continue;
+                if (ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(cand.NetId)) continue;
+                try
+                {
+                    if (!cm.IsPlayerReadyToEndTurn(cand))
+                    {
+                        return cand;
+                    }
+                }
+                catch (Exception exReady)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] PickNextNonBusyCombatBotFallback error: " + exReady.Message);
+                }
+            }
+            return null;
+        }
 
         private static bool TryAutoUndoEndTurnForHeadlessP1(double now, CombatManager cm, CombatState cs, Player p1)
         {
@@ -10922,6 +10964,7 @@ namespace AiTeammate
                     _p2EndTurnBackoffReportedAtByBot.Clear();
                 }
                 InvalidateBotCombatPlans(reason ?? "fast-sl-reload");
+                ManualBotPotionCommand5_330.ClearPendingUndoThrowSequence(reason ?? "fast-sl-reload");
             }
             catch { }
         }
