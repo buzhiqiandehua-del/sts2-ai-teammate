@@ -730,8 +730,78 @@ namespace AiTeammate
 
         private static readonly Dictionary<string, CachedTurnPlan> _cachedPlansByActor = new Dictionary<string, CachedTurnPlan>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, string> _lastPreviewFingerprintByActor = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, BeamTimeSliceState> _activeTimeSliceByActor = new Dictionary<string, BeamTimeSliceState>(StringComparer.OrdinalIgnoreCase);
         private static CombatState _lastKnownRoundCombatRef;
         private static int _lastKnownRoundNumber = -1;
+
+        public const double DefaultMobileSliceBudgetMs = 7.0;
+        public const double DefaultMobileSliceTotalComputeCapMs = 48.0;
+        public const int DefaultMobileSliceMaxFrames = 12;
+
+        public static bool EvaluateShouldUseMobileTimeSliceSearch(
+            bool isHeadless,
+            bool isDualAiTestEnv,
+            bool isMobilePlatform,
+            bool isHighPerfCombatAi)
+        {
+            return !isHeadless && !isDualAiTestEnv && isMobilePlatform && !isHighPerfCombatAi;
+        }
+
+        public static bool ShouldUseMobileTimeSliceSearch()
+        {
+            return EvaluateShouldUseMobileTimeSliceSearch(
+                HeadlessClimbRuntime.IsHeadlessActive,
+                LocalDuoHost.IsDualAiTestEnv(),
+                FlowCoordinator.IsMobilePlatform(),
+                FlowCoordinator.IsHighPerformanceCombatAiEffective());
+        }
+
+        public static double GetEffectiveSliceBudgetMs()
+        {
+            string raw = null;
+            try
+            {
+                raw = System.Environment.GetEnvironmentVariable("AITEAMMATE_MOBILE_SLICE_MS");
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][TimeSlice] read AITEAMMATE_MOBILE_SLICE_MS failed: " + ex.Message);
+            }
+            if (!string.IsNullOrEmpty(raw))
+            {
+                double parsed;
+                if (double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out parsed)
+                    && !double.IsNaN(parsed) && !double.IsInfinity(parsed))
+                {
+                    if (parsed < 2.0) return 2.0;
+                    if (parsed > 20.0) return 20.0;
+                    return parsed;
+                }
+            }
+            return DefaultMobileSliceBudgetMs;
+        }
+
+        public static void ClearAllTimeSliceSearches(string reason)
+        {
+            _activeTimeSliceByActor.Clear();
+        }
+
+        public static void ClearTimeSliceSearchForBot(string actorTag, string reason)
+        {
+            if (string.IsNullOrEmpty(actorTag)) return;
+            _activeTimeSliceByActor.Remove(actorTag);
+        }
+
+        public static bool HasActiveTimeSliceSearch(string actorTag)
+        {
+            if (string.IsNullOrEmpty(actorTag)) return false;
+            return _activeTimeSliceByActor.ContainsKey(actorTag);
+        }
+
+        public static int ActiveTimeSliceCountForTest
+        {
+            get { return _activeTimeSliceByActor.Count; }
+        }
 
         public static void EnsureRoundTracked(CombatState cs)
         {
@@ -744,6 +814,7 @@ namespace AiTeammate
                 ExecutedStepsThisTurnByPlayer.Clear();
                 _cachedPlansByActor.Clear();
                 _lastPreviewFingerprintByActor.Clear();
+                _activeTimeSliceByActor.Clear();
                 System.Threading.Interlocked.Increment(ref SnapshotVersion);
             }
             else if (round != _lastKnownRoundNumber)
@@ -752,6 +823,7 @@ namespace AiTeammate
                 ExecutedStepsThisTurnByPlayer.Clear();
                 _cachedPlansByActor.Clear();
                 _lastPreviewFingerprintByActor.Clear();
+                _activeTimeSliceByActor.Clear();
                 System.Threading.Interlocked.Increment(ref SnapshotVersion);
             }
         }
@@ -6388,7 +6460,7 @@ namespace AiTeammate
             return "P2";
         }
 
-        private static string ResolveActorTag(CombatState cs, Player actor)
+        public static string ResolveActorTag(CombatState cs, Player actor)
         {
             if (cs != null && cs.Players != null)
             {
@@ -8630,6 +8702,401 @@ namespace AiTeammate
             state.ResultPlan = result;
             state.Status = TimeSliceSearchStatus.Completed;
             return result;
+        }
+
+        private static TimeSliceSearchStatus ExecuteTimeSliceStepCore(
+            string actorTag,
+            ulong botNetId,
+            bool shouldSwitchLocalCtx,
+            double nowSec,
+            double sliceBudgetMs,
+            Func<BeamTimeSliceState, bool> canReuseExisting,
+            Func<LearnedValueStore.BeamRootEncounterCache> beginRootCacheAction,
+            Func<BeamTimeSliceState> initStateAction,
+            Action<BeamTimeSliceState, BeamNode> expandNodeAction,
+            Action<BeamTimeSliceState> sortAndPruneAction,
+            Func<BeamTimeSliceState, double, List<NativePlannedAction>> finalizeAction,
+            Func<List<NativePlannedAction>> emergencyFallbackAction,
+            out List<NativePlannedAction> completedPlan)
+        {
+            completedPlan = null;
+            ulong? prevLocalCtxNetId = null;
+            bool switchedLocalCtx = false;
+            if (shouldSwitchLocalCtx)
+            {
+                prevLocalCtxNetId = MegaCrit.Sts2.Core.Context.LocalContext.NetId;
+                MegaCrit.Sts2.Core.Context.LocalContext.NetId = botNetId;
+                switchedLocalCtx = true;
+            }
+            LearnedValueStore.BeamRootEncounterCache prevRootCache = null;
+            bool attachedRootCache = false;
+            try
+            {
+                try
+                {
+                    BeamTimeSliceState state = null;
+                    BeamTimeSliceState existing;
+                    if (_activeTimeSliceByActor.TryGetValue(actorTag, out existing)
+                        && existing != null
+                        && existing.RootCache != null
+                        && canReuseExisting != null
+                        && canReuseExisting(existing))
+                    {
+                        state = existing;
+                        prevRootCache = LearnedValueStore.RestoreBeamRootCache(state.RootCache);
+                        attachedRootCache = true;
+                    }
+                    else
+                    {
+                        ClearTimeSliceSearchForBot(actorTag, "state-mismatch");
+                        prevRootCache = beginRootCacheAction();
+                        attachedRootCache = true;
+                        state = initStateAction();
+                        state.RootCache = LearnedValueStore.GetCurrentThreadBeamRootCacheForTest();
+                        state.BotNetId = botNetId;
+                        if (state.MaxTotalSlices <= 0) state.MaxTotalSlices = DefaultMobileSliceMaxFrames;
+                        if (state.MaxTotalComputeMs <= 0.0) state.MaxTotalComputeMs = DefaultMobileSliceTotalComputeCapMs;
+                        state.CreatedAtSec = nowSec;
+                        state.LastTickAtSec = nowSec;
+                        state.Status = TimeSliceSearchStatus.InProgress;
+                        _activeTimeSliceByActor[actorTag] = state;
+                    }
+
+                    System.Diagnostics.Stopwatch sliceSw = System.Diagnostics.Stopwatch.StartNew();
+                    int biProcessedThisFrame = 0;
+                    bool frameElapsedAccounted = false;
+
+                    while (state.Depth < state.MaxDepth)
+                    {
+                        if (state.Depth > 0 && (state.NodesEvaluated >= state.MaxBeamNodes || state.BeamTimeBudgetHit))
+                        {
+                            break;
+                        }
+                        if (state.Bi < state.Beam.Count)
+                        {
+                            expandNodeAction(state, state.Beam[state.Bi]);
+                            state.Bi++;
+                            biProcessedThisFrame++;
+
+                            double frameElapsed = sliceSw.Elapsed.TotalMilliseconds;
+                            if (state.TotalElapsedMs + frameElapsed >= state.MaxTotalComputeMs)
+                            {
+                                state.HitBudgetOrCap = true;
+                                break;
+                            }
+                            if (biProcessedThisFrame >= 1 && frameElapsed >= sliceBudgetMs)
+                            {
+                                state.TotalElapsedMs += frameElapsed;
+                                state.SliceCount++;
+                                state.LastTickAtSec = nowSec;
+                                frameElapsedAccounted = true;
+                                if (state.SliceCount >= state.MaxTotalSlices)
+                                {
+                                    state.HitBudgetOrCap = true;
+                                    break;
+                                }
+                                return TimeSliceSearchStatus.InProgress;
+                            }
+                        }
+                        else
+                        {
+                            if (state.NextBeam == null || state.NextBeam.Count == 0)
+                            {
+                                break;
+                            }
+                            sortAndPruneAction(state);
+                            state.Depth++;
+                            state.Bi = 0;
+
+                            double frameElapsed = sliceSw.Elapsed.TotalMilliseconds;
+                            if (state.TotalElapsedMs + frameElapsed >= state.MaxTotalComputeMs)
+                            {
+                                state.HitBudgetOrCap = true;
+                                break;
+                            }
+                            if (biProcessedThisFrame >= 1 && frameElapsed >= sliceBudgetMs && state.Depth < state.MaxDepth)
+                            {
+                                state.TotalElapsedMs += frameElapsed;
+                                state.SliceCount++;
+                                state.LastTickAtSec = nowSec;
+                                frameElapsedAccounted = true;
+                                if (state.SliceCount >= state.MaxTotalSlices)
+                                {
+                                    state.HitBudgetOrCap = true;
+                                    break;
+                                }
+                                return TimeSliceSearchStatus.InProgress;
+                            }
+                        }
+                    }
+
+                    if (!frameElapsedAccounted)
+                    {
+                        state.TotalElapsedMs += sliceSw.Elapsed.TotalMilliseconds;
+                        state.SliceCount++;
+                        state.LastTickAtSec = nowSec;
+                    }
+
+                    List<NativePlannedAction> finalPlan = finalizeAction(state, state.TotalElapsedMs);
+                    if (finalPlan == null) finalPlan = new List<NativePlannedAction>();
+                    finalPlan.Add(new NativePlannedAction
+                    {
+                        CardModel = null,
+                        TargetCreature = null,
+                        Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = finalPlan.Count }
+                    });
+                    ClearTimeSliceSearchForBot(actorTag, "completed");
+                    completedPlan = finalPlan;
+                    return TimeSliceSearchStatus.Completed;
+                }
+                catch (Exception ex)
+                {
+                    ClearTimeSliceSearchForBot(actorTag, "exception");
+                    BattleTraceRecorder.SafePrintErr(
+                        "[AiTeammate][NativeP2] StepDecideLiveTimeSlice exception actor=" + (actorTag ?? "unknown")
+                        + " ex=" + ex.GetType().Name + ": " + ex.Message);
+                    List<NativePlannedAction> fb = null;
+                    if (emergencyFallbackAction != null)
+                    {
+                        try
+                        {
+                            fb = emergencyFallbackAction();
+                        }
+                        catch (Exception fbEx)
+                        {
+                            BattleTraceRecorder.SafePrintErr(
+                                "[AiTeammate][NativeP2] StepDecideLiveTimeSlice fallback exception: " + fbEx.GetType().Name + ": " + fbEx.Message);
+                        }
+                    }
+                    if (fb == null || fb.Count == 0)
+                    {
+                        fb = new List<NativePlannedAction>();
+                        fb.Add(new NativePlannedAction
+                        {
+                            CardModel = null,
+                            TargetCreature = null,
+                            Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = 0 }
+                        });
+                    }
+                    completedPlan = fb;
+                    return TimeSliceSearchStatus.Completed;
+                }
+            }
+            finally
+            {
+                if (attachedRootCache)
+                {
+                    LearnedValueStore.EndBeamRootCache(prevRootCache);
+                }
+                if (switchedLocalCtx)
+                {
+                    MegaCrit.Sts2.Core.Context.LocalContext.NetId = prevLocalCtxNetId;
+                }
+            }
+        }
+
+        public static TimeSliceSearchStatus StepTimeSliceCoreForTest(
+            string actorTag,
+            ulong botNetId,
+            bool shouldSwitchLocalCtx,
+            double nowSec,
+            double sliceBudgetMs,
+            Func<BeamTimeSliceState, bool> canReuseExisting,
+            Func<LearnedValueStore.BeamRootEncounterCache> beginRootCacheAction,
+            Func<BeamTimeSliceState> initStateAction,
+            Action<BeamTimeSliceState, BeamNode> expandNodeAction,
+            Action<BeamTimeSliceState> sortAndPruneAction,
+            Func<BeamTimeSliceState, double, List<NativePlannedAction>> finalizeAction,
+            Func<List<NativePlannedAction>> emergencyFallbackAction,
+            out List<NativePlannedAction> completedPlan)
+        {
+            return ExecuteTimeSliceStepCore(
+                actorTag,
+                botNetId,
+                shouldSwitchLocalCtx,
+                nowSec,
+                sliceBudgetMs,
+                canReuseExisting,
+                beginRootCacheAction,
+                initStateAction,
+                expandNodeAction,
+                sortAndPruneAction,
+                finalizeAction,
+                emergencyFallbackAction,
+                out completedPlan);
+        }
+
+        public TimeSliceSearchStatus StepDecideLiveTimeSlice(
+            CombatState cs,
+            Player p2,
+            bool isReadOnlyPreview,
+            double nowSec,
+            double sliceBudgetMs,
+            out List<NativePlannedAction> completedPlan)
+        {
+            completedPlan = null;
+            if (cs == null || p2 == null || p2.PlayerCombatState == null || p2.PlayerCombatState.Hand == null || p2.PlayerCombatState.Hand.Cards == null)
+            {
+                var emptyEnd = new List<NativePlannedAction>();
+                emptyEnd.Add(new NativePlannedAction
+                {
+                    CardModel = null,
+                    TargetCreature = null,
+                    Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = 0 }
+                });
+                completedPlan = emptyEnd;
+                return TimeSliceSearchStatus.Completed;
+            }
+
+            EnsureRoundTracked(cs);
+            string actorTag = ResolveActorTag(cs, p2);
+            if (p2.Creature == null || !p2.Creature.IsAlive || p2.Creature.CurrentHp <= 0)
+            {
+                ClearTimeSliceSearchForBot(actorTag, "actor-dead");
+                var deadSnap = new SearchTreeDebugSnapshot
+                {
+                    CombatRef = cs,
+                    ActorTag = actorTag,
+                    CharacterId = (p2.Character != null && p2.Character.Id != null) ? (p2.Character.Id.Entry ?? "") : "",
+                    CharacterTitle = LearnedValueStore.GetLocalizedCharacterTitle(p2),
+                    RoundNumber = cs.RoundNumber,
+                    IsDead = true,
+                    IsEndedOrDead = true,
+                    StatusNote = "[已阵亡]",
+                    PhaseStatus = "已阵亡",
+                    EnemySummaryText = BuildEnemySummaryText(cs),
+                    ActorPowersSummaryText = LearnedValueStore.BuildActorPowersSummaryText(p2),
+                    EnemyPowersExplainText = LearnedValueStore.BuildEnemyPowersExplainText(cs),
+                    CapturedAtTicks = DateTime.UtcNow.Ticks
+                };
+                LatestSnapshotByPlayer[actorTag] = deadSnap;
+                LatestSnapshot = deadSnap;
+                System.Threading.Interlocked.Increment(ref SnapshotVersion);
+                var deadResult = new List<NativePlannedAction>();
+                deadResult.Add(new NativePlannedAction
+                {
+                    CardModel = null,
+                    TargetCreature = null,
+                    Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = 0 }
+                });
+                completedPlan = deadResult;
+                return TimeSliceSearchStatus.Completed;
+            }
+
+            int curEnergy = p2.PlayerCombatState.Energy;
+            int curStars = LearnedValueStore.GetActorAvailableStars(p2, null);
+            int handCount = p2.PlayerCombatState.Hand.Cards.Count;
+            if (handCount == 0)
+            {
+                ClearTimeSliceSearchForBot(actorTag, "empty-hand");
+                SearchTreeDebugSnapshot existingPlan = null;
+                if (LastNonEmptySnapshotByPlayer.TryGetValue(actorTag, out existingPlan)
+                    && existingPlan != null && existingPlan.CombatRef == cs && existingPlan.RoundNumber == cs.RoundNumber)
+                {
+                    SyncSnapshotLiveMetrics(existingPlan, cs, p2);
+                    existingPlan.IsDead = false;
+                    existingPlan.IsEndedOrDead = true;
+                    existingPlan.StatusNote = "[本回合行动已完成]";
+                    LatestSnapshotByPlayer[actorTag] = existingPlan;
+                }
+                var emptyHandResult = new List<NativePlannedAction>();
+                emptyHandResult.Add(new NativePlannedAction
+                {
+                    CardModel = null,
+                    TargetCreature = null,
+                    Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = 0 }
+                });
+                completedPlan = emptyHandResult;
+                return TimeSliceSearchStatus.Completed;
+            }
+
+            var handCardKeys = new List<string>(handCount);
+            for (int hi = 0; hi < handCount; hi++)
+            {
+                handCardKeys.Add(BuildSingleCardKey(p2.PlayerCombatState.Hand.Cards[hi], p2));
+            }
+            string enemiesSig = BuildEnemiesSignature(cs);
+            string powersSig = BuildActorPowersSignature(p2);
+            int execSteps = 0;
+            ExecutedStepsThisTurnByPlayer.TryGetValue(actorTag, out execSteps);
+            string bbSig5320 = CoopIntentBlackboard5_320.GetTeammateIntentVersionSignature(cs, p2.NetId);
+            string exactSig = curEnergy + "|" + curStars + "|" + string.Join(";", handCardKeys) + "|" + enemiesSig + "|" + powersSig
+                + "|S:" + execSteps + "|BB:" + bbSig5320 + BuildLiveExtraStateSignature(p2);
+            int coopVer = LocalDuoHost.CoopPlanStateVersion;
+
+            CachedTurnPlan cached;
+            if (TestPlayableOverride == null && _cachedPlansByActor.TryGetValue(actorTag, out cached)
+                && cached != null && cached.CombatRef == cs && cached.RoundNumber == cs.RoundNumber)
+            {
+                bool hitExact = (cached.ExactSig == exactSig && cached.ConsumedSteps < cached.PlannedActions.Count);
+                if (hitExact && !HeadlessClimbRuntime.IsHeadlessActive && !isReadOnlyPreview && !FlowCoordinator.ShowSearchTreeUi
+                    && cached.PlannedActions != null && cached.ConsumedSteps < cached.PlannedActions.Count)
+                {
+                    var fastResult = new List<NativePlannedAction>();
+                    for (int ci = cached.ConsumedSteps; ci < cached.PlannedActions.Count; ci++)
+                    {
+                        fastResult.Add(cached.PlannedActions[ci]);
+                    }
+                    if (fastResult.Count > 0)
+                    {
+                        ClearTimeSliceSearchForBot(actorTag, "cache-hit");
+                        completedPlan = fastResult;
+                        return TimeSliceSearchStatus.Completed;
+                    }
+                }
+            }
+
+            bool shouldSwitchLocalCtx = !ObserverMode.IsObserverOnlyActive()
+                && !HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2);
+            LearnedValueStore.SimCombatOverlay rootSim = null;
+
+            return ExecuteTimeSliceStepCore(
+                actorTag,
+                p2.NetId,
+                shouldSwitchLocalCtx,
+                nowSec,
+                sliceBudgetMs > 0.0 ? sliceBudgetMs : DefaultMobileSliceBudgetMs,
+                delegate(BeamTimeSliceState existing)
+                {
+                    return object.ReferenceEquals(existing.CombatRef, cs)
+                        && existing.RoundNumber == cs.RoundNumber
+                        && existing.BotNetId == p2.NetId
+                        && existing.CoopStateVersion == coopVer
+                        && string.Equals(existing.ExactSig, exactSig, StringComparison.Ordinal)
+                        && existing.IsReadOnlyPreview == isReadOnlyPreview;
+                },
+                delegate()
+                {
+                    rootSim = BuildRootSimOverlay(cs, p2);
+                    return LearnedValueStore.BeginBeamRootCache(cs, p2);
+                },
+                delegate()
+                {
+                    BeamTimeSliceState s = InitializeBeamSearchStateCore(
+                        cs, p2, actorTag, curEnergy, curStars, handCardKeys,
+                        exactSig, enemiesSig, powersSig, bbSig5320, isReadOnlyPreview, rootSim);
+                    s.CoopStateVersion = coopVer;
+                    s.MaxTotalSlices = DefaultMobileSliceMaxFrames;
+                    s.MaxTotalComputeMs = DefaultMobileSliceTotalComputeCapMs;
+                    return s;
+                },
+                delegate(BeamTimeSliceState s, BeamNode node)
+                {
+                    ExpandAndScoreSingleBeamNode(cs, p2, s, node, null, false);
+                },
+                delegate(BeamTimeSliceState s)
+                {
+                    SortAndPruneNextBeam(cs, p2, s);
+                },
+                delegate(BeamTimeSliceState s, double elapsedMs)
+                {
+                    return FinalizeBeamSearchState(cs, p2, s, isReadOnlyPreview, elapsedMs);
+                },
+                delegate()
+                {
+                    return BuildEmergencyReflectionFallbackPlan(cs, p2);
+                },
+                out completedPlan);
         }
 
         public List<NativePlannedAction> DecideLiveDetailed(CombatState cs, Player p2)

@@ -8469,6 +8469,18 @@ namespace AiTeammate
             _beamRootCache = prev;
         }
 
+        public static BeamRootEncounterCache RestoreBeamRootCache(BeamRootEncounterCache cached)
+        {
+            BeamRootEncounterCache prev = _beamRootCache;
+            _beamRootCache = cached;
+            return prev;
+        }
+
+        public static BeamRootEncounterCache GetCurrentThreadBeamRootCacheForTest()
+        {
+            return _beamRootCache;
+        }
+
         public static bool IsAdaptableReviving(Creature c)
         {
             if (c == null) return false;
