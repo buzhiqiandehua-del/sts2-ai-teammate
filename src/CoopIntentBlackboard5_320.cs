@@ -55,6 +55,11 @@ namespace AiTeammate
         public static bool HasReviveOrMultiPhaseProtection(Creature enemy)
         {
             if (enemy == null) return false;
+            bool cachedRevive;
+            if (LearnedValueStore.TryGetCachedReviveOrMultiPhaseProtection(enemy, out cachedRevive))
+            {
+                return cachedRevive;
+            }
             try
             {
                 if (LearnedValueStore.HasPowerExact(enemy, "REBIRTH_POWER", "RebirthPower")) return true;
