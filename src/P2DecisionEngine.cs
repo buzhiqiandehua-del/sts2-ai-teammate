@@ -7797,6 +7797,841 @@ namespace AiTeammate
             }
         }
 
+        public enum TimeSliceSearchStatus
+        {
+            Idle = 0,
+            InProgress = 1,
+            Completed = 2,
+            Aborted = 3
+        }
+
+        public sealed class BeamTimeSliceState
+        {
+            // Invalidation / cache anchors
+            public string ActorTag;
+            public ulong BotNetId;
+            public CombatState CombatRef;
+            public int RoundNumber;
+            public int CombatGen;
+            public int CoopStateVersion;
+            public string ExactSig;
+            public string EnemiesSig;
+            public string PowersSig;
+            public string BbSig;
+            public List<string> HandCardKeys;
+            public int CurEnergy;
+            public int CurStars;
+            public int StartEnergy;
+            public bool IsReadOnlyPreview;
+
+            // Cross-frame restore context
+            public LearnedValueStore.BeamRootEncounterCache RootCache;
+
+            // Search cursor & intermediate state
+            public int Depth;
+            public int MaxDepth;
+            public int Bi;
+            public List<BeamNode> Beam;
+            public List<BeamNode> NextBeam;
+            public BeamNode RootNode;
+            public BeamNode BestComplete;
+            public double BestCompleteTerminal;
+            public List<BeamNode> AllCandidateNodes;
+            public Dictionary<long, double> VisitedStates;
+            public int NodesEvaluated;
+            public int MaxBeamNodes;
+            public int MaxBeamWidth;
+            public double SmoothTimeBudgetMs;
+            public bool EnforceLegacyWallCap;
+            public bool IsMobileSmooth;
+            public bool BeamTimeBudgetHit;
+            public double TotalElapsedMs;
+            public int SliceCount;
+            public int MaxTotalSlices;
+            public double MaxTotalComputeMs;
+            public bool HitBudgetOrCap;
+            public double CreatedAtSec;
+            public double LastTickAtSec;
+
+            // Outputs
+            public TimeSliceSearchStatus Status;
+            public List<NativePlannedAction> ResultPlan;
+        }
+
+        private LearnedValueStore.SimCombatOverlay BuildRootSimOverlay(CombatState cs, Player p2)
+        {
+            var rootSim = new LearnedValueStore.SimCombatOverlay { SimEnergy = p2.PlayerCombatState.Energy };
+            // #5.147: seed the Silent state from the live board so the very first simulated card
+            // is already scored with Accelerant / Envenom / Accuracy / PhantomBlades / Burst live.
+            try
+            {
+                if (p2.Creature != null)
+                {
+                    rootSim.SimPoisonExtraTicks = LearnedValueStore.GetPowerAmount(p2.Creature, "ACCELERANT");
+                    rootSim.SimEnvenomAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "ENVENOM");
+                    rootSim.SimAccuracyAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "ACCURACY");
+                    rootSim.SimAfterimageAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "AFTERIMAGE");
+                    rootSim.SimPhantomBladesAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "PHANTOM_BLADES");
+                    // #5.176: seed the PhantomBlades gate from LIVE History.CardPlaysFinished so
+                    // the first simulated Shiv already knows whether this turn's +Amount is spent.
+                    int shivThisTurn, shivThisCombat;
+                    LearnedValueStore.CountPlayedShivsFromHistory(p2, out shivThisTurn, out shivThisCombat);
+                    rootSim.SimShivsPlayedThisTurn = shivThisTurn;
+                    rootSim.SimShivsPlayedThisCombat = shivThisCombat;
+                    if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+                    {
+                        int rootCardsTurn, rootAttacksTurn, rootSkillsTurn;
+                        LearnedValueStore.CountPlayedCardsByTypeFromHistory(cs, p2, out rootCardsTurn, out rootAttacksTurn, out rootSkillsTurn);
+                        rootSim.SimCardsPlayedThisTurn = rootCardsTurn;
+                        rootSim.SimRootCardsPlayedThisTurn = rootCardsTurn;
+                        rootSim.SimAttacksPlayedThisTurn = rootAttacksTurn;
+                        rootSim.SimRootAttacksPlayedThisTurn = rootAttacksTurn;
+                        rootSim.SimSkillsPlayedThisTurn = rootSkillsTurn;
+                        rootSim.SimRootSkillsPlayedThisTurn = rootSkillsTurn;
+                    }
+                    rootSim.SimBurstRemaining = LearnedValueStore.GetPowerAmount(p2.Creature, "BURST");
+                    rootSim.SimBurstActive = rootSim.SimBurstRemaining > 0;
+                    rootSim.SimSeekingEdge = LearnedValueStore.HasPowerExact(p2.Creature, "SEEKING_EDGE_POWER", "SeekingEdgePower");
+                    rootSim.SimFreeCardStacks = LearnedValueStore.GetPowerAmountExact(p2.Creature, "FREE_CARD_POWER", "FreeCardPower");
+                    rootSim.SimSignalBoostLeft = LearnedValueStore.GetPowerAmountExact(p2.Creature, "SIGNAL_BOOST_POWER", "SignalBoostPower");
+                    rootSim.SimKiVerseLeft = LearnedValueStore.GetPowerAmountExact(p2.Creature, "KI_VERSE_POWER", "KiVersePower");
+                    var encPw = LearnedValueStore.FindPowerExact(p2.Creature, "EncorePower");
+                    if (encPw != null && encPw.Amount > 0)
+                    {
+                        int playsRem = (int)LearnedValueStore.ReadPowerDynamicDouble(encPw, "PlaysRemaining", encPw.Amount);
+                        rootSim.SimEncoreBudgetLeft = Math.Max(0, playsRem);
+                    }
+                }
+                rootSim.SimStars = LearnedValueStore.GetActorAvailableStars(p2, null);
+                rootSim.SimOstyAlive = LearnedValueStore.GetActorOstyAlive(p2, null);
+                rootSim.SimOstyHp = LearnedValueStore.GetActorOstyHp(p2, null);
+                // #5.191: seed the simulated MaxHp so PROTECTOR sees the live body plus any
+                // summons this sequence performs; the growth counter starts at zero per turn.
+                rootSim.SimOstyMaxHp = LearnedValueStore.GetActorOstyMaxHp(p2, null);
+                rootSim.SimOstyGrowthThisTurn = 0;
+                LearnedValueStore.EnsureSimOrbsInitialized(p2, rootSim);
+            }
+            catch { }
+            if (FoolCombatTracker.IsFoolPlayer(p2))
+            {
+                var foolSnap = FoolCombatTracker.GetSnapshot(cs, p2);
+                rootSim.SimFoolActive = true;
+                rootSim.SimArrowsReady = foolSnap.ArrowsReady;
+                rootSim.SimArrowsMax = foolSnap.ArrowsMax;
+                rootSim.SimAtkSinceImpale = foolSnap.AttackCountSinceImpale;
+                rootSim.SimArrowsDestroyed = foolSnap.ArrowsDestroyed;
+                rootSim.SimPlayedWahThisTurn = foolSnap.WahCount;
+                rootSim.SimPlayedChoThisTurn = foolSnap.ChoCount;
+                rootSim.SimPlayedKiThisTurn = foolSnap.KiCount;
+                rootSim.SimMelodiesThisTurn = foolSnap.MelodiesThisTurn > 0
+                    ? foolSnap.MelodiesThisTurn
+                    : foolSnap.WahCount + foolSnap.ChoCount + foolSnap.KiCount;
+                rootSim.SimSorrowInHand = foolSnap.SorrowHand;
+                rootSim.SimJoyInHand = foolSnap.JoyHand;
+            }
+            return rootSim;
+        }
+
+        private BeamTimeSliceState InitializeBeamSearchState(
+            CombatState cs,
+            Player p2,
+            string actorTag,
+            int curEnergy,
+            int curStars,
+            List<string> handCardKeys,
+            string exactSig,
+            string enemiesSig,
+            string powersSig,
+            string bbSig,
+            bool isReadOnlyPreview)
+        {
+            return InitializeBeamSearchStateCore(
+                cs, p2, actorTag, curEnergy, curStars, handCardKeys,
+                exactSig, enemiesSig, powersSig, bbSig, isReadOnlyPreview,
+                BuildRootSimOverlay(cs, p2));
+        }
+
+        private BeamTimeSliceState InitializeBeamSearchStateCore(
+            CombatState cs,
+            Player p2,
+            string actorTag,
+            int curEnergy,
+            int curStars,
+            List<string> handCardKeys,
+            string exactSig,
+            string enemiesSig,
+            string powersSig,
+            string bbSig,
+            bool isReadOnlyPreview,
+            LearnedValueStore.SimCombatOverlay rootSim)
+        {
+            var beam = new List<BeamNode>();
+            beam.Add(new BeamNode
+            {
+                Energy = p2.PlayerCombatState.Energy,
+                TotalScore = 0.0,
+                Steps = new List<NativePlannedAction>(),
+                Used = new HashSet<CardModel>(),
+                UsedPotionSlots = new HashSet<int>(),
+                Sim = rootSim
+            });
+
+            int startEnergy = p2.PlayerCombatState.Energy;
+            BeamNode bestComplete = beam[0];
+            // #5.169: the bare "play nothing" node, kept for the potion survival exemption.
+            BeamNode rootNode = beam[0];
+            double bestCompleteTerminal = EvaluateTerminalBeamScore(cs, p2, startEnergy, bestComplete);
+            var allCandidateNodes = new List<BeamNode>();
+            var visitedStates = new Dictionary<long, double>();
+            visitedStates[BuildBeamStateHash(cs, p2, beam[0])] = bestCompleteTerminal;
+            int nodesEvaluated = 1;
+            int maxBeamNodes, maxBeamWidth;
+            GetEffectiveBeamBudget(cs, out maxBeamNodes, out maxBeamWidth);
+            double smoothTimeBudgetMs = GetEffectiveBeamTimeBudgetMs();
+            bool enforceLegacyWallCap = !HeadlessClimbRuntime.IsHeadlessActive;
+            bool isMobileSmooth = IsMobileSmoothCombatAiActive();
+            int maxDepth = Math.Min(10, p2.PlayerCombatState.Hand.Cards.Count + (p2.PotionSlots != null ? p2.PotionSlots.Count : 0));
+
+            BeamTimeSliceState state = new BeamTimeSliceState();
+            state.ActorTag = actorTag;
+            state.BotNetId = p2 != null ? p2.NetId : 0UL;
+            state.CombatRef = cs;
+            state.RoundNumber = cs != null ? cs.RoundNumber : 0;
+            state.ExactSig = exactSig;
+            state.EnemiesSig = enemiesSig;
+            state.PowersSig = powersSig;
+            state.BbSig = bbSig;
+            state.HandCardKeys = handCardKeys;
+            state.CurEnergy = curEnergy;
+            state.CurStars = curStars;
+            state.StartEnergy = startEnergy;
+            state.IsReadOnlyPreview = isReadOnlyPreview;
+            state.Depth = 0;
+            state.MaxDepth = maxDepth;
+            state.Bi = 0;
+            state.Beam = beam;
+            state.NextBeam = new List<BeamNode>();
+            state.RootNode = rootNode;
+            state.BestComplete = bestComplete;
+            state.BestCompleteTerminal = bestCompleteTerminal;
+            state.AllCandidateNodes = allCandidateNodes;
+            state.VisitedStates = visitedStates;
+            state.NodesEvaluated = nodesEvaluated;
+            state.MaxBeamNodes = maxBeamNodes;
+            state.MaxBeamWidth = maxBeamWidth;
+            state.SmoothTimeBudgetMs = smoothTimeBudgetMs;
+            state.EnforceLegacyWallCap = enforceLegacyWallCap;
+            state.IsMobileSmooth = isMobileSmooth;
+            state.BeamTimeBudgetHit = false;
+            state.Status = TimeSliceSearchStatus.InProgress;
+            return state;
+        }
+
+        private void ExpandAndScoreSingleBeamNode(
+            CombatState cs,
+            Player p2,
+            BeamTimeSliceState state,
+            BeamNode node,
+            System.Diagnostics.Stopwatch sw,
+            bool checkSmoothBudgetInsideNode)
+        {
+            int depth = state.Depth;
+            bool isMobileSmooth = state.IsMobileSmooth;
+            double smoothTimeBudgetMs = state.SmoothTimeBudgetMs;
+            var cands = ExpandCandidates(cs, p2, node.Sim, node.Used, node.UsedPotionSlots, node.Steps.Count);
+            if (cands.Count == 0)
+            {
+                double termNode = EvaluateTerminalBeamScore(cs, p2, state.StartEnergy, node);
+                if (termNode > state.BestCompleteTerminal)
+                {
+                    state.BestCompleteTerminal = termNode;
+                    state.BestComplete = node;
+                }
+                return;
+            }
+
+            var scored = new List<KeyValuePair<double, NativePlannedAction>>();
+            for (int ci = 0; ci < cands.Count; ci++)
+            {
+                var cand = cands[ci];
+                double s;
+                double orderBonus = 0.0;
+                bool candIsAmp = IsVulnerableOrAmpAction(cand);
+                bool candHeavyAtk = false;
+                double candDmg = 0.0;
+                if (cand.Action != null && cand.Action.Kind == "use_potion" && cand.PotionModel != null)
+                {
+                    s = LearnedValueStore.ScoreCombatPotionUse(cs, p2, cand.PotionModel, cand.PotionSlot, cand.TargetCreature, node.Sim);
+                    // #5.182: KeepTier tie-break from the full registry; hard vetoes
+                    // were already applied when this candidate branch was expanded.
+                    if (cand.PotionModel.Id != null)
+                        s += (PotionTactics.RetentionTier(cand.PotionModel.Id.ToString()) - 50) * 0.05;
+                }
+                else
+                {
+                    s = LearnedValueStore.ScoreCombatCardPlay(cs, p2, cand.CardModel, cand.TargetCreature, node.Sim);
+                    orderBonus = (depth == 0 ? GetCardOrderPriority(cand.CardModel) * 0.45 : 0.0);
+                    candDmg = LearnedValueStore.EstimateCardEffectiveDamage(cand.CardModel, p2, cand.TargetCreature, 1, node.Sim, node.Energy);
+                    candHeavyAtk = !candIsAmp && cand.CardModel != null && cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && candDmg >= 8.0;
+                    // #5.183 Task 2.3: explicit 717-card ordering gate. ScoreCombatCardPlay
+                    // already prices the card; this term only sharpens play order (enablers
+                    // before payoffs) inside the beam so RADIATE/LUNAR_BLAST/Doom/Fool
+                    // payoffs are not selected ahead of the cards that create their resource.
+                    try
+                    {
+                        double c717Order = LearnedValueStore.ScoreCard717Tactics(cs, p2, cand.CardModel,
+                            cand.TargetCreature, node.Sim, candDmg, 0.0,
+                            LearnedValueStore.GetCardHitCount(cand.CardModel, p2, node.Sim, node.Energy),
+                            LearnedValueStore.CountAliveEnemies(cs), node.Energy);
+                        orderBonus += Math.Max(-10.0, Math.Min(18.0, c717Order * 0.18));
+                    }
+                    catch { }
+                    // #5.139 SlowPower ordering: cheap light cards / utility first to pile up the
+                    // +10%-per-card multiplier, heavy hits last so they eat the full bonus.
+                    if (cand.CardModel != null && cand.TargetCreature != null && LearnedValueStore.EnemyHasSlowPower(cand.TargetCreature))
+                    {
+                        int candCost = 1;
+                        try { if (cand.CardModel.EnergyCost != null) candCost = Math.Max(0, cand.CardModel.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All)); } catch { }
+                        int candHits = LearnedValueStore.GetCardHitCount(cand.CardModel, p2, node.Sim, node.Energy);
+                        if (candHeavyAtk) orderBonus += 7.0 * depth;
+                        else if (candCost <= 1 && candDmg > 0.0) orderBonus += 10.0;
+                        else if (cand.CardModel.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack) orderBonus += 6.0;
+                        if (candHits >= 2) orderBonus += 4.0 * Math.Min(4, candHits);
+                    }
+                }
+
+                bool targetAlreadyAmped = cand.TargetCreature != null &&
+                    (LearnedValueStore.HasPowerEntry(cand.TargetCreature, "VULNERABLE") ||
+                     (node.Sim != null && node.Sim.SimAddedVulnerable.Contains(cand.TargetCreature)));
+                bool priorHeavyAtk = false;
+                for (int si = 0; si < node.Steps.Count; si++)
+                {
+                    var prevStep = node.Steps[si];
+                    if (prevStep == null || prevStep.CardModel == null) continue;
+                    if (!IsVulnerableOrAmpAction(prevStep) && prevStep.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack &&
+                        (cand.TargetCreature == null || prevStep.TargetCreature == null || prevStep.TargetCreature == cand.TargetCreature))
+                    {
+                        priorHeavyAtk = true;
+                        break;
+                    }
+                }
+                bool unusedAmpAvail = false;
+                for (int oi = 0; oi < cands.Count; oi++)
+                {
+                    if (oi == ci) continue;
+                    if (IsVulnerableOrAmpAction(cands[oi]) &&
+                        (cands[oi].TargetCreature == null || cand.TargetCreature == null || cands[oi].TargetCreature == cand.TargetCreature))
+                    {
+                        unusedAmpAvail = true;
+                        break;
+                    }
+                }
+                bool candKillsTargetWithoutAmp = false;
+                if (!candIsAmp && cand.CardModel != null && cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack
+                    && cand.TargetCreature != null)
+                {
+                    int tgtRemEff = GetSimRemainingDirectHp(cand.TargetCreature, node.Sim);
+                    if (tgtRemEff > 0 && (int)Math.Floor(candDmg + 1e-6) >= tgtRemEff)
+                    {
+                        candKillsTargetWithoutAmp = true;
+                    }
+                }
+                orderBonus += EvaluateSequenceOrderAdjustment(candIsAmp, candHeavyAtk, targetAlreadyAmped, priorHeavyAtk, unusedAmpAvail && !candKillsTargetWithoutAmp);
+
+                // Directive #5.160 Defect sequencing rules: HelixDrill, FTL, Compact, Synchronize, SignalBoost, Barrage/Dualcast
+                if (cand.CardModel != null && cand.CardModel.Id != null)
+                {
+                    string cIdUpper = GetCachedUpperEntry(cand.CardModel);
+                    if (cIdUpper.Contains("HELIX_DRILL"))
+                    {
+                        if (node.Sim != null && node.Sim.SimEnergySpentThisTurn == 0) orderBonus -= 500.0;
+                        else if (node.Sim != null && node.Sim.SimEnergySpentThisTurn >= 2) orderBonus += 25.0 + node.Sim.SimEnergySpentThisTurn * 5.0;
+                    }
+                    if (cIdUpper.Contains("FTL"))
+                    {
+                        int played = node.Sim != null ? node.Sim.SimCardsPlayedThisTurn : 0;
+                        if (played < (cand.CardModel.IsUpgraded ? 4 : 3)) orderBonus += 25.0;
+                        else orderBonus -= 15.0;
+                    }
+                    if (cIdUpper.Contains("COMPACT"))
+                    {
+                        int stHand = LearnedValueStore.CountStatusCardsInHand(p2);
+                        if (stHand > 0) orderBonus += 18.0 * stHand;
+                    }
+                    if (cIdUpper.Contains("SYNCHRONIZE"))
+                    {
+                        orderBonus += 30.0;
+                    }
+                    else if (cIdUpper.Contains("DUALCAST") || cIdUpper.Contains("QUADCAST") || cIdUpper.Contains("MULTI_CAST") || cIdUpper.Contains("BARRAGE") || cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
+                    {
+                        bool hasUnusedSync = false;
+                        for (int oi = 0; oi < cands.Count; oi++)
+                        {
+                            if (oi == ci) continue;
+                            if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && GetCachedUpperEntry(cands[oi].CardModel).Contains("SYNCHRONIZE"))
+                            {
+                                hasUnusedSync = true;
+                                break;
+                            }
+                        }
+                        if (hasUnusedSync) orderBonus -= 25.0;
+                    }
+                    if (cIdUpper.Contains("SIGNAL_BOOST"))
+                    {
+                        orderBonus += 20.0;
+                    }
+                    else if (cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power)
+                    {
+                        bool hasUnusedSig = false;
+                        for (int oi = 0; oi < cands.Count; oi++)
+                        {
+                            if (oi == ci) continue;
+                            if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && GetCachedUpperEntry(cands[oi].CardModel).Contains("SIGNAL_BOOST"))
+                            {
+                                hasUnusedSig = true;
+                                break;
+                            }
+                        }
+                        if (hasUnusedSig) orderBonus -= 25.0;
+                    }
+                    if (cIdUpper.Contains("BARRAGE") || cIdUpper.Contains("DUALCAST") || cIdUpper.Contains("QUADCAST") || cIdUpper.Contains("MULTI_CAST"))
+                    {
+                        if (node.Sim != null && (node.Sim.SimOrbs == null || node.Sim.SimOrbs.Count == 0))
+                        {
+                            orderBonus -= 500.0;
+                        }
+                    }
+                }
+                scored.Add(new KeyValuePair<double, NativePlannedAction>(s + orderBonus, cand));
+                if (checkSmoothBudgetInsideNode && sw != null)
+                {
+                    bool stopScoringByBudget = smoothTimeBudgetMs > 0.0
+                        && ((depth > 0 && ((ci + 1) & 15) == 0) || (isMobileSmooth && depth == 0 && ci >= 7 && ((ci + 1) & 3) == 0))
+                        && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs;
+                    if (stopScoringByBudget)
+                    {
+                        state.BeamTimeBudgetHit = true;
+                        break;
+                    }
+                }
+            }
+            if (state.BeamTimeBudgetHit && (depth > 0 || scored.Count == 0)) return;
+            scored.Sort(delegate(KeyValuePair<double, NativePlannedAction> a, KeyValuePair<double, NativePlannedAction> b)
+            {
+                return b.Key.CompareTo(a.Key);
+            });
+
+            int take = Math.Min(12, scored.Count);
+            for (int ti = 0; ti < take; ti++)
+            {
+                var chosen = scored[ti].Value;
+                var nextSim = AdvanceSimStateWithUsed(cs, p2, chosen, node.Sim, node.Used);
+                var nextUsed = new HashSet<CardModel>(node.Used);
+                if (chosen.CardModel != null) nextUsed.Add(chosen.CardModel);
+                var nextUsedPots = new HashSet<int>(node.UsedPotionSlots);
+                if (chosen.Action != null && chosen.Action.Kind == "use_potion" && chosen.PotionSlot >= 0)
+                {
+                    nextUsedPots.Add(chosen.PotionSlot);
+                }
+                var nextSteps = new List<NativePlannedAction>(node.Steps);
+                nextSteps.Add(chosen);
+                var child = new BeamNode
+                {
+                    Energy = nextSim.SimEnergy,
+                    TotalScore = node.TotalScore + scored[ti].Key,
+                    Steps = nextSteps,
+                    Used = nextUsed,
+                    UsedPotionSlots = nextUsedPots,
+                    Sim = nextSim
+                };
+                state.NodesEvaluated++;
+                double termChild = EvaluateTerminalBeamScore(cs, p2, state.StartEnergy, child);
+                long stateKey = BuildBeamStateHash(cs, p2, child);
+                double prevBest;
+                // #5.169: a potion's payoff is DEFERRED — its own step terminal is negative
+                // (it carries the conservation cost), so the greedy dominance check would
+                // prune exactly the enabler nodes that set up Gigantification / Duplicator
+                // / Blessing of the Forge. Never let dominance drop a potion branch.
+                bool childUsedPotion = chosen.Action != null && chosen.Action.Kind == "use_potion";
+                bool dominated = !childUsedPotion && state.VisitedStates.TryGetValue(stateKey, out prevBest)
+                    && prevBest >= termChild - 0.001;
+                if (!dominated)
+                {
+                    state.VisitedStates[stateKey] = termChild;
+                    state.NextBeam.Add(child);
+                }
+                state.AllCandidateNodes.Add(child);
+                if (termChild > state.BestCompleteTerminal)
+                {
+                    state.BestCompleteTerminal = termChild;
+                    state.BestComplete = child;
+                }
+                if (checkSmoothBudgetInsideNode && sw != null)
+                {
+                    bool stopExpandByBudget = smoothTimeBudgetMs > 0.0
+                        && ((depth > 0 && (state.NodesEvaluated & 15) == 0) || (isMobileSmooth && depth == 0 && ti >= 0))
+                        && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs;
+                    if (stopExpandByBudget)
+                    {
+                        state.BeamTimeBudgetHit = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        private void SortAndPruneNextBeam(CombatState cs, Player p2, BeamTimeSliceState state)
+        {
+            int startEnergy = state.StartEnergy;
+            state.NextBeam.Sort(delegate(BeamNode a, BeamNode b)
+            {
+                return EvaluateTerminalBeamScore(cs, p2, startEnergy, b)
+                    .CompareTo(EvaluateTerminalBeamScore(cs, p2, startEnergy, a));
+            });
+            if (state.NextBeam.Count > state.MaxBeamWidth)
+            {
+                state.NextBeam.RemoveRange(state.MaxBeamWidth, state.NextBeam.Count - state.MaxBeamWidth);
+            }
+            state.Beam = state.NextBeam;
+            state.NextBeam = new List<BeamNode>();
+        }
+
+        private List<NativePlannedAction> FinalizeBeamSearchState(
+            CombatState cs,
+            Player p2,
+            BeamTimeSliceState state,
+            bool isReadOnlyPreview,
+            double elapsedMs)
+        {
+            var result = new List<NativePlannedAction>();
+            int startEnergy = state.StartEnergy;
+            BeamNode rootNode = state.RootNode;
+            BeamNode bestComplete = state.BestComplete;
+            double bestCompleteTerminal = state.BestCompleteTerminal;
+            List<BeamNode> allCandidateNodes = state.AllCandidateNodes;
+            List<BeamNode> beam = state.Beam;
+            long elapsedWholeMs = (long)elapsedMs;
+
+            // ====================================================================================
+            // #5.169 Potion survival exemption.
+            // Conservation pricing says "do not spend a potion on a normal fight", which is the
+            // right default — but it is catastrophic when the CARD-ONLY line dies and a
+            // card+potion line lives. In that case the potion saves the run, so its opportunity
+            // cost is waived and that line wins outright.
+            // ====================================================================================
+            bool potionSaveUsed5226 = false;
+            if (!ActorHasEmergencySurvival(cs, p2))
+            {
+                BeamNode bestNoPotion = rootNode;
+                double bestNoPotionScore = EvaluateTerminalBeamScore(cs, p2, startEnergy, rootNode);
+                for (int ci = 0; ci < allCandidateNodes.Count; ci++)
+                {
+                    var cand0 = allCandidateNodes[ci];
+                    if (cand0 == null) continue;
+                    if (cand0.Sim != null && cand0.Sim.SimPotionsUsedCount > 0) continue;
+                    double s0 = EvaluateTerminalBeamScore(cs, p2, startEnergy, cand0);
+                    if (s0 > bestNoPotionScore)
+                    {
+                        bestNoPotionScore = s0;
+                        bestNoPotion = cand0;
+                    }
+                }
+
+                if (!DoesBeamNodeSurvive(cs, p2, bestNoPotion))
+                {
+                    BeamNode potionSave = null;
+                    double potionSaveScore = double.MinValue;
+                    for (int ci = 0; ci < allCandidateNodes.Count; ci++)
+                    {
+                        var cand1 = allCandidateNodes[ci];
+                        if (cand1 == null || cand1.Sim == null || cand1.Sim.SimPotionsUsedCount <= 0) continue;
+                        if (!DoesBeamNodeSurvive(cs, p2, cand1)) continue;
+                        // Waive the conservation cost: this line is the one that lives.
+                        double s1 = EvaluateTerminalBeamScore(cs, p2, startEnergy, cand1) + cand1.Sim.SimPotionOpportunityCost;
+                        if (s1 > potionSaveScore)
+                        {
+                            potionSaveScore = s1;
+                            potionSave = cand1;
+                        }
+                    }
+                    if (potionSave != null)
+                    {
+                        bestComplete = potionSave;
+                        bestCompleteTerminal = potionSaveScore;
+                        potionSaveUsed5226 = true;
+                        try
+                        {
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                "[AiTeammate][PotionSave] turn={0} actor={1} potions={2} score={3:F1} reason=card-only-line-dies",
+                                cs != null ? cs.RoundNumber : 0,
+                                ResolveActorTag(cs, p2),
+                                potionSave.Sim != null ? potionSave.Sim.SimPotionsUsedCount : 0,
+                                potionSaveScore));
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            // ====================================================================================
+            // #5.168 "Last Stand" (殊死一搏) mode.
+            // If NO searched sequence can survive this turn (and the actor has no potion /
+            // Intangible / Buffer escape), the normal terminal model is actively harmful: it
+            // spends the whole turn on personal Block that still ends in death. Re-rank every
+            // candidate sequence by TEAM-WINNING impact instead (kills, damage, debuffs that
+            // protect the surviving teammate, ally support), with all personal survival terms
+            // dropped to 0.0.
+            // ====================================================================================
+            bool anySurvivingSequence = ActorHasEmergencySurvival(cs, p2);
+            if (!anySurvivingSequence)
+            {
+                for (int ci = 0; ci < allCandidateNodes.Count; ci++)
+                {
+                    if (DoesBeamNodeSurvive(cs, p2, allCandidateNodes[ci])) { anySurvivingSequence = true; break; }
+                }
+            }
+            if (!anySurvivingSequence)
+            {
+                for (int bi = 0; bi < beam.Count; bi++)
+                {
+                    if (DoesBeamNodeSurvive(cs, p2, beam[bi])) { anySurvivingSequence = true; break; }
+                }
+            }
+            if (!anySurvivingSequence && DoesBeamNodeSurvive(cs, p2, beam.Count > 0 ? beam[0] : bestComplete))
+            {
+                anySurvivingSequence = true;
+            }
+
+            CombatCrossAttnReranker5_226.RerankTraceSummary xrayRerankTrace = null;
+            List<BeamNode> xrayTopKCands = null;
+            List<double> xrayTopKScores = null;
+            bool traceCandidatesActive = !isReadOnlyPreview && BattleTraceRecorder.IsRecording;
+            bool xrayEnabled = !isReadOnlyPreview && FlowCoordinator.IsDecisionXrayLogEffective();
+            int decisionSeq = -1;
+            if (!isReadOnlyPreview && (traceCandidatesActive || HeadlessClimbRuntime.IsHeadlessActive))
+            {
+                decisionSeq = NextDecisionSeqForTraceOrHeadless(cs, p2 != null ? p2.NetId : 0UL);
+            }
+
+            bool counterfactualForced = false;
+            if (!isReadOnlyPreview && HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                string forceRaw = null;
+                try { forceRaw = System.Environment.GetEnvironmentVariable(EnvForceBranch); }
+                catch { forceRaw = null; }
+                if (!string.IsNullOrEmpty(forceRaw))
+                {
+                    CounterfactualBranchSpec forceSpec;
+                    int curTurn = cs != null ? cs.RoundNumber : 0;
+                    ulong curActorId = p2 != null ? p2.NetId : 0UL;
+                    if (TryParseForceBranchSpec(forceRaw, out forceSpec)
+                        && forceSpec.Turn == curTurn
+                        && forceSpec.ActorNetId == curActorId
+                        && forceSpec.DecisionSeq == decisionSeq)
+                    {
+                        List<double> cfScores;
+                        int needK = Math.Max(12, forceSpec.CandRank + 1);
+                        var cfCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out cfScores, needK);
+                        BeamNode forcedNode;
+                        int forcedRank;
+                        if (TryMatchAndSelectCounterfactualBranch(
+                            true, forceRaw, curTurn, curActorId, decisionSeq, cfCands, out forcedNode, out forcedRank))
+                        {
+                            bestComplete = forcedNode;
+                            counterfactualForced = true;
+                            if (xrayEnabled || traceCandidatesActive)
+                            {
+                                xrayTopKCands = cfCands;
+                                xrayTopKScores = cfScores;
+                            }
+                            try
+                            {
+                                BattleTraceRecorder.SafePrint(string.Format(
+                                    System.Globalization.CultureInfo.InvariantCulture,
+                                    "[AiTeammate][Counterfactual] forced branch turn={0} actor={1} rank={2} chosen_steps={3} seq={4}",
+                                    curTurn, curActorId, forcedRank, FormatBeamStepsForLog(cs, forcedNode), decisionSeq));
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+
+            if (counterfactualForced)
+            {
+                // Counterfactual branch override selected; skip LastStand and CrossAttn rerank.
+            }
+            else if (!anySurvivingSequence)
+            {
+                BeamNode lastStandBest = bestComplete;
+                double lastStandBestScore = EvaluateLastStandBeamScore(cs, p2, startEnergy, bestComplete);
+                for (int ci = 0; ci < allCandidateNodes.Count; ci++)
+                {
+                    var cand = allCandidateNodes[ci];
+                    if (cand == null) continue;
+                    double s = EvaluateLastStandBeamScore(cs, p2, startEnergy, cand);
+                    if (s > lastStandBestScore)
+                    {
+                        lastStandBestScore = s;
+                        lastStandBest = cand;
+                    }
+                }
+                bestComplete = lastStandBest;
+                try
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][LastStand] turn={0} actor={1} hp={2} candidates={3} best_score={4:F1} steps={5} reason=no-surviving-sequence",
+                        cs != null ? cs.RoundNumber : 0,
+                        ResolveActorTag(cs, p2),
+                        p2 != null && p2.Creature != null ? p2.Creature.CurrentHp : 0,
+                        allCandidateNodes.Count,
+                        lastStandBestScore,
+                        bestComplete != null && bestComplete.Steps != null ? bestComplete.Steps.Count : 0));
+                }
+                catch { }
+            }
+            else if (FlowCoordinator.IsHighPerformanceCombatAiEffective() && !potionSaveUsed5226)
+            {
+                if (PairwiseReranker5_315.IsEnabled())
+                {
+                    List<double> topKScores;
+                    var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
+                    if (topKCands.Count > 0)
+                    {
+                        BeamNode rerankedWinner;
+                        if (xrayEnabled || traceCandidatesActive)
+                        {
+                            xrayTopKCands = topKCands;
+                            xrayTopKScores = topKScores;
+                            rerankedWinner = PairwiseReranker5_315.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
+                        }
+                        else
+                        {
+                            rerankedWinner = PairwiseReranker5_315.RerankTopK(cs, p2, topKCands, topKScores);
+                        }
+                        if (rerankedWinner != null) bestComplete = rerankedWinner;
+                    }
+                }
+                else
+                {
+                    CombatCrossAttnReranker5_226.MaybeReload();
+                    if (CombatCrossAttnReranker5_226.IsLoaded)
+                    {
+                        List<double> topKScores;
+                        var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
+                        if (topKCands.Count > 0)
+                        {
+                            BeamNode rerankedWinner;
+                            if (xrayEnabled || traceCandidatesActive)
+                            {
+                                xrayTopKCands = topKCands;
+                                xrayTopKScores = topKScores;
+                                rerankedWinner = CombatCrossAttnReranker5_226.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
+                            }
+                            else
+                            {
+                                rerankedWinner = CombatCrossAttnReranker5_226.RerankTopK(cs, p2, topKCands, topKScores);
+                            }
+                            if (rerankedWinner != null) bestComplete = rerankedWinner;
+                        }
+                    }
+                }
+            }
+
+            state.BestComplete = bestComplete;
+            state.BestCompleteTerminal = bestCompleteTerminal;
+
+            if (traceCandidatesActive)
+            {
+                try
+                {
+                    EmitBeamCandidatesToTrace(cs, p2, startEnergy, state.NodesEvaluated, elapsedWholeMs,
+                        bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode, decisionSeq);
+                }
+                catch (Exception exTrace)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Trace] EmitBeamCandidatesToTrace failed: " + exTrace.Message);
+                }
+            }
+
+            if (xrayEnabled)
+            {
+                try
+                {
+                    EmitDecisionXrayLog(cs, p2, state.ActorTag, startEnergy, state.CurStars, state.MaxBeamWidth, state.NodesEvaluated,
+                        elapsedWholeMs, bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace,
+                        allCandidateNodes, rootNode);
+                }
+                catch { }
+            }
+
+            for (int i = 0; i < bestComplete.Steps.Count; i++)
+            {
+                bestComplete.Steps[i].Action.Ord = i;
+                result.Add(bestComplete.Steps[i]);
+            }
+
+            if (!isReadOnlyPreview && !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+            {
+                if (bestComplete != null && Math.Abs(bestComplete.LastEvalCrossTurnAdj) > 1e-6)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        "[AiTeammate][CrossTurn] turn={0} actor={1} crossTurnAdj={2:F2} netHpLoss={3:F1} isBossOrElite={4}",
+                        cs.RoundNumber,
+                        state.ActorTag,
+                        bestComplete.LastEvalCrossTurnAdj,
+                        bestComplete.LastEvalNetHpLoss,
+                        bestComplete.LastEvalIsBossOrElite ? 1 : 0));
+                }
+                CoopIntentBlackboard5_320.PublishPlanIntent(
+                    cs, p2,
+                    bestComplete != null ? bestComplete.Sim : null,
+                    bestComplete != null ? bestComplete.Steps : null);
+            }
+
+            PerfDiagTracker.RecordBeamSearch(elapsedMs, state.NodesEvaluated);
+            // #5.152 Capture SearchTreeDebugSnapshot for live Godot inspector UI
+            SearchTreeDebugSnapshot capturedSnap = null;
+            if (FlowCoordinator.ShowSearchTreeUi || HeadlessClimbRuntime.IsHeadlessActive)
+            {
+                try
+                {
+                    capturedSnap = CaptureSearchTreeSnapshot(cs, p2, startEnergy, bestComplete, allCandidateNodes, state.NodesEvaluated, elapsedWholeMs);
+                }
+                catch { }
+            }
+
+            if (TestPlayableOverride == null)
+            {
+                var cachedList = new List<NativePlannedAction>(result.Count + 1);
+                for (int i = 0; i < result.Count; i++) cachedList.Add(result[i]);
+                cachedList.Add(new NativePlannedAction
+                {
+                    CardModel = null,
+                    TargetCreature = null,
+                    Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = result.Count }
+                });
+                _cachedPlansByActor[state.ActorTag] = new CachedTurnPlan
+                {
+                    CombatRef = cs,
+                    RoundNumber = cs.RoundNumber,
+                    ExactSig = state.ExactSig,
+                    EnemiesSig = state.EnemiesSig,
+                    PowersSig = state.PowersSig,
+                    Energy = state.CurEnergy,
+                    Stars = state.CurStars,
+                    HandCardKeys = state.HandCardKeys,
+                    PlannedActions = cachedList,
+                    ConsumedSteps = 0,
+                    Snapshot = capturedSnap
+                };
+            }
+
+            state.ResultPlan = result;
+            state.Status = TimeSliceSearchStatus.Completed;
+            return result;
+        }
+
         public List<NativePlannedAction> DecideLiveDetailed(CombatState cs, Player p2)
         {
             return DecideLiveDetailedCore(cs, p2, false);
@@ -7959,676 +8794,32 @@ namespace AiTeammate
                 try
                 {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var rootSim = new LearnedValueStore.SimCombatOverlay { SimEnergy = p2.PlayerCombatState.Energy };
-                // #5.147: seed the Silent state from the live board so the very first simulated card
-                // is already scored with Accelerant / Envenom / Accuracy / PhantomBlades / Burst live.
-                try
-                {
-                    if (p2.Creature != null)
-                    {
-                        rootSim.SimPoisonExtraTicks = LearnedValueStore.GetPowerAmount(p2.Creature, "ACCELERANT");
-                        rootSim.SimEnvenomAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "ENVENOM");
-                        rootSim.SimAccuracyAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "ACCURACY");
-                        rootSim.SimAfterimageAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "AFTERIMAGE");
-                        rootSim.SimPhantomBladesAmount = LearnedValueStore.GetPowerAmount(p2.Creature, "PHANTOM_BLADES");
-                        // #5.176: seed the PhantomBlades gate from LIVE History.CardPlaysFinished so
-                        // the first simulated Shiv already knows whether this turn's +Amount is spent.
-                        int shivThisTurn, shivThisCombat;
-                        LearnedValueStore.CountPlayedShivsFromHistory(p2, out shivThisTurn, out shivThisCombat);
-                        rootSim.SimShivsPlayedThisTurn = shivThisTurn;
-                        rootSim.SimShivsPlayedThisCombat = shivThisCombat;
-                        if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
-                        {
-                            int rootCardsTurn, rootAttacksTurn, rootSkillsTurn;
-                            LearnedValueStore.CountPlayedCardsByTypeFromHistory(cs, p2, out rootCardsTurn, out rootAttacksTurn, out rootSkillsTurn);
-                            rootSim.SimCardsPlayedThisTurn = rootCardsTurn;
-                            rootSim.SimRootCardsPlayedThisTurn = rootCardsTurn;
-                            rootSim.SimAttacksPlayedThisTurn = rootAttacksTurn;
-                            rootSim.SimRootAttacksPlayedThisTurn = rootAttacksTurn;
-                            rootSim.SimSkillsPlayedThisTurn = rootSkillsTurn;
-                            rootSim.SimRootSkillsPlayedThisTurn = rootSkillsTurn;
-                        }
-                        rootSim.SimBurstRemaining = LearnedValueStore.GetPowerAmount(p2.Creature, "BURST");
-                        rootSim.SimBurstActive = rootSim.SimBurstRemaining > 0;
-                        rootSim.SimSeekingEdge = LearnedValueStore.HasPowerExact(p2.Creature, "SEEKING_EDGE_POWER", "SeekingEdgePower");
-                        rootSim.SimFreeCardStacks = LearnedValueStore.GetPowerAmountExact(p2.Creature, "FREE_CARD_POWER", "FreeCardPower");
-                        rootSim.SimSignalBoostLeft = LearnedValueStore.GetPowerAmountExact(p2.Creature, "SIGNAL_BOOST_POWER", "SignalBoostPower");
-                        rootSim.SimKiVerseLeft = LearnedValueStore.GetPowerAmountExact(p2.Creature, "KI_VERSE_POWER", "KiVersePower");
-                        var encPw = LearnedValueStore.FindPowerExact(p2.Creature, "EncorePower");
-                        if (encPw != null && encPw.Amount > 0)
-                        {
-                            int playsRem = (int)LearnedValueStore.ReadPowerDynamicDouble(encPw, "PlaysRemaining", encPw.Amount);
-                            rootSim.SimEncoreBudgetLeft = Math.Max(0, playsRem);
-                        }
-                    }
-                    rootSim.SimStars = LearnedValueStore.GetActorAvailableStars(p2, null);
-                    rootSim.SimOstyAlive = LearnedValueStore.GetActorOstyAlive(p2, null);
-                    rootSim.SimOstyHp = LearnedValueStore.GetActorOstyHp(p2, null);
-                    // #5.191: seed the simulated MaxHp so PROTECTOR sees the live body plus any
-                    // summons this sequence performs; the growth counter starts at zero per turn.
-                    rootSim.SimOstyMaxHp = LearnedValueStore.GetActorOstyMaxHp(p2, null);
-                    rootSim.SimOstyGrowthThisTurn = 0;
-                    LearnedValueStore.EnsureSimOrbsInitialized(p2, rootSim);
-                }
-                catch { }
-                if (FoolCombatTracker.IsFoolPlayer(p2))
-                {
-                    var foolSnap = FoolCombatTracker.GetSnapshot(cs, p2);
-                    rootSim.SimFoolActive = true;
-                    rootSim.SimArrowsReady = foolSnap.ArrowsReady;
-                    rootSim.SimArrowsMax = foolSnap.ArrowsMax;
-                    rootSim.SimAtkSinceImpale = foolSnap.AttackCountSinceImpale;
-                    rootSim.SimArrowsDestroyed = foolSnap.ArrowsDestroyed;
-                    rootSim.SimPlayedWahThisTurn = foolSnap.WahCount;
-                    rootSim.SimPlayedChoThisTurn = foolSnap.ChoCount;
-                    rootSim.SimPlayedKiThisTurn = foolSnap.KiCount;
-                    rootSim.SimMelodiesThisTurn = foolSnap.MelodiesThisTurn > 0
-                        ? foolSnap.MelodiesThisTurn
-                        : foolSnap.WahCount + foolSnap.ChoCount + foolSnap.KiCount;
-                    rootSim.SimSorrowInHand = foolSnap.SorrowHand;
-                    rootSim.SimJoyInHand = foolSnap.JoyHand;
-                }
-
-                var beam = new List<BeamNode>();
-                beam.Add(new BeamNode
-                {
-                    Energy = p2.PlayerCombatState.Energy,
-                    TotalScore = 0.0,
-                    Steps = new List<NativePlannedAction>(),
-                    Used = new HashSet<CardModel>(),
-                    UsedPotionSlots = new HashSet<int>(),
-                    Sim = rootSim
-                });
-
-                int startEnergy = p2.PlayerCombatState.Energy;
-                BeamNode bestComplete = beam[0];
-                // #5.169: the bare "play nothing" node, kept for the potion survival exemption.
-                BeamNode rootNode = beam[0];
+                var rootSim = BuildRootSimOverlay(cs, p2);
                 var prevBeamRootCache = LearnedValueStore.BeginBeamRootCache(cs, p2);
                 try
                 {
-                double bestCompleteTerminal = EvaluateTerminalBeamScore(cs, p2, startEnergy, bestComplete);
-                var allCandidateNodes = new List<BeamNode>();
-                var visitedStates = new Dictionary<long, double>();
-                visitedStates[BuildBeamStateHash(cs, p2, beam[0])] = bestCompleteTerminal;
-                int nodesEvaluated = 1;
-                int maxBeamNodes, maxBeamWidth;
-                GetEffectiveBeamBudget(cs, out maxBeamNodes, out maxBeamWidth);
-                double smoothTimeBudgetMs = GetEffectiveBeamTimeBudgetMs();
-                bool enforceLegacyWallCap = !HeadlessClimbRuntime.IsHeadlessActive;
-                bool isMobileSmooth = IsMobileSmoothCombatAiActive();
-                bool beamTimeBudgetHit = false;
-                int maxDepth = Math.Min(10, p2.PlayerCombatState.Hand.Cards.Count + (p2.PotionSlots != null ? p2.PotionSlots.Count : 0));
-                for (int depth = 0; depth < maxDepth; depth++)
+                BeamTimeSliceState state = InitializeBeamSearchStateCore(
+                    cs, p2, actorTag, curEnergy, curStars, handCardKeys,
+                    exactSig, enemiesSig, powersSig, bbSig5320, isReadOnlyPreview, rootSim);
+                for (state.Depth = 0; state.Depth < state.MaxDepth; state.Depth++)
                 {
-                    if (depth > 0 && ((enforceLegacyWallCap && sw.ElapsedMilliseconds >= 350) || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
-                    if (depth > 0 && smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs) break;
-                    var nextBeam = new List<BeamNode>();
-                    for (int bi = 0; bi < beam.Count; bi++)
+                    if (state.Depth > 0 && ((state.EnforceLegacyWallCap && sw.ElapsedMilliseconds >= 350) || state.NodesEvaluated >= state.MaxBeamNodes || state.BeamTimeBudgetHit)) break;
+                    if (state.Depth > 0 && state.SmoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= state.SmoothTimeBudgetMs) break;
+                    state.NextBeam = new List<BeamNode>();
+                    for (state.Bi = 0; state.Bi < state.Beam.Count; state.Bi++)
                     {
-                        BeamNode node = beam[bi];
-                        if (depth > 0 && ((enforceLegacyWallCap && sw.ElapsedMilliseconds >= 350) || nodesEvaluated >= maxBeamNodes || beamTimeBudgetHit)) break;
-                        if (depth > 0 && smoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs)
+                        if (state.Depth > 0 && ((state.EnforceLegacyWallCap && sw.ElapsedMilliseconds >= 350) || state.NodesEvaluated >= state.MaxBeamNodes || state.BeamTimeBudgetHit)) break;
+                        if (state.Depth > 0 && state.SmoothTimeBudgetMs > 0.0 && sw.Elapsed.TotalMilliseconds >= state.SmoothTimeBudgetMs)
                         {
-                            beamTimeBudgetHit = true;
+                            state.BeamTimeBudgetHit = true;
                             break;
                         }
-                        var cands = ExpandCandidates(cs, p2, node.Sim, node.Used, node.UsedPotionSlots, node.Steps.Count);
-                        if (cands.Count == 0)
-                        {
-                            double termNode = EvaluateTerminalBeamScore(cs, p2, startEnergy, node);
-                            if (termNode > bestCompleteTerminal)
-                            {
-                                bestCompleteTerminal = termNode;
-                                bestComplete = node;
-                            }
-                            continue;
-                        }
-
-                        var scored = new List<KeyValuePair<double, NativePlannedAction>>();
-                        for (int ci = 0; ci < cands.Count; ci++)
-                        {
-                            var cand = cands[ci];
-                            double s;
-                            double orderBonus = 0.0;
-                            bool candIsAmp = IsVulnerableOrAmpAction(cand);
-                            bool candHeavyAtk = false;
-                            double candDmg = 0.0;
-                            if (cand.Action != null && cand.Action.Kind == "use_potion" && cand.PotionModel != null)
-                            {
-                                s = LearnedValueStore.ScoreCombatPotionUse(cs, p2, cand.PotionModel, cand.PotionSlot, cand.TargetCreature, node.Sim);
-                                // #5.182: KeepTier tie-break from the full registry; hard vetoes
-                                // were already applied when this candidate branch was expanded.
-                                if (cand.PotionModel.Id != null)
-                                    s += (PotionTactics.RetentionTier(cand.PotionModel.Id.ToString()) - 50) * 0.05;
-                            }
-                            else
-                            {
-                                s = LearnedValueStore.ScoreCombatCardPlay(cs, p2, cand.CardModel, cand.TargetCreature, node.Sim);
-                                orderBonus = (depth == 0 ? GetCardOrderPriority(cand.CardModel) * 0.45 : 0.0);
-                                candDmg = LearnedValueStore.EstimateCardEffectiveDamage(cand.CardModel, p2, cand.TargetCreature, 1, node.Sim, node.Energy);
-                                candHeavyAtk = !candIsAmp && cand.CardModel != null && cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && candDmg >= 8.0;
-                                // #5.183 Task 2.3: explicit 717-card ordering gate. ScoreCombatCardPlay
-                                // already prices the card; this term only sharpens play order (enablers
-                                // before payoffs) inside the beam so RADIATE/LUNAR_BLAST/Doom/Fool
-                                // payoffs are not selected ahead of the cards that create their resource.
-                                try
-                                {
-                                    double c717Order = LearnedValueStore.ScoreCard717Tactics(cs, p2, cand.CardModel,
-                                        cand.TargetCreature, node.Sim, candDmg, 0.0,
-                                        LearnedValueStore.GetCardHitCount(cand.CardModel, p2, node.Sim, node.Energy),
-                                        LearnedValueStore.CountAliveEnemies(cs), node.Energy);
-                                    orderBonus += Math.Max(-10.0, Math.Min(18.0, c717Order * 0.18));
-                                }
-                                catch { }
-                                // #5.139 SlowPower ordering: cheap light cards / utility first to pile up the
-                                // +10%-per-card multiplier, heavy hits last so they eat the full bonus.
-                                if (cand.CardModel != null && cand.TargetCreature != null && LearnedValueStore.EnemyHasSlowPower(cand.TargetCreature))
-                                {
-                                    int candCost = 1;
-                                    try { if (cand.CardModel.EnergyCost != null) candCost = Math.Max(0, cand.CardModel.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All)); } catch { }
-                                    int candHits = LearnedValueStore.GetCardHitCount(cand.CardModel, p2, node.Sim, node.Energy);
-                                    if (candHeavyAtk) orderBonus += 7.0 * depth;
-                                    else if (candCost <= 1 && candDmg > 0.0) orderBonus += 10.0;
-                                    else if (cand.CardModel.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack) orderBonus += 6.0;
-                                    if (candHits >= 2) orderBonus += 4.0 * Math.Min(4, candHits);
-                                }
-                            }
-
-                            bool targetAlreadyAmped = cand.TargetCreature != null &&
-                                (LearnedValueStore.HasPowerEntry(cand.TargetCreature, "VULNERABLE") ||
-                                 (node.Sim != null && node.Sim.SimAddedVulnerable.Contains(cand.TargetCreature)));
-                            bool priorHeavyAtk = false;
-                            for (int si = 0; si < node.Steps.Count; si++)
-                            {
-                                var prevStep = node.Steps[si];
-                                if (prevStep == null || prevStep.CardModel == null) continue;
-                                if (!IsVulnerableOrAmpAction(prevStep) && prevStep.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack &&
-                                    (cand.TargetCreature == null || prevStep.TargetCreature == null || prevStep.TargetCreature == cand.TargetCreature))
-                                {
-                                    priorHeavyAtk = true;
-                                    break;
-                                }
-                            }
-                            bool unusedAmpAvail = false;
-                            for (int oi = 0; oi < cands.Count; oi++)
-                            {
-                                if (oi == ci) continue;
-                                if (IsVulnerableOrAmpAction(cands[oi]) &&
-                                    (cands[oi].TargetCreature == null || cand.TargetCreature == null || cands[oi].TargetCreature == cand.TargetCreature))
-                                {
-                                    unusedAmpAvail = true;
-                                    break;
-                                }
-                            }
-                            bool candKillsTargetWithoutAmp = false;
-                            if (!candIsAmp && cand.CardModel != null && cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack
-                                && cand.TargetCreature != null)
-                            {
-                                int tgtRemEff = GetSimRemainingDirectHp(cand.TargetCreature, node.Sim);
-                                if (tgtRemEff > 0 && (int)Math.Floor(candDmg + 1e-6) >= tgtRemEff)
-                                {
-                                    candKillsTargetWithoutAmp = true;
-                                }
-                            }
-                            orderBonus += EvaluateSequenceOrderAdjustment(candIsAmp, candHeavyAtk, targetAlreadyAmped, priorHeavyAtk, unusedAmpAvail && !candKillsTargetWithoutAmp);
-
-                            // Directive #5.160 Defect sequencing rules: HelixDrill, FTL, Compact, Synchronize, SignalBoost, Barrage/Dualcast
-                            if (cand.CardModel != null && cand.CardModel.Id != null)
-                            {
-                                string cIdUpper = GetCachedUpperEntry(cand.CardModel);
-                                if (cIdUpper.Contains("HELIX_DRILL"))
-                                {
-                                    if (node.Sim != null && node.Sim.SimEnergySpentThisTurn == 0) orderBonus -= 500.0;
-                                    else if (node.Sim != null && node.Sim.SimEnergySpentThisTurn >= 2) orderBonus += 25.0 + node.Sim.SimEnergySpentThisTurn * 5.0;
-                                }
-                                if (cIdUpper.Contains("FTL"))
-                                {
-                                    int played = node.Sim != null ? node.Sim.SimCardsPlayedThisTurn : 0;
-                                    if (played < (cand.CardModel.IsUpgraded ? 4 : 3)) orderBonus += 25.0;
-                                    else orderBonus -= 15.0;
-                                }
-                                if (cIdUpper.Contains("COMPACT"))
-                                {
-                                    int stHand = LearnedValueStore.CountStatusCardsInHand(p2);
-                                    if (stHand > 0) orderBonus += 18.0 * stHand;
-                                }
-                                if (cIdUpper.Contains("SYNCHRONIZE"))
-                                {
-                                    orderBonus += 30.0;
-                                }
-                                else if (cIdUpper.Contains("DUALCAST") || cIdUpper.Contains("QUADCAST") || cIdUpper.Contains("MULTI_CAST") || cIdUpper.Contains("BARRAGE") || cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack)
-                                {
-                                    bool hasUnusedSync = false;
-                                    for (int oi = 0; oi < cands.Count; oi++)
-                                    {
-                                        if (oi == ci) continue;
-                                        if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && GetCachedUpperEntry(cands[oi].CardModel).Contains("SYNCHRONIZE"))
-                                        {
-                                            hasUnusedSync = true;
-                                            break;
-                                        }
-                                    }
-                                    if (hasUnusedSync) orderBonus -= 25.0;
-                                }
-                                if (cIdUpper.Contains("SIGNAL_BOOST"))
-                                {
-                                    orderBonus += 20.0;
-                                }
-                                else if (cand.CardModel.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power)
-                                {
-                                    bool hasUnusedSig = false;
-                                    for (int oi = 0; oi < cands.Count; oi++)
-                                    {
-                                        if (oi == ci) continue;
-                                        if (cands[oi].CardModel != null && cands[oi].CardModel.Id != null && GetCachedUpperEntry(cands[oi].CardModel).Contains("SIGNAL_BOOST"))
-                                        {
-                                            hasUnusedSig = true;
-                                            break;
-                                        }
-                                    }
-                                    if (hasUnusedSig) orderBonus -= 25.0;
-                                }
-                                if (cIdUpper.Contains("BARRAGE") || cIdUpper.Contains("DUALCAST") || cIdUpper.Contains("QUADCAST") || cIdUpper.Contains("MULTI_CAST"))
-                                {
-                                    if (node.Sim != null && (node.Sim.SimOrbs == null || node.Sim.SimOrbs.Count == 0))
-                                    {
-                                        orderBonus -= 500.0;
-                                    }
-                                }
-                            }
-                            scored.Add(new KeyValuePair<double, NativePlannedAction>(s + orderBonus, cand));
-                            bool stopScoringByBudget = smoothTimeBudgetMs > 0.0
-                                && ((depth > 0 && ((ci + 1) & 15) == 0) || (isMobileSmooth && depth == 0 && ci >= 7 && ((ci + 1) & 3) == 0))
-                                && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs;
-                            if (stopScoringByBudget)
-                            {
-                                beamTimeBudgetHit = true;
-                                break;
-                            }
-                        }
-                        if (beamTimeBudgetHit && (depth > 0 || scored.Count == 0)) break;
-                        scored.Sort(delegate(KeyValuePair<double, NativePlannedAction> a, KeyValuePair<double, NativePlannedAction> b)
-                        {
-                            return b.Key.CompareTo(a.Key);
-                        });
-
-                        int take = Math.Min(12, scored.Count);
-                        for (int ti = 0; ti < take; ti++)
-                        {
-                            var chosen = scored[ti].Value;
-                            var nextSim = AdvanceSimStateWithUsed(cs, p2, chosen, node.Sim, node.Used);
-                            var nextUsed = new HashSet<CardModel>(node.Used);
-                            if (chosen.CardModel != null) nextUsed.Add(chosen.CardModel);
-                            var nextUsedPots = new HashSet<int>(node.UsedPotionSlots);
-                            if (chosen.Action != null && chosen.Action.Kind == "use_potion" && chosen.PotionSlot >= 0)
-                            {
-                                nextUsedPots.Add(chosen.PotionSlot);
-                            }
-                            var nextSteps = new List<NativePlannedAction>(node.Steps);
-                            nextSteps.Add(chosen);
-                            var child = new BeamNode
-                            {
-                                Energy = nextSim.SimEnergy,
-                                TotalScore = node.TotalScore + scored[ti].Key,
-                                Steps = nextSteps,
-                                Used = nextUsed,
-                                UsedPotionSlots = nextUsedPots,
-                                Sim = nextSim
-                            };
-                            nodesEvaluated++;
-                            double termChild = EvaluateTerminalBeamScore(cs, p2, startEnergy, child);
-                            long stateKey = BuildBeamStateHash(cs, p2, child);
-                            double prevBest;
-                            // #5.169: a potion's payoff is DEFERRED — its own step terminal is negative
-                            // (it carries the conservation cost), so the greedy dominance check would
-                            // prune exactly the enabler nodes that set up Gigantification / Duplicator
-                            // / Blessing of the Forge. Never let dominance drop a potion branch.
-                            bool childUsedPotion = chosen.Action != null && chosen.Action.Kind == "use_potion";
-                            bool dominated = !childUsedPotion && visitedStates.TryGetValue(stateKey, out prevBest)
-                                && prevBest >= termChild - 0.001;
-                            if (!dominated)
-                            {
-                                visitedStates[stateKey] = termChild;
-                                nextBeam.Add(child);
-                            }
-                            allCandidateNodes.Add(child);
-                            if (termChild > bestCompleteTerminal)
-                            {
-                                bestCompleteTerminal = termChild;
-                                bestComplete = child;
-                            }
-                            bool stopExpandByBudget = smoothTimeBudgetMs > 0.0
-                                && ((depth > 0 && (nodesEvaluated & 15) == 0) || (isMobileSmooth && depth == 0 && ti >= 0))
-                                && sw.Elapsed.TotalMilliseconds >= smoothTimeBudgetMs;
-                            if (stopExpandByBudget)
-                            {
-                                beamTimeBudgetHit = true;
-                                break;
-                            }
-                        }
+                        ExpandAndScoreSingleBeamNode(cs, p2, state, state.Beam[state.Bi], sw, true);
                     }
-                    if (beamTimeBudgetHit || nextBeam.Count == 0) break;
-                    nextBeam.Sort(delegate(BeamNode a, BeamNode b)
-                    {
-                        return EvaluateTerminalBeamScore(cs, p2, startEnergy, b)
-                            .CompareTo(EvaluateTerminalBeamScore(cs, p2, startEnergy, a));
-                    });
-                    if (nextBeam.Count > maxBeamWidth) nextBeam.RemoveRange(maxBeamWidth, nextBeam.Count - maxBeamWidth);
-                    beam = nextBeam;
+                    if (state.BeamTimeBudgetHit || state.NextBeam.Count == 0) break;
+                    SortAndPruneNextBeam(cs, p2, state);
                 }
-
-                // ====================================================================================
-                // #5.169 Potion survival exemption.
-                // Conservation pricing says "do not spend a potion on a normal fight", which is the
-                // right default — but it is catastrophic when the CARD-ONLY line dies and a
-                // card+potion line lives. In that case the potion saves the run, so its opportunity
-                // cost is waived and that line wins outright.
-                // ====================================================================================
-                bool potionSaveUsed5226 = false;
-                if (!ActorHasEmergencySurvival(cs, p2))
-                {
-                    BeamNode bestNoPotion = rootNode;
-                    double bestNoPotionScore = EvaluateTerminalBeamScore(cs, p2, startEnergy, rootNode);
-                    for (int ci = 0; ci < allCandidateNodes.Count; ci++)
-                    {
-                        var cand0 = allCandidateNodes[ci];
-                        if (cand0 == null) continue;
-                        if (cand0.Sim != null && cand0.Sim.SimPotionsUsedCount > 0) continue;
-                        double s0 = EvaluateTerminalBeamScore(cs, p2, startEnergy, cand0);
-                        if (s0 > bestNoPotionScore)
-                        {
-                            bestNoPotionScore = s0;
-                            bestNoPotion = cand0;
-                        }
-                    }
-
-                    if (!DoesBeamNodeSurvive(cs, p2, bestNoPotion))
-                    {
-                        BeamNode potionSave = null;
-                        double potionSaveScore = double.MinValue;
-                        for (int ci = 0; ci < allCandidateNodes.Count; ci++)
-                        {
-                            var cand1 = allCandidateNodes[ci];
-                            if (cand1 == null || cand1.Sim == null || cand1.Sim.SimPotionsUsedCount <= 0) continue;
-                            if (!DoesBeamNodeSurvive(cs, p2, cand1)) continue;
-                            // Waive the conservation cost: this line is the one that lives.
-                            double s1 = EvaluateTerminalBeamScore(cs, p2, startEnergy, cand1) + cand1.Sim.SimPotionOpportunityCost;
-                            if (s1 > potionSaveScore)
-                            {
-                                potionSaveScore = s1;
-                                potionSave = cand1;
-                            }
-                        }
-                        if (potionSave != null)
-                        {
-                            bestComplete = potionSave;
-                            bestCompleteTerminal = potionSaveScore;
-                            potionSaveUsed5226 = true;
-                            try
-                            {
-                                BattleTraceRecorder.SafePrint(string.Format(
-                                    "[AiTeammate][PotionSave] turn={0} actor={1} potions={2} score={3:F1} reason=card-only-line-dies",
-                                    cs != null ? cs.RoundNumber : 0,
-                                    ResolveActorTag(cs, p2),
-                                    potionSave.Sim != null ? potionSave.Sim.SimPotionsUsedCount : 0,
-                                    potionSaveScore));
-                            }
-                            catch { }
-                        }
-                    }
-                }
-
-                // ====================================================================================
-                // #5.168 "Last Stand" (殊死一搏) mode.
-                // If NO searched sequence can survive this turn (and the actor has no potion /
-                // Intangible / Buffer escape), the normal terminal model is actively harmful: it
-                // spends the whole turn on personal Block that still ends in death. Re-rank every
-                // candidate sequence by TEAM-WINNING impact instead (kills, damage, debuffs that
-                // protect the surviving teammate, ally support), with all personal survival terms
-                // dropped to 0.0.
-                // ====================================================================================
-                bool anySurvivingSequence = ActorHasEmergencySurvival(cs, p2);
-                if (!anySurvivingSequence)
-                {
-                    for (int ci = 0; ci < allCandidateNodes.Count; ci++)
-                    {
-                        if (DoesBeamNodeSurvive(cs, p2, allCandidateNodes[ci])) { anySurvivingSequence = true; break; }
-                    }
-                }
-                if (!anySurvivingSequence)
-                {
-                    for (int bi = 0; bi < beam.Count; bi++)
-                    {
-                        if (DoesBeamNodeSurvive(cs, p2, beam[bi])) { anySurvivingSequence = true; break; }
-                    }
-                }
-                if (!anySurvivingSequence && DoesBeamNodeSurvive(cs, p2, beam.Count > 0 ? beam[0] : bestComplete))
-                {
-                    anySurvivingSequence = true;
-                }
-
-                CombatCrossAttnReranker5_226.RerankTraceSummary xrayRerankTrace = null;
-                List<BeamNode> xrayTopKCands = null;
-                List<double> xrayTopKScores = null;
-                bool traceCandidatesActive = !isReadOnlyPreview && BattleTraceRecorder.IsRecording;
-                bool xrayEnabled = !isReadOnlyPreview && FlowCoordinator.IsDecisionXrayLogEffective();
-                int decisionSeq = -1;
-                if (!isReadOnlyPreview && (traceCandidatesActive || HeadlessClimbRuntime.IsHeadlessActive))
-                {
-                    decisionSeq = NextDecisionSeqForTraceOrHeadless(cs, p2 != null ? p2.NetId : 0UL);
-                }
-
-                bool counterfactualForced = false;
-                if (!isReadOnlyPreview && HeadlessClimbRuntime.IsHeadlessActive)
-                {
-                    string forceRaw = null;
-                    try { forceRaw = System.Environment.GetEnvironmentVariable(EnvForceBranch); }
-                    catch { forceRaw = null; }
-                    if (!string.IsNullOrEmpty(forceRaw))
-                    {
-                        CounterfactualBranchSpec forceSpec;
-                        int curTurn = cs != null ? cs.RoundNumber : 0;
-                        ulong curActorId = p2 != null ? p2.NetId : 0UL;
-                        if (TryParseForceBranchSpec(forceRaw, out forceSpec)
-                            && forceSpec.Turn == curTurn
-                            && forceSpec.ActorNetId == curActorId
-                            && forceSpec.DecisionSeq == decisionSeq)
-                        {
-                            List<double> cfScores;
-                            int needK = Math.Max(12, forceSpec.CandRank + 1);
-                            var cfCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out cfScores, needK);
-                            BeamNode forcedNode;
-                            int forcedRank;
-                            if (TryMatchAndSelectCounterfactualBranch(
-                                true, forceRaw, curTurn, curActorId, decisionSeq, cfCands, out forcedNode, out forcedRank))
-                            {
-                                bestComplete = forcedNode;
-                                counterfactualForced = true;
-                                if (xrayEnabled || traceCandidatesActive)
-                                {
-                                    xrayTopKCands = cfCands;
-                                    xrayTopKScores = cfScores;
-                                }
-                                try
-                                {
-                                    BattleTraceRecorder.SafePrint(string.Format(
-                                        System.Globalization.CultureInfo.InvariantCulture,
-                                        "[AiTeammate][Counterfactual] forced branch turn={0} actor={1} rank={2} chosen_steps={3} seq={4}",
-                                        curTurn, curActorId, forcedRank, FormatBeamStepsForLog(cs, forcedNode), decisionSeq));
-                                }
-                                catch { }
-                            }
-                        }
-                    }
-                }
-
-                if (counterfactualForced)
-                {
-                    // Counterfactual branch override selected; skip LastStand and CrossAttn rerank.
-                }
-                else if (!anySurvivingSequence)
-                {
-                    BeamNode lastStandBest = bestComplete;
-                    double lastStandBestScore = EvaluateLastStandBeamScore(cs, p2, startEnergy, bestComplete);
-                    for (int ci = 0; ci < allCandidateNodes.Count; ci++)
-                    {
-                        var cand = allCandidateNodes[ci];
-                        if (cand == null) continue;
-                        double s = EvaluateLastStandBeamScore(cs, p2, startEnergy, cand);
-                        if (s > lastStandBestScore)
-                        {
-                            lastStandBestScore = s;
-                            lastStandBest = cand;
-                        }
-                    }
-                    bestComplete = lastStandBest;
-                    try
-                    {
-                        BattleTraceRecorder.SafePrint(string.Format(
-                            "[AiTeammate][LastStand] turn={0} actor={1} hp={2} candidates={3} best_score={4:F1} steps={5} reason=no-surviving-sequence",
-                            cs != null ? cs.RoundNumber : 0,
-                            ResolveActorTag(cs, p2),
-                            p2 != null && p2.Creature != null ? p2.Creature.CurrentHp : 0,
-                            allCandidateNodes.Count,
-                            lastStandBestScore,
-                            bestComplete != null && bestComplete.Steps != null ? bestComplete.Steps.Count : 0));
-                    }
-                    catch { }
-                }
-                else if (FlowCoordinator.IsHighPerformanceCombatAiEffective() && !potionSaveUsed5226)
-                {
-                    if (PairwiseReranker5_315.IsEnabled())
-                    {
-                        List<double> topKScores;
-                        var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
-                        if (topKCands.Count > 0)
-                        {
-                            BeamNode rerankedWinner;
-                            if (xrayEnabled || traceCandidatesActive)
-                            {
-                                xrayTopKCands = topKCands;
-                                xrayTopKScores = topKScores;
-                                rerankedWinner = PairwiseReranker5_315.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
-                            }
-                            else
-                            {
-                                rerankedWinner = PairwiseReranker5_315.RerankTopK(cs, p2, topKCands, topKScores);
-                            }
-                            if (rerankedWinner != null) bestComplete = rerankedWinner;
-                        }
-                    }
-                    else
-                    {
-                        CombatCrossAttnReranker5_226.MaybeReload();
-                        if (CombatCrossAttnReranker5_226.IsLoaded)
-                        {
-                            List<double> topKScores;
-                            var topKCands = SelectTopKDiverseCandidates(cs, p2, startEnergy, allCandidateNodes, rootNode, out topKScores, 12);
-                            if (topKCands.Count > 0)
-                            {
-                                BeamNode rerankedWinner;
-                                if (xrayEnabled || traceCandidatesActive)
-                                {
-                                    xrayTopKCands = topKCands;
-                                    xrayTopKScores = topKScores;
-                                    rerankedWinner = CombatCrossAttnReranker5_226.RerankTopKWithTrace(cs, p2, topKCands, topKScores, out xrayRerankTrace);
-                                }
-                                else
-                                {
-                                    rerankedWinner = CombatCrossAttnReranker5_226.RerankTopK(cs, p2, topKCands, topKScores);
-                                }
-                                if (rerankedWinner != null) bestComplete = rerankedWinner;
-                            }
-                        }
-                    }
-                }
-
-                if (traceCandidatesActive)
-                {
-                    try
-                    {
-                        EmitBeamCandidatesToTrace(cs, p2, startEnergy, nodesEvaluated, sw.ElapsedMilliseconds,
-                            bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace, allCandidateNodes, rootNode, decisionSeq);
-                    }
-                    catch (Exception exTrace)
-                    {
-                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Trace] EmitBeamCandidatesToTrace failed: " + exTrace.Message);
-                    }
-                }
-
-                if (xrayEnabled)
-                {
-                    try
-                    {
-                        EmitDecisionXrayLog(cs, p2, actorTag, startEnergy, curStars, maxBeamWidth, nodesEvaluated,
-                            sw.ElapsedMilliseconds, bestComplete, xrayTopKCands, xrayTopKScores, xrayRerankTrace,
-                            allCandidateNodes, rootNode);
-                    }
-                    catch { }
-                }
-
-                for (int i = 0; i < bestComplete.Steps.Count; i++)
-                {
-                    bestComplete.Steps[i].Action.Ord = i;
-                    result.Add(bestComplete.Steps[i]);
-                }
-
-                if (!isReadOnlyPreview && !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
-                {
-                    if (bestComplete != null && Math.Abs(bestComplete.LastEvalCrossTurnAdj) > 1e-6)
-                    {
-                        BattleTraceRecorder.SafePrint(string.Format(
-                            "[AiTeammate][CrossTurn] turn={0} actor={1} crossTurnAdj={2:F2} netHpLoss={3:F1} isBossOrElite={4}",
-                            cs.RoundNumber,
-                            actorTag,
-                            bestComplete.LastEvalCrossTurnAdj,
-                            bestComplete.LastEvalNetHpLoss,
-                            bestComplete.LastEvalIsBossOrElite ? 1 : 0));
-                    }
-                    CoopIntentBlackboard5_320.PublishPlanIntent(
-                        cs, p2,
-                        bestComplete != null ? bestComplete.Sim : null,
-                        bestComplete != null ? bestComplete.Steps : null);
-                }
-
-                PerfDiagTracker.RecordBeamSearch(sw.Elapsed.TotalMilliseconds, nodesEvaluated);
-                // #5.152 Capture SearchTreeDebugSnapshot for live Godot inspector UI
-                SearchTreeDebugSnapshot capturedSnap = null;
-                if (FlowCoordinator.ShowSearchTreeUi || HeadlessClimbRuntime.IsHeadlessActive)
-                {
-                    try
-                    {
-                        capturedSnap = CaptureSearchTreeSnapshot(cs, p2, startEnergy, bestComplete, allCandidateNodes, nodesEvaluated, sw.ElapsedMilliseconds);
-                    }
-                    catch { }
-                }
-
-                if (TestPlayableOverride == null)
-                {
-                    var cachedList = new List<NativePlannedAction>(result.Count + 1);
-                    for (int i = 0; i < result.Count; i++) cachedList.Add(result[i]);
-                    cachedList.Add(new NativePlannedAction
-                    {
-                        CardModel = null,
-                        TargetCreature = null,
-                        Action = new EngineAction { Kind = "end_turn", Card = null, Tgt = -1, Ord = result.Count }
-                    });
-                    _cachedPlansByActor[actorTag] = new CachedTurnPlan
-                    {
-                        CombatRef = cs,
-                        RoundNumber = cs.RoundNumber,
-                        ExactSig = exactSig,
-                        EnemiesSig = enemiesSig,
-                        PowersSig = powersSig,
-                        Energy = curEnergy,
-                        Stars = curStars,
-                        HandCardKeys = handCardKeys,
-                        PlannedActions = cachedList,
-                        ConsumedSteps = 0,
-                        Snapshot = capturedSnap
-                    };
-                }
+                result = FinalizeBeamSearchState(cs, p2, state, isReadOnlyPreview, sw.Elapsed.TotalMilliseconds);
                 }
                 finally
                 {
