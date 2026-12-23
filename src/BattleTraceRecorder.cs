@@ -454,6 +454,23 @@ namespace AiTeammate
                     BattleTraceCardPlayPatch.ClearPending();
                     BattleTracePotionPatch.ClearPending();
 
+                    if (CoopValueSampleExporter6_0.IsEnabled)
+                    {
+                        try
+                        {
+                            CombatState expCs = state;
+                            if (expCs == null && CombatManager.Instance != null)
+                            {
+                                expCs = CombatManager.Instance.DebugOnlyGetState();
+                            }
+                            CoopValueSampleExporter6_0.OnBattleStart(_battleId, expCs);
+                        }
+                        catch (Exception expEx)
+                        {
+                            SafePrintErr("[AiTeammate][SampleExp] OnBattleStart error: " + expEx.Message);
+                        }
+                    }
+
                     if (!ShouldRecordTraces())
                     {
                         _isRecording = false;
@@ -1525,6 +1542,18 @@ namespace AiTeammate
             AppendEvent(sb.ToString());
 
             WriteBufferToDisk();
+
+            if (CoopValueSampleExporter6_0.IsEnabled)
+            {
+                try
+                {
+                    CoopValueSampleExporter6_0.OnBattleEnd(_battleId, result, state);
+                }
+                catch (Exception expEx)
+                {
+                    SafePrintErr("[AiTeammate][SampleExp] OnBattleEnd error: " + expEx.Message);
+                }
+            }
 
             try
             {

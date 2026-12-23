@@ -3362,6 +3362,17 @@ private static void PatchFlowCoordinator(Harmony harmony)
                             TurnCoordinator.PlanEmptyRecoveryInProgress = false;
                             TurnCoordinator.RecalcSucceeded = true;
                             GD.Print(string.Format("[AiTeammate][Coord] p2-turn-settled recalc-cleared turn={0} owner=P{1} solverRecalculating=false", currentTurn, ownerId));
+                            if (CoopValueSampleExporter6_0.IsEnabled)
+                            {
+                                try
+                                {
+                                    CoopValueSampleExporter6_0.OnActorTurnEnd(cs, ownerPlayer, currentTurn);
+                                }
+                                catch (Exception expEx)
+                                {
+                                    BattleTraceRecorder.SafePrintErr("[AiTeammate][SampleExp] EndPlayerTurnActionPostfix error: " + expEx.Message);
+                                }
+                            }
                         }
                         else
                         {
@@ -3717,6 +3728,23 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
 
                 try { BattleTraceRecorder.OnEndTurn("P1", TurnCoordinator.TurnNumber); } catch { }
+                if (CoopValueSampleExporter6_0.IsEnabled)
+                {
+                    try
+                    {
+                        var expCs = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
+                        if (expCs != null && expCs.Players != null && expCs.Players.Count >= 2)
+                        {
+                            Player p1Ref = FlowCoordinator.GetPlayer1();
+                            if (p1Ref == null) p1Ref = expCs.Players[0];
+                            CoopValueSampleExporter6_0.OnActorTurnEnd(expCs, p1Ref, TurnCoordinator.TurnNumber);
+                        }
+                    }
+                    catch (Exception expEx)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][SampleExp] OnEndedTurnLocallyPrefix error: " + expEx.Message);
+                    }
+                }
 
                 if (TurnCoordinator.IsWaiting)
 

@@ -97,6 +97,7 @@ $SrcAdContentExtractor = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectContent
 $SrcAdObs = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectMacroObs.cs"
 $SrcAdEngine = Join-Path $RepoRoot "src\AlphaDefect\AlphaDefectMacroEngine.cs"
 $SrcPerfDiag = Join-Path $RepoRoot "src\PerfDiagTracker.cs"
+$SrcCoopSampleExp60 = Join-Path $RepoRoot "src\CoopValueSampleExporter6_0.cs"
 $OrtLibDir = Join-Path $RepoRoot "lib\onnxruntime"
 $OrtManagedDll = Join-Path $OrtLibDir "Microsoft.ML.OnnxRuntime.dll"
 $OutDll = Join-Path $RepoRoot "mod\AiTeammate.dll"
@@ -257,6 +258,7 @@ $ArgsList += $SrcAdContentExtractor
 $ArgsList += $SrcAdObs
 $ArgsList += $SrcAdEngine
 $ArgsList += $SrcPerfDiag
+$ArgsList += $SrcCoopSampleExp60
 
 if (Test-Path $OrtManagedDll) {
     $ArgsList += "/r:$OrtManagedDll"
