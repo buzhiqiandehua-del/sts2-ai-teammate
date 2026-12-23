@@ -5579,6 +5579,7 @@ namespace AiTeammate
             _coopPlanStateVersion++;
             _cachedBotCombatPlans.Clear();
             _lastEnemyWeakPollAtSec = -10.0;
+            NativeTacticalRlEngine.ClearAllTimeSliceSearches(reason);
         }
 
         private static int ComputeTotalEnemyWeakStacks(CombatState cs)
@@ -6736,13 +6737,22 @@ namespace AiTeammate
             _p1DragDeferStartedAtSec = 0.0;
         }
 
-        public static bool CanRunMobileSmoothSearch(double nowSec)
+        public static double GetLastMobileSearchAtSecForTest()
         {
-            if (HeadlessClimbRuntime.IsHeadlessActive || IsDualAiTestEnv())
+            return _lastMobileSearchAtSec;
+        }
+
+        public static bool CanRunMobileSmoothSearchCore(
+            bool isHeadlessOrDualAi,
+            bool isMobilePlatform,
+            bool isHighPerfCombatAi,
+            double nowSec)
+        {
+            if (isHeadlessOrDualAi)
             {
                 return true;
             }
-            if (!FlowCoordinator.IsMobilePlatform() || FlowCoordinator.IsHighPerformanceCombatAiEffective())
+            if (!isMobilePlatform || isHighPerfCombatAi)
             {
                 return true;
             }
@@ -6751,6 +6761,15 @@ namespace AiTeammate
                 return false;
             }
             return true;
+        }
+
+        public static bool CanRunMobileSmoothSearch(double nowSec)
+        {
+            return CanRunMobileSmoothSearchCore(
+                HeadlessClimbRuntime.IsHeadlessActive || IsDualAiTestEnv(),
+                FlowCoordinator.IsMobilePlatform(),
+                FlowCoordinator.IsHighPerformanceCombatAiEffective(),
+                nowSec);
         }
 
         public static void RecordMobileSmoothSearchAt(double nowSec)
@@ -6763,6 +6782,11 @@ namespace AiTeammate
             _lastMobileSearchAtSec = -10.0;
         }
 
+        public static void ResetCombatTickStateForCombatEndForTest()
+        {
+            ResetCombatTickStateForCombatEnd();
+        }
+
         private static void ResetCombatTickStateForCombatEnd()
         {
             ResetP2EndTurnBackoff();
@@ -6773,6 +6797,7 @@ namespace AiTeammate
             _playPhaseIdleSinceSec = 0.0;
             _playPhaseIdleRound = -1;
             _cachedBotCombatPlans.Clear();
+            NativeTacticalRlEngine.ClearAllTimeSliceSearches("combat-end");
             _botEndTurnSnapshots.Clear();
             CoopIntentBlackboard5_320.ResetAll();
             _p1HeadlessUndoRound = -1;
@@ -7038,11 +7063,28 @@ namespace AiTeammate
             }
             if (plan == null)
             {
-                if (!CanRunMobileSmoothSearch(now)) return false;
+                string tsActorTag = NativeTacticalRlEngine.ResolveActorTag(cs, p2);
+                bool resumingSlice = NativeTacticalRlEngine.HasActiveTimeSliceSearch(tsActorTag);
+                if (!resumingSlice && !CanRunMobileSmoothSearch(now)) return false;
                 if (!TryConsumePerFrameSearchQuota()) return false;
                 var engine = P2DecisionEngineRegistry.GetNativeFallback();
-                plan = engine.DecideLiveDetailed(cs, p2);
-                RecordMobileSmoothSearchAt(now);
+                if (NativeTacticalRlEngine.ShouldUseMobileTimeSliceSearch())
+                {
+                    List<NativePlannedAction> tsPlan;
+                    NativeTacticalRlEngine.TimeSliceSearchStatus status = engine.StepDecideLiveTimeSlice(
+                        cs, p2, false, now, NativeTacticalRlEngine.GetEffectiveSliceBudgetMs(), out tsPlan);
+                    if (status == NativeTacticalRlEngine.TimeSliceSearchStatus.InProgress)
+                    {
+                        return false;
+                    }
+                    plan = tsPlan;
+                    RecordMobileSmoothSearchAt(now);
+                }
+                else
+                {
+                    plan = engine.DecideLiveDetailed(cs, p2);
+                    RecordMobileSmoothSearchAt(now);
+                }
                 planStartIdx = 0;
                 if (!HeadlessClimbRuntime.IsHeadlessActive)
                 {

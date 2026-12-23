@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using MegaCrit.Sts2.Core.Entities.Cards;
@@ -89,6 +91,131 @@ namespace AiTeammate.AlphaDefect
             }
         }
 
+        public static void SetLastAttributionByNetId(ulong playerNetId, MacroDecisionResult res)
+        {
+            if (res == null || !res.Success) return;
+            lock (_attrLock)
+            {
+                _lastAttrAny = res;
+                _lastAttrByPlayer[playerNetId] = res;
+            }
+        }
+
+        public static MacroDecisionResult GetLastAttributionByNetId(ulong playerNetId)
+        {
+            MacroDecisionResult res = null;
+            lock (_attrLock)
+            {
+                _lastAttrByPlayer.TryGetValue(playerNetId, out res);
+            }
+            return res;
+        }
+
+        public static bool EvaluateShouldOffloadOnnxAsync(bool isHeadless, bool isDualAiTestEnv, bool isMobilePlatform, bool isHighPerfCombatAi)
+        {
+            return !isHeadless && !isDualAiTestEnv && isMobilePlatform && !isHighPerfCombatAi;
+        }
+
+        public static bool ShouldOffloadOnnxAsync()
+        {
+            return EvaluateShouldOffloadOnnxAsync(
+                HeadlessClimbRuntime.IsHeadlessActive,
+                LocalDuoHost.IsDualAiTestEnv(),
+                FlowCoordinator.IsMobilePlatform(),
+                FlowCoordinator.IsHighPerformanceCombatAiEffective());
+        }
+
+        public static Task<MacroDecisionResult> EvaluateFrameAsync(
+            AlphaDefectSessionManager.SessionLease lease,
+            MacroEncodedFrame frame,
+            CancellationToken ct = default(CancellationToken))
+        {
+            if (lease == null || !lease.IsValid || lease.Session == null || frame == null || frame.NumCands <= 0 || frame.NumTokens <= 0)
+            {
+                if (lease != null) lease.Dispose();
+                return Task.FromResult(Fail("session-or-frame-invalid"));
+            }
+
+            if (!ShouldOffloadOnnxAsync())
+            {
+                using (lease)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        return Task.FromResult(Fail("cancelled"));
+                    }
+                    return Task.FromResult(EvaluateFrame(lease.Session, frame));
+                }
+            }
+
+            return Task.Run(delegate()
+            {
+                using (lease)
+                {
+                    try
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            return Fail("cancelled");
+                        }
+                        return EvaluateFrame(lease.Session, frame);
+                    }
+                    catch (Exception ex)
+                    {
+                        string detail = ex.GetType().Name + ": " + ex.Message;
+                        HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] EvaluateFrameAsync error: " + detail);
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][AlphaDefect] EvaluateFrameAsync error: " + detail);
+                        return Fail("async-eval-exception:" + ex.GetType().Name);
+                    }
+                }
+            });
+        }
+
+        public static MacroDecisionResult CommitAsyncDecisionIfFresh(
+            ulong playerNetId,
+            MacroDecisionResult res,
+            int capturedRunGen,
+            int capturedRoomGen,
+            Func<int, bool> isRunGenCurrent,
+            Func<int, bool> isRoomGenCurrent)
+        {
+            bool runFresh = isRunGenCurrent != null && isRunGenCurrent(capturedRunGen);
+            bool roomFresh = isRoomGenCurrent != null && isRoomGenCurrent(capturedRoomGen);
+            if (!runFresh || !roomFresh)
+            {
+                return Fail("stale-generation");
+            }
+            if (res == null)
+            {
+                return Fail("null-result");
+            }
+            if (res.Success)
+            {
+                SetLastAttributionByNetId(playerNetId, res);
+            }
+            return res;
+        }
+
+        public static int SelectBestAvailableRelicIndex(float[] allLogits, int relicCount, HashSet<int> takenIndices)
+        {
+            if (allLogits == null || relicCount <= 0) return -1;
+            int limit = Math.Min(relicCount, allLogits.Length);
+            int bestIdx = -1;
+            double bestLogit = double.NegativeInfinity;
+            for (int i = 0; i < limit; i++)
+            {
+                if (takenIndices != null && takenIndices.Contains(i)) continue;
+                float lg = allLogits[i];
+                if (float.IsNaN(lg) || float.IsInfinity(lg)) continue;
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+
         public static string GetLastAttributionJson(Player player)
         {
             MacroDecisionResult res = null;
@@ -162,6 +289,194 @@ namespace AiTeammate.AlphaDefect
             }
         }
 
+        private static MacroDecisionResult PostProcessCardRewardResult(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardModel> cards,
+            bool allowSkip,
+            int cardCandCount,
+            MacroEncodedFrame frame,
+            MacroDecisionResult raw)
+        {
+            if (raw == null || !raw.Success) return raw ?? Fail("null-result");
+
+            // Mask candidates: if allowSkip is false, ignore alternative candidates beyond cardCandCount
+            bool isCoopDraft = runState != null && runState.Players != null && runState.Players.Count >= 2;
+            int bestCand = -1;
+            double bestLogit = double.NegativeInfinity;
+            int searchCount = allowSkip ? raw.AllLogits.Length : Math.Min(cardCandCount, raw.AllLogits.Length);
+            int seenCardIdx = 0;
+            int[] candToOrigCard = new int[cardCandCount];
+            for (int ci = 0; ci < cards.Count; ci++)
+            {
+                if (cards[ci] == null) continue;
+                if (seenCardIdx < cardCandCount) candToOrigCard[seenCardIdx] = ci;
+                seenCardIdx++;
+            }
+            double draftStd = 0.0;
+            double draftScale = 1.0;
+            TeamMacroProfile teamProfile = null;
+            if (isCoopDraft)
+            {
+                draftStd = ComputeEffectiveLogitStd(player, raw.AllLogits, searchCount);
+                draftScale = ComputeLogitScaleFromStd(draftStd);
+                teamProfile = BuildTeamMacroProfile(runState);
+            }
+            string draftCharId = ResolvePlayerCharUpper(player);
+            for (int i = 0; i < searchCount; i++)
+            {
+                double lg = raw.AllLogits[i];
+                if (isCoopDraft && i < cardCandCount)
+                {
+                    CardModel candCard = cards[candToOrigCard[i]];
+                    int ownedCopies;
+                    double baseCoopBonus = ComputeCoopDraftLogitBonus(player, runState, candCard, out ownedCopies);
+                    double scaledCoopBonus = baseCoopBonus * draftScale;
+                    double profileBonus = ComputeTeamProfileDraftBonus(teamProfile, runState, candCard, draftScale);
+                    if (scaledCoopBonus > 0.0 || profileBonus > 0.0)
+                    {
+                        double adjLg = lg + scaledCoopBonus + profileBonus;
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} char={1} card={2} owned={3} raw={4:F2} std={5:F2} scale={6:F2} bonus=+{7:F2} profile=+{8:F2} adj={9:F2}",
+                            player != null ? player.NetId : 0UL,
+                            draftCharId,
+                            candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
+                            ownedCopies, lg, draftStd, draftScale, scaledCoopBonus, profileBonus, adjLg));
+                        if (profileBonus > 0.0)
+                        {
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "[AiTeammate][AlphaDefect] team-profile-draft P{0} char={1} card={2} aoe={3} vuln={4} weak={5} shield={6} profileBonus=+{7:F2}",
+                                player != null ? player.NetId : 0UL,
+                                draftCharId,
+                                candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
+                                teamProfile.AoeCount, teamProfile.VulnerableCount, teamProfile.WeakCount, teamProfile.TeamShieldCount, profileBonus));
+                        }
+                        lg = adjLg;
+                    }
+                }
+                if (lg > bestLogit)
+                {
+                    bestLogit = lg;
+                    bestCand = i;
+                }
+            }
+            if (bestCand < 0) return Fail("no-valid-card-cand");
+
+            raw.ChosenLogit = bestLogit;
+            if (bestCand >= cardCandCount)
+            {
+                raw.IsSkip = true;
+                raw.ChosenIndex = -1;
+                raw.ChosenLabel = (frame.CandidateLabels != null && bestCand < frame.CandidateLabels.Length)
+                    ? frame.CandidateLabels[bestCand]
+                    : "SKIP";
+            }
+            else
+            {
+                raw.IsSkip = false;
+                // Map compacted non-null card index back to input cards index
+                int seen = 0;
+                int mappedIdx = 0;
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (cards[i] == null) continue;
+                    if (seen == bestCand) { mappedIdx = i; break; }
+                    seen++;
+                }
+                raw.ChosenIndex = mappedIdx;
+                raw.ChosenLabel = (cards[mappedIdx] != null && cards[mappedIdx].Id != null)
+                    ? cards[mappedIdx].Id.Entry
+                    : "unknown";
+            }
+
+            return raw;
+        }
+
+        public static async Task<MacroDecisionResult> EvaluateCardRewardOptionsAsync(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardCreationResult> options,
+            bool allowSkip,
+            int capturedRunGen,
+            int capturedRoomGen,
+            IReadOnlyList<string> altOptionIds = null,
+            IReadOnlyList<Reward> unclaimedOtherRewards = null,
+            CardReward activeReward = null,
+            CancellationToken ct = default(CancellationToken))
+        {
+            AlphaDefectSessionManager.SessionLease lease = null;
+            try
+            {
+                if (options == null || options.Count == 0)
+                {
+                    return Fail("empty-card-options");
+                }
+                List<CardModel> cards = new List<CardModel>(options.Count);
+                List<int> origIdx = new List<int>(options.Count);
+                for (int i = 0; i < options.Count; i++)
+                {
+                    CardModel c = options[i] != null ? options[i].Card : null;
+                    if (c != null)
+                    {
+                        cards.Add(c);
+                        origIdx.Add(i);
+                    }
+                }
+                if (cards.Count == 0) return Fail("empty-cards");
+                if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+                lease = AcquireLeaseForPlayer(player);
+                if (lease == null || !lease.IsValid || lease.Session == null)
+                {
+                    if (lease != null) lease.Dispose();
+                    return Fail("session-unavailable");
+                }
+
+                AlphaDefectSessionManager.LoadedSession loaded = lease.Session;
+                IReadOnlyList<string> effectiveAlts = altOptionIds;
+                if (!allowSkip && (effectiveAlts == null || effectiveAlts.Count == 0))
+                {
+                    effectiveAlts = new string[0];
+                }
+                MacroEncodedFrame frame = AlphaDefectMacroObs.BuildCardRewardFrame(
+                    player, runState, cards, effectiveAlts, loaded.Vocab, unclaimedOtherRewards, activeReward, loaded.ObsFormat);
+                ulong playerNetId = player != null ? player.NetId : 0UL;
+
+                AlphaDefectSessionManager.SessionLease evalLease = lease;
+                lease = null;
+                MacroDecisionResult raw = await EvaluateFrameAsync(evalLease, frame, ct);
+
+                if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+                    || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+                {
+                    return Fail("stale-generation");
+                }
+                if (raw == null || !raw.Success) return raw ?? Fail("null-result");
+
+                MacroDecisionResult res = PostProcessCardRewardResult(player, runState, cards, allowSkip, cards.Count, frame, raw);
+                if (res.Success && !res.IsSkip && res.ChosenIndex >= 0 && res.ChosenIndex < origIdx.Count)
+                {
+                    res.ChosenIndex = origIdx[res.ChosenIndex];
+                }
+                return CommitAsyncDecisionIfFresh(
+                    playerNetId,
+                    res,
+                    capturedRunGen,
+                    capturedRoomGen,
+                    ReloadGenerationWatchdog5_262.IsRunGenCurrent,
+                    ReloadGenerationWatchdog5_262.IsRoomGenCurrent);
+            }
+            catch (Exception ex)
+            {
+                if (lease != null) lease.Dispose();
+                LogEncodeFallbackOnce("CardRewardOptionsAsync", ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][AlphaDefect] EvaluateCardRewardOptionsAsync error: " + ex.GetType().Name + ": " + ex.Message);
+                return Fail("encode-exception:" + ex.GetType().Name);
+            }
+        }
+
         public static MacroDecisionResult EvaluateCardReward(
             Player player,
             RunState runState,
@@ -176,116 +491,31 @@ namespace AiTeammate.AlphaDefect
                 if (cards == null || cards.Count == 0) return Fail("empty-cards");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
 
-                AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
-                if (loaded == null) return Fail("session-unavailable");
-
-                IReadOnlyList<string> effectiveAlts = altOptionIds;
-                if (!allowSkip && (effectiveAlts == null || effectiveAlts.Count == 0))
+                using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
                 {
-                    effectiveAlts = new string[0];
-                }
-                MacroEncodedFrame frame = AlphaDefectMacroObs.BuildCardRewardFrame(
-                    player, runState, cards, effectiveAlts, loaded.Vocab, unclaimedOtherRewards, activeReward, loaded.ObsFormat);
+                    if (lease == null || !lease.IsValid || lease.Session == null) return Fail("session-unavailable");
+                    AlphaDefectSessionManager.LoadedSession loaded = lease.Session;
 
-                int cardCandCount = 0;
-                for (int i = 0; i < cards.Count; i++) if (cards[i] != null) cardCandCount++;
-
-                MacroDecisionResult raw = EvaluateFrame(loaded, frame);
-                if (!raw.Success) return raw;
-
-                // Mask candidates: if allowSkip is false, ignore alternative candidates beyond cardCandCount
-                bool isCoopDraft = runState != null && runState.Players != null && runState.Players.Count >= 2;
-                int bestCand = -1;
-                double bestLogit = double.NegativeInfinity;
-                int searchCount = allowSkip ? raw.AllLogits.Length : Math.Min(cardCandCount, raw.AllLogits.Length);
-                int seenCardIdx = 0;
-                int[] candToOrigCard = new int[cardCandCount];
-                for (int ci = 0; ci < cards.Count; ci++)
-                {
-                    if (cards[ci] == null) continue;
-                    if (seenCardIdx < cardCandCount) candToOrigCard[seenCardIdx] = ci;
-                    seenCardIdx++;
-                }
-                double draftStd = 0.0;
-                double draftScale = 1.0;
-                TeamMacroProfile teamProfile = null;
-                if (isCoopDraft)
-                {
-                    draftStd = ComputeEffectiveLogitStd(player, raw.AllLogits, searchCount);
-                    draftScale = ComputeLogitScaleFromStd(draftStd);
-                    teamProfile = BuildTeamMacroProfile(runState);
-                }
-                string draftCharId = ResolvePlayerCharUpper(player);
-                for (int i = 0; i < searchCount; i++)
-                {
-                    double lg = raw.AllLogits[i];
-                    if (isCoopDraft && i < cardCandCount)
+                    IReadOnlyList<string> effectiveAlts = altOptionIds;
+                    if (!allowSkip && (effectiveAlts == null || effectiveAlts.Count == 0))
                     {
-                        CardModel candCard = cards[candToOrigCard[i]];
-                        int ownedCopies;
-                        double baseCoopBonus = ComputeCoopDraftLogitBonus(player, runState, candCard, out ownedCopies);
-                        double scaledCoopBonus = baseCoopBonus * draftScale;
-                        double profileBonus = ComputeTeamProfileDraftBonus(teamProfile, runState, candCard, draftScale);
-                        if (scaledCoopBonus > 0.0 || profileBonus > 0.0)
-                        {
-                            double adjLg = lg + scaledCoopBonus + profileBonus;
-                            BattleTraceRecorder.SafePrint(string.Format(
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} char={1} card={2} owned={3} raw={4:F2} std={5:F2} scale={6:F2} bonus=+{7:F2} profile=+{8:F2} adj={9:F2}",
-                                player != null ? player.NetId : 0UL,
-                                draftCharId,
-                                candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
-                                ownedCopies, lg, draftStd, draftScale, scaledCoopBonus, profileBonus, adjLg));
-                            if (profileBonus > 0.0)
-                            {
-                                BattleTraceRecorder.SafePrint(string.Format(
-                                    System.Globalization.CultureInfo.InvariantCulture,
-                                    "[AiTeammate][AlphaDefect] team-profile-draft P{0} char={1} card={2} aoe={3} vuln={4} weak={5} shield={6} profileBonus=+{7:F2}",
-                                    player != null ? player.NetId : 0UL,
-                                    draftCharId,
-                                    candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
-                                    teamProfile.AoeCount, teamProfile.VulnerableCount, teamProfile.WeakCount, teamProfile.TeamShieldCount, profileBonus));
-                            }
-                            lg = adjLg;
-                        }
+                        effectiveAlts = new string[0];
                     }
-                    if (lg > bestLogit)
-                    {
-                        bestLogit = lg;
-                        bestCand = i;
-                    }
-                }
-                if (bestCand < 0) return Fail("no-valid-card-cand");
+                    MacroEncodedFrame frame = AlphaDefectMacroObs.BuildCardRewardFrame(
+                        player, runState, cards, effectiveAlts, loaded.Vocab, unclaimedOtherRewards, activeReward, loaded.ObsFormat);
 
-                raw.ChosenLogit = bestLogit;
-                if (bestCand >= cardCandCount)
-                {
-                    raw.IsSkip = true;
-                    raw.ChosenIndex = -1;
-                    raw.ChosenLabel = (frame.CandidateLabels != null && bestCand < frame.CandidateLabels.Length)
-                        ? frame.CandidateLabels[bestCand]
-                        : "SKIP";
-                }
-                else
-                {
-                    raw.IsSkip = false;
-                    // Map compacted non-null card index back to input cards index
-                    int seen = 0;
-                    int mappedIdx = 0;
-                    for (int i = 0; i < cards.Count; i++)
-                    {
-                        if (cards[i] == null) continue;
-                        if (seen == bestCand) { mappedIdx = i; break; }
-                        seen++;
-                    }
-                    raw.ChosenIndex = mappedIdx;
-                    raw.ChosenLabel = (cards[mappedIdx] != null && cards[mappedIdx].Id != null)
-                        ? cards[mappedIdx].Id.Entry
-                        : "unknown";
-                }
+                    int cardCandCount = 0;
+                    for (int i = 0; i < cards.Count; i++) if (cards[i] != null) cardCandCount++;
 
-                SetLastAttribution(player, raw);
-                return raw;
+                    MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+                    if (!raw.Success) return raw;
+
+                    MacroDecisionResult res = PostProcessCardRewardResult(player, runState, cards, allowSkip, cardCandCount, frame, raw);
+                    if (!res.Success) return res;
+
+                    SetLastAttribution(player, res);
+                    return res;
+                }
             }
             catch (Exception ex)
             {
@@ -295,6 +525,138 @@ namespace AiTeammate.AlphaDefect
         }
 
         // ================================================================ Entrypoint 2: Relic Choice
+
+        private static MacroDecisionResult PostProcessRelicChoiceResult(
+            IReadOnlyList<RelicModel> relics,
+            List<RelicModel> nonNullRelics,
+            List<int> origIdx,
+            ICollection<int> takenIndices,
+            bool allowSkip,
+            MacroDecisionResult raw)
+        {
+            if (raw == null || !raw.Success) return raw ?? Fail("null-result");
+
+            HashSet<int> takenCompacted = null;
+            if (takenIndices != null && takenIndices.Count > 0)
+            {
+                takenCompacted = new HashSet<int>();
+                for (int c = 0; c < origIdx.Count; c++)
+                {
+                    if (takenIndices.Contains(origIdx[c]))
+                    {
+                        takenCompacted.Add(c);
+                    }
+                }
+            }
+
+            int bestCand = SelectBestAvailableRelicIndex(raw.AllLogits, nonNullRelics.Count, takenCompacted);
+            double bestLogit = (bestCand >= 0 && raw.AllLogits != null && bestCand < raw.AllLogits.Length)
+                ? (double)raw.AllLogits[bestCand]
+                : double.NegativeInfinity;
+
+            if (allowSkip && raw.AllLogits != null && raw.AllLogits.Length > nonNullRelics.Count)
+            {
+                double skipLg = raw.AllLogits[nonNullRelics.Count];
+                if (bestCand < 0 || skipLg > bestLogit)
+                {
+                    bestLogit = skipLg;
+                    bestCand = nonNullRelics.Count;
+                }
+            }
+
+            if (bestCand < 0) return Fail("no-untaken-relic");
+
+            raw.ChosenLogit = bestLogit;
+            if (bestCand >= nonNullRelics.Count)
+            {
+                raw.IsSkip = true;
+                raw.ChosenIndex = -1;
+                raw.ChosenLabel = "SKIP";
+            }
+            else
+            {
+                raw.IsSkip = false;
+                raw.ChosenIndex = origIdx[bestCand];
+                RelicModel chosen = relics[raw.ChosenIndex];
+                raw.ChosenLabel = (chosen != null && chosen.Id != null) ? chosen.Id.Entry : "unknown";
+            }
+            return raw;
+        }
+
+        public static async Task<MacroDecisionResult> EvaluateRelicChoiceAsync(
+            Player player,
+            RunState runState,
+            IReadOnlyList<RelicModel> relics,
+            HashSet<int> takenIndices,
+            bool allowSkip,
+            int capturedRunGen,
+            int capturedRoomGen,
+            CancellationToken ct = default(CancellationToken))
+        {
+            AlphaDefectSessionManager.SessionLease lease = null;
+            try
+            {
+                if (relics == null || relics.Count == 0) return Fail("empty-relics");
+                if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+                lease = AcquireLeaseForPlayer(player);
+                if (lease == null || !lease.IsValid || lease.Session == null)
+                {
+                    if (lease != null) lease.Dispose();
+                    return Fail("session-unavailable");
+                }
+                AlphaDefectSessionManager.LoadedSession loaded = lease.Session;
+
+                List<RelicModel> nonNullRelics = new List<RelicModel>(relics.Count);
+                List<int> origIdx = new List<int>(relics.Count);
+                for (int i = 0; i < relics.Count; i++)
+                {
+                    if (relics[i] != null)
+                    {
+                        nonNullRelics.Add(relics[i]);
+                        origIdx.Add(i);
+                    }
+                }
+                if (nonNullRelics.Count == 0)
+                {
+                    lease.Dispose();
+                    return Fail("all-relics-null");
+                }
+
+                HashSet<int> takenSnapshot = takenIndices != null ? new HashSet<int>(takenIndices) : null;
+                MacroEncodedFrame frame = AlphaDefectMacroObs.BuildRelicChoiceFrame(
+                    player, runState, nonNullRelics, allowSkip, loaded.Vocab, loaded.ObsFormat);
+                ulong playerNetId = player != null ? player.NetId : 0UL;
+
+                AlphaDefectSessionManager.SessionLease evalLease = lease;
+                lease = null;
+                MacroDecisionResult raw = await EvaluateFrameAsync(evalLease, frame, ct);
+
+                if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+                    || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+                {
+                    return Fail("stale-generation");
+                }
+                if (raw == null || !raw.Success) return raw ?? Fail("null-result");
+
+                MacroDecisionResult res = PostProcessRelicChoiceResult(
+                    relics, nonNullRelics, origIdx, takenSnapshot, allowSkip, raw);
+                return CommitAsyncDecisionIfFresh(
+                    playerNetId,
+                    res,
+                    capturedRunGen,
+                    capturedRoomGen,
+                    ReloadGenerationWatchdog5_262.IsRunGenCurrent,
+                    ReloadGenerationWatchdog5_262.IsRoomGenCurrent);
+            }
+            catch (Exception ex)
+            {
+                if (lease != null) lease.Dispose();
+                LogEncodeFallbackOnce("RelicChoiceAsync", ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][AlphaDefect] EvaluateRelicChoiceAsync error: " + ex.GetType().Name + ": " + ex.Message);
+                return Fail("encode-exception:" + ex.GetType().Name);
+            }
+        }
 
         public static MacroDecisionResult EvaluateRelicChoice(
             Player player,
@@ -308,68 +670,35 @@ namespace AiTeammate.AlphaDefect
                 if (relics == null || relics.Count == 0) return Fail("empty-relics");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
 
-                AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
-                if (loaded == null) return Fail("session-unavailable");
-
-                List<RelicModel> nonNullRelics = new List<RelicModel>(relics.Count);
-                List<int> origIdx = new List<int>(relics.Count);
-                for (int i = 0; i < relics.Count; i++)
+                using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
                 {
-                    if (relics[i] != null)
+                    if (lease == null || !lease.IsValid || lease.Session == null) return Fail("session-unavailable");
+                    AlphaDefectSessionManager.LoadedSession loaded = lease.Session;
+
+                    List<RelicModel> nonNullRelics = new List<RelicModel>(relics.Count);
+                    List<int> origIdx = new List<int>(relics.Count);
+                    for (int i = 0; i < relics.Count; i++)
                     {
-                        nonNullRelics.Add(relics[i]);
-                        origIdx.Add(i);
+                        if (relics[i] != null)
+                        {
+                            nonNullRelics.Add(relics[i]);
+                            origIdx.Add(i);
+                        }
                     }
-                }
-                if (nonNullRelics.Count == 0) return Fail("all-relics-null");
-                MacroEncodedFrame frame = AlphaDefectMacroObs.BuildRelicChoiceFrame(
-                    player, runState, nonNullRelics, allowSkip, loaded.Vocab, loaded.ObsFormat);
+                    if (nonNullRelics.Count == 0) return Fail("all-relics-null");
+                    MacroEncodedFrame frame = AlphaDefectMacroObs.BuildRelicChoiceFrame(
+                        player, runState, nonNullRelics, allowSkip, loaded.Vocab, loaded.ObsFormat);
 
-                MacroDecisionResult raw = EvaluateFrame(loaded, frame);
-                if (!raw.Success) return raw;
+                    MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+                    if (!raw.Success) return raw;
 
-                int bestCand = -1;
-                double bestLogit = double.NegativeInfinity;
-                for (int c = 0; c < nonNullRelics.Count && c < raw.AllLogits.Length; c++)
-                {
-                    int oIdx = origIdx[c];
-                    if (takenIndices != null && takenIndices.Contains(oIdx)) continue;
-                    double lg = raw.AllLogits[c];
-                    if (lg > bestLogit)
-                    {
-                        bestLogit = lg;
-                        bestCand = c;
-                    }
-                }
-                if (allowSkip && raw.AllLogits.Length > nonNullRelics.Count)
-                {
-                    double skipLg = raw.AllLogits[nonNullRelics.Count];
-                    if (bestCand < 0 || skipLg > bestLogit)
-                    {
-                        bestLogit = skipLg;
-                        bestCand = nonNullRelics.Count;
-                    }
-                }
+                    MacroDecisionResult res = PostProcessRelicChoiceResult(
+                        relics, nonNullRelics, origIdx, takenIndices, allowSkip, raw);
+                    if (!res.Success) return res;
 
-                if (bestCand < 0) return Fail("no-untaken-relic");
-
-                raw.ChosenLogit = bestLogit;
-                if (bestCand >= nonNullRelics.Count)
-                {
-                    raw.IsSkip = true;
-                    raw.ChosenIndex = -1;
-                    raw.ChosenLabel = "SKIP";
+                    SetLastAttribution(player, res);
+                    return res;
                 }
-                else
-                {
-                    raw.IsSkip = false;
-                    raw.ChosenIndex = origIdx[bestCand];
-                    RelicModel chosen = relics[raw.ChosenIndex];
-                    raw.ChosenLabel = (chosen != null && chosen.Id != null) ? chosen.Id.Entry : "unknown";
-                }
-
-                SetLastAttribution(player, raw);
-                return raw;
             }
             catch (Exception ex)
             {
@@ -886,6 +1215,203 @@ namespace AiTeammate.AlphaDefect
             }
         }
 
+        private static List<int> CollectAffordableShopOfferIndices(
+            Player player,
+            IReadOnlyList<AlphaDefectMacroObs.ShopOfferItem> offers)
+        {
+            int gold = player != null ? player.Gold : 0;
+            bool hasOpenPot = player != null && player.HasOpenPotionSlots;
+            List<int> affordableOrig = new List<int>();
+            for (int i = 0; i < offers.Count; i++)
+            {
+                AlphaDefectMacroObs.ShopOfferItem it = offers[i];
+                if (it == null || !it.IsStocked) continue;
+                bool slotOk = it.Category != 3 || hasOpenPot;
+                bool goldOk = it.Cost <= gold;
+                if (!goldOk || !slotOk) continue;
+                object targetObj = it.Category == 1 ? (object)it.Card
+                    : (it.Category == 2 ? (object)it.Relic
+                    : (it.Category == 3 ? (object)it.Potion : (it.EntryObject ?? (object)it)));
+                if (targetObj != null) affordableOrig.Add(i);
+            }
+            return affordableOrig;
+        }
+
+        private static MacroDecisionResult PostProcessShopResult(
+            Player player,
+            RunState runState,
+            IReadOnlyList<AlphaDefectMacroObs.ShopOfferItem> offers,
+            List<int> affordableOrig,
+            MacroDecisionResult raw)
+        {
+            if (raw == null || !raw.Success) return raw ?? Fail("null-result");
+
+            int gold = player != null ? player.Gold : 0;
+            bool hasOpenPot = player != null && player.HasOpenPotionSlots;
+            int leaveCandIdx = affordableOrig.Count;
+            bool isCoopShop = runState != null && runState.Players != null && runState.Players.Count >= 2;
+            int chosenCandIdx = raw.ChosenIndex;
+            double chosenCandLogit = raw.ChosenLogit;
+
+            if (isCoopShop && gold >= 160 && affordableOrig.Count > 0 && raw.AllLogits != null && leaveCandIdx < raw.AllLogits.Length)
+            {
+                double shopStd = ComputeEffectiveLogitStd(player, raw.AllLogits, Math.Min(raw.AllLogits.Length, affordableOrig.Count + 1));
+                double shopScale = ComputeLogitScaleFromStd(shopStd);
+                TeamMacroProfile shopProfile = BuildTeamMacroProfile(runState);
+                double leaveRawLogit = raw.AllLogits[leaveCandIdx];
+                bool hasHighValueOffer = false;
+                for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
+                {
+                    AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
+                    if (it == null) continue;
+                    if (it.Category == 4)
+                    {
+                        hasHighValueOffer = true;
+                        break;
+                    }
+                    if (it.Category == 2 && it.Relic != null)
+                    {
+                        if (raw.AllLogits[c] >= leaveRawLogit - 1.60 * shopScale)
+                        {
+                            hasHighValueOffer = true;
+                            break;
+                        }
+                    }
+                    if (it.Category == 3 && it.Potion != null && hasOpenPot)
+                    {
+                        double potScore = FlowCoordinator.EvaluateShopPotionScore(it.Potion);
+                        if (potScore >= 50.0)
+                        {
+                            hasHighValueOffer = true;
+                            break;
+                        }
+                    }
+                    if (it.Category == 1 && it.Card != null)
+                    {
+                        int ownedShopCopies;
+                        double coopCardBonus = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies);
+                        double profileCardBonus = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
+                        if (coopCardBonus > 0.0 || profileCardBonus > 0.0 || DeckSynergyEvaluator.ScoreCardDraft(it.Card, player, runState) >= 60.0)
+                        {
+                            hasHighValueOffer = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (hasHighValueOffer)
+                {
+                    double leavePenalty = ((gold >= 240) ? 0.70 : 0.45) * shopScale;
+                    double adjLeaveLogit = leaveRawLogit - leavePenalty;
+                    int bestShopCand = leaveCandIdx;
+                    double bestShopLogit = adjLeaveLogit;
+                    for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
+                    {
+                        double lg = raw.AllLogits[c];
+                        AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
+                        if (it != null && it.Category == 1 && it.Card != null)
+                        {
+                            int ownedShopCopies;
+                            double cb = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies) * shopScale;
+                            double pb = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
+                            if (cb > 0.0 || pb > 0.0) lg += Math.Min(1.20 * shopScale, (cb + pb) * 0.40);
+                        }
+                        if (lg > bestShopLogit)
+                        {
+                            bestShopLogit = lg;
+                            bestShopCand = c;
+                        }
+                    }
+                    bool flipped = (bestShopCand != chosenCandIdx);
+                    string pickedDbg = (bestShopCand >= 0 && bestShopCand < affordableOrig.Count)
+                        ? offers[affordableOrig[bestShopCand]].Label
+                        : "LEAVE";
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} std={2:F2} scale={3:F2} leaveRaw={4:F2} leaveAdj={5:F2} flipped={6} picked={7}",
+                        player != null ? player.NetId : 0UL,
+                        gold, shopStd, shopScale, leaveRawLogit, adjLeaveLogit, flipped, pickedDbg ?? "unknown"));
+                    chosenCandIdx = bestShopCand;
+                    chosenCandLogit = bestShopLogit;
+                }
+            }
+
+            if (chosenCandIdx == leaveCandIdx || chosenCandIdx < 0 || chosenCandIdx >= affordableOrig.Count)
+            {
+                raw.ChosenIndex = -1;
+                raw.IsSkip = true;
+                raw.ChosenLabel = "LEAVE";
+                raw.ChosenLogit = (leaveCandIdx >= 0 && leaveCandIdx < raw.AllLogits.Length) ? raw.AllLogits[leaveCandIdx] : chosenCandLogit;
+            }
+            else
+            {
+                int origIdx = affordableOrig[chosenCandIdx];
+                raw.ChosenIndex = origIdx;
+                raw.IsSkip = false;
+                raw.ChosenLogit = chosenCandLogit;
+                AlphaDefectMacroObs.ShopOfferItem picked = offers[origIdx];
+                raw.ChosenLabel = !string.IsNullOrEmpty(picked.Label) ? picked.Label : ("shop_" + origIdx);
+            }
+
+            return raw;
+        }
+
+        public static async Task<MacroDecisionResult> EvaluateShopAsync(
+            Player player,
+            RunState runState,
+            IReadOnlyList<AlphaDefectMacroObs.ShopOfferItem> offers,
+            int capturedRunGen,
+            int capturedRoomGen,
+            CancellationToken ct = default(CancellationToken))
+        {
+            AlphaDefectSessionManager.SessionLease lease = null;
+            try
+            {
+                if (offers == null || offers.Count == 0) return Fail("empty-shop-offers");
+                if (!AlphaDefectSessionManager.IsShopCanaryEnabled()) return Fail("shop-canary-disabled");
+                if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+
+                lease = AcquireLeaseForPlayer(player);
+                if (lease == null || !lease.IsValid || lease.Session == null)
+                {
+                    if (lease != null) lease.Dispose();
+                    return Fail("session-unavailable");
+                }
+                AlphaDefectSessionManager.LoadedSession loaded = lease.Session;
+
+                List<int> affordableOrig = CollectAffordableShopOfferIndices(player, offers);
+                MacroEncodedFrame frame = AlphaDefectMacroObs.BuildShopFrame(player, runState, offers, loaded.Vocab, loaded.ObsFormat);
+                ulong playerNetId = player != null ? player.NetId : 0UL;
+
+                AlphaDefectSessionManager.SessionLease evalLease = lease;
+                lease = null;
+                MacroDecisionResult raw = await EvaluateFrameAsync(evalLease, frame, ct);
+
+                if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+                    || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+                {
+                    return Fail("stale-generation");
+                }
+                if (raw == null || !raw.Success) return raw ?? Fail("null-result");
+
+                MacroDecisionResult res = PostProcessShopResult(player, runState, offers, affordableOrig, raw);
+                return CommitAsyncDecisionIfFresh(
+                    playerNetId,
+                    res,
+                    capturedRunGen,
+                    capturedRoomGen,
+                    ReloadGenerationWatchdog5_262.IsRunGenCurrent,
+                    ReloadGenerationWatchdog5_262.IsRoomGenCurrent);
+            }
+            catch (Exception ex)
+            {
+                if (lease != null) lease.Dispose();
+                LogEncodeFallbackOnce("ShopAsync", ex);
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][AlphaDefect] EvaluateShopAsync error: " + ex.GetType().Name + ": " + ex.Message);
+                return Fail("encode-exception:" + ex.GetType().Name);
+            }
+        }
+
         public static MacroDecisionResult EvaluateShop(
             Player player,
             RunState runState,
@@ -897,135 +1423,22 @@ namespace AiTeammate.AlphaDefect
                 if (!AlphaDefectSessionManager.IsShopCanaryEnabled()) return Fail("shop-canary-disabled");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
 
-                AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
-                if (loaded == null) return Fail("session-unavailable");
-
-                int gold = player != null ? player.Gold : 0;
-                bool hasOpenPot = player != null && player.HasOpenPotionSlots;
-                List<int> affordableOrig = new List<int>();
-                for (int i = 0; i < offers.Count; i++)
+                using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
                 {
-                    AlphaDefectMacroObs.ShopOfferItem it = offers[i];
-                    if (it == null || !it.IsStocked) continue;
-                    bool slotOk = it.Category != 3 || hasOpenPot;
-                    bool goldOk = it.Cost <= gold;
-                    if (!goldOk || !slotOk) continue;
-                    object targetObj = it.Category == 1 ? (object)it.Card
-                        : (it.Category == 2 ? (object)it.Relic
-                        : (it.Category == 3 ? (object)it.Potion : (it.EntryObject ?? (object)it)));
-                    if (targetObj != null) affordableOrig.Add(i);
+                    if (lease == null || !lease.IsValid || lease.Session == null) return Fail("session-unavailable");
+                    AlphaDefectSessionManager.LoadedSession loaded = lease.Session;
+
+                    List<int> affordableOrig = CollectAffordableShopOfferIndices(player, offers);
+                    MacroEncodedFrame frame = AlphaDefectMacroObs.BuildShopFrame(player, runState, offers, loaded.Vocab, loaded.ObsFormat);
+                    MacroDecisionResult raw = EvaluateFrame(loaded, frame);
+                    if (!raw.Success) return raw;
+
+                    MacroDecisionResult res = PostProcessShopResult(player, runState, offers, affordableOrig, raw);
+                    if (!res.Success) return res;
+
+                    SetLastAttribution(player, res);
+                    return res;
                 }
-                MacroEncodedFrame frame = AlphaDefectMacroObs.BuildShopFrame(player, runState, offers, loaded.Vocab, loaded.ObsFormat);
-                MacroDecisionResult raw = EvaluateFrame(loaded, frame);
-                if (!raw.Success) return raw;
-
-                int leaveCandIdx = affordableOrig.Count;
-                bool isCoopShop = runState != null && runState.Players != null && runState.Players.Count >= 2;
-                int chosenCandIdx = raw.ChosenIndex;
-                double chosenCandLogit = raw.ChosenLogit;
-
-                if (isCoopShop && gold >= 160 && affordableOrig.Count > 0 && raw.AllLogits != null && leaveCandIdx < raw.AllLogits.Length)
-                {
-                    double shopStd = ComputeEffectiveLogitStd(player, raw.AllLogits, Math.Min(raw.AllLogits.Length, affordableOrig.Count + 1));
-                    double shopScale = ComputeLogitScaleFromStd(shopStd);
-                    TeamMacroProfile shopProfile = BuildTeamMacroProfile(runState);
-                    double leaveRawLogit = raw.AllLogits[leaveCandIdx];
-                    bool hasHighValueOffer = false;
-                    for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
-                    {
-                        AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
-                        if (it == null) continue;
-                        if (it.Category == 4)
-                        {
-                            hasHighValueOffer = true;
-                            break;
-                        }
-                        if (it.Category == 2 && it.Relic != null)
-                        {
-                            if (raw.AllLogits[c] >= leaveRawLogit - 1.60 * shopScale)
-                            {
-                                hasHighValueOffer = true;
-                                break;
-                            }
-                        }
-                        if (it.Category == 3 && it.Potion != null && hasOpenPot)
-                        {
-                            double potScore = FlowCoordinator.EvaluateShopPotionScore(it.Potion);
-                            if (potScore >= 50.0)
-                            {
-                                hasHighValueOffer = true;
-                                break;
-                            }
-                        }
-                        if (it.Category == 1 && it.Card != null)
-                        {
-                            int ownedShopCopies;
-                            double coopCardBonus = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies);
-                            double profileCardBonus = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
-                            if (coopCardBonus > 0.0 || profileCardBonus > 0.0 || DeckSynergyEvaluator.ScoreCardDraft(it.Card, player, runState) >= 60.0)
-                            {
-                                hasHighValueOffer = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (hasHighValueOffer)
-                    {
-                        double leavePenalty = ((gold >= 240) ? 0.70 : 0.45) * shopScale;
-                        double adjLeaveLogit = leaveRawLogit - leavePenalty;
-                        int bestShopCand = leaveCandIdx;
-                        double bestShopLogit = adjLeaveLogit;
-                        for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
-                        {
-                            double lg = raw.AllLogits[c];
-                            AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
-                            if (it != null && it.Category == 1 && it.Card != null)
-                            {
-                                int ownedShopCopies;
-                                double cb = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies) * shopScale;
-                                double pb = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
-                                if (cb > 0.0 || pb > 0.0) lg += Math.Min(1.20 * shopScale, (cb + pb) * 0.40);
-                            }
-                            if (lg > bestShopLogit)
-                            {
-                                bestShopLogit = lg;
-                                bestShopCand = c;
-                            }
-                        }
-                        bool flipped = (bestShopCand != chosenCandIdx);
-                        string pickedDbg = (bestShopCand >= 0 && bestShopCand < affordableOrig.Count)
-                            ? offers[affordableOrig[bestShopCand]].Label
-                            : "LEAVE";
-                        BattleTraceRecorder.SafePrint(string.Format(
-                            System.Globalization.CultureInfo.InvariantCulture,
-                            "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} std={2:F2} scale={3:F2} leaveRaw={4:F2} leaveAdj={5:F2} flipped={6} picked={7}",
-                            player != null ? player.NetId : 0UL,
-                            gold, shopStd, shopScale, leaveRawLogit, adjLeaveLogit, flipped, pickedDbg ?? "unknown"));
-                        chosenCandIdx = bestShopCand;
-                        chosenCandLogit = bestShopLogit;
-                    }
-                }
-
-                if (chosenCandIdx == leaveCandIdx || chosenCandIdx < 0 || chosenCandIdx >= affordableOrig.Count)
-                {
-                    raw.ChosenIndex = -1;
-                    raw.IsSkip = true;
-                    raw.ChosenLabel = "LEAVE";
-                    raw.ChosenLogit = (leaveCandIdx >= 0 && leaveCandIdx < raw.AllLogits.Length) ? raw.AllLogits[leaveCandIdx] : chosenCandLogit;
-                }
-                else
-                {
-                    int origIdx = affordableOrig[chosenCandIdx];
-                    raw.ChosenIndex = origIdx;
-                    raw.IsSkip = false;
-                    raw.ChosenLogit = chosenCandLogit;
-                    AlphaDefectMacroObs.ShopOfferItem picked = offers[origIdx];
-                    raw.ChosenLabel = !string.IsNullOrEmpty(picked.Label) ? picked.Label : ("shop_" + origIdx);
-                }
-
-                SetLastAttribution(player, raw);
-                return raw;
             }
             catch (Exception ex)
             {
@@ -2032,6 +2445,12 @@ namespace AiTeammate.AlphaDefect
                 foreach (float x in tensor) list.Add(x);
                 return list.ToArray();
             }
+        }
+
+        private static AlphaDefectSessionManager.SessionLease AcquireLeaseForPlayer(Player player)
+        {
+            if (player == null || player.Character == null || player.Character.Id == null) return null;
+            return AlphaDefectSessionManager.AcquireLeaseForCharacter(player.Character.Id.Entry);
         }
 
         private static AlphaDefectSessionManager.LoadedSession GetSessionForPlayer(Player player)

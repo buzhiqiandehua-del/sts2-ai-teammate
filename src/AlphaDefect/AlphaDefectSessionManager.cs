@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Microsoft.ML.OnnxRuntime;
 using MegaCrit.Sts2.Core.Entities.Players;
 
@@ -48,6 +49,35 @@ namespace AiTeammate.AlphaDefect
             public AlphaDefectVocab Vocab;
             public bool RequiresContentFeats;
             public AlphaDefectContentExtractor.CachedMatrix ContentMatrix;
+            internal int ActiveRefs;
+            internal bool EvictedOrPendingDispose;
+            internal volatile bool Disposed;
+            public bool IsDisposed { get { return Disposed; } }
+        }
+
+        public sealed class SessionLease : IDisposable
+        {
+            private LoadedSession _session;
+            private int _released;
+
+            internal SessionLease(LoadedSession session)
+            {
+                _session = session;
+            }
+
+            public LoadedSession Session { get { return _session; } }
+            public bool IsValid { get { return _session != null && !_session.Disposed; } }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _released, 1) != 0) return;
+                LoadedSession s = _session;
+                _session = null;
+                if (s != null)
+                {
+                    AlphaDefectSessionManager.ReleaseSessionLease(s);
+                }
+            }
         }
 
         private sealed class CacheNode
@@ -101,6 +131,9 @@ namespace AiTeammate.AlphaDefect
 
         private static int _evictionCount;
         private static int _capacityOverride = -1;
+        private static int _pendingDisposeCount;
+        private static Func<string, int, int, object> _testCreateSessionHook;
+        private static Action<object> _testDisposeSessionHook;
 
         public const string BackendAlphaDefect = "alphadefect";
         public const string BackendNeural = "neural";
@@ -114,6 +147,49 @@ namespace AiTeammate.AlphaDefect
         public static int CachedCount
         {
             get { lock (_sync) { return _cache.Count; } }
+        }
+
+        public static int PendingDisposeCount
+        {
+            get { lock (_sync) { return _pendingDisposeCount; } }
+        }
+
+        public static int GetActiveRefCountForTest(string cacheKey)
+        {
+            string normKey = string.IsNullOrEmpty(cacheKey) ? "" : cacheKey.Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(normKey)) return 0;
+            lock (_sync)
+            {
+                LinkedListNode<CacheNode> node;
+                if (_cache.TryGetValue(normKey, out node) && node.Value != null && node.Value.Entry != null)
+                {
+                    return node.Value.Entry.ActiveRefs;
+                }
+                return 0;
+            }
+        }
+
+        public static bool IsSyncLockHeldByCurrentThreadForTest()
+        {
+            return Monitor.IsEntered(_sync);
+        }
+
+        public static void SetTestSessionHooks(Func<string, int, int, object> createHook, Action<object> disposeHook)
+        {
+            lock (_sync)
+            {
+                _testCreateSessionHook = createHook;
+                _testDisposeSessionHook = disposeHook;
+            }
+        }
+
+        public static void ClearTestSessionHooks()
+        {
+            lock (_sync)
+            {
+                _testCreateSessionHook = null;
+                _testDisposeSessionHook = null;
+            }
         }
 
         public static string GetMacroBackendMode()
@@ -237,23 +313,44 @@ namespace AiTeammate.AlphaDefect
         /// </summary>
         public static void SetCapacityOverrideForTest(int maxSessions)
         {
+            List<object> toDisposeNow = new List<object>();
             lock (_sync)
             {
                 _capacityOverride = maxSessions;
-                EnforceCapacityLocked();
+                EnforceCapacityLocked(toDisposeNow);
             }
+            DisposeRawSessionList(toDisposeNow);
         }
 
         public static void ClearCache()
         {
+            List<object> toDisposeNow = new List<object>();
             lock (_sync)
             {
                 LinkedListNode<CacheNode> cur = _lruList.First;
                 while (cur != null)
                 {
-                    if (cur.Value != null && cur.Value.Entry != null && cur.Value.Entry.RawSession != null)
+                    if (cur.Value != null && cur.Value.Entry != null)
                     {
-                        OrtSessionBridge.DisposeSessionNoInline(cur.Value.Entry.RawSession);
+                        LoadedSession entry = cur.Value.Entry;
+                        bool wasAlreadyPending = entry.EvictedOrPendingDispose;
+                        entry.EvictedOrPendingDispose = true;
+                        if (!entry.Disposed)
+                        {
+                            if (entry.ActiveRefs <= 0)
+                            {
+                                entry.Disposed = true;
+                                if (entry.RawSession != null)
+                                {
+                                    toDisposeNow.Add(entry.RawSession);
+                                    entry.RawSession = null;
+                                }
+                            }
+                            else if (!wasAlreadyPending)
+                            {
+                                _pendingDisposeCount++;
+                            }
+                        }
                     }
                     cur = cur.Next;
                 }
@@ -262,8 +359,13 @@ namespace AiTeammate.AlphaDefect
                 _trackedVocabs.Clear();
                 _evictionCount = 0;
             }
+            DisposeRawSessionList(toDisposeNow);
         }
 
+        /// <summary>
+        /// Legacy synchronous helper kept for existing callers and tests.
+        /// Async/concurrent inference paths MUST use AcquireLeaseForCharacter / AcquireLeaseByModelSpec.
+        /// </summary>
         public static LoadedSession GetOrLoadForCharacter(string characterEntry)
         {
             string charKey = NormalizeCharacterKey(characterEntry);
@@ -271,10 +373,56 @@ namespace AiTeammate.AlphaDefect
             return GetOrLoadByModelSpec(charKey, null, null, null);
         }
 
+        public static SessionLease AcquireLeaseForCharacter(string characterEntry)
+        {
+            string charKey = NormalizeCharacterKey(characterEntry);
+            if (string.IsNullOrEmpty(charKey)) return null;
+            return AcquireLeaseByModelSpec(charKey, null, null, null);
+        }
+
+        public static SessionLease AcquireLeaseByModelSpec(
+            string cacheKey,
+            string modelPathOverride,
+            string vocabPathOverride,
+            bool? forceHeadlessOverride)
+        {
+            SessionLease lease;
+            LoadOrAcquireCore(cacheKey, modelPathOverride, vocabPathOverride, forceHeadlessOverride, true, out lease);
+            return lease;
+        }
+
+        internal static void ReleaseSessionLease(LoadedSession session)
+        {
+            if (session == null) return;
+            object rawToDispose = null;
+            lock (_sync)
+            {
+                if (session.ActiveRefs > 0)
+                {
+                    session.ActiveRefs--;
+                }
+                if (session.ActiveRefs <= 0 && session.EvictedOrPendingDispose && !session.Disposed)
+                {
+                    session.Disposed = true;
+                    if (_pendingDisposeCount > 0)
+                    {
+                        _pendingDisposeCount--;
+                    }
+                    rawToDispose = session.RawSession;
+                    session.RawSession = null;
+                }
+            }
+            if (rawToDispose != null)
+            {
+                DisposeRawSession(rawToDispose);
+            }
+        }
+
         /// <summary>
         /// Loads (or retrieves from LRU cache) an InferenceSession for the specified cache key.
         /// Explicit modelPathOverride / vocabPathOverride / forceHeadlessOverride are exposed for
         /// deterministic unit testing of LRU eviction and thread-isolation policies.
+        /// Async/concurrent inference paths MUST use AcquireLeaseByModelSpec instead.
         /// </summary>
         public static LoadedSession GetOrLoadByModelSpec(
             string cacheKey,
@@ -282,12 +430,24 @@ namespace AiTeammate.AlphaDefect
             string vocabPathOverride,
             bool? forceHeadlessOverride)
         {
-            OrtNativeBootstrap.EnsureManagedAssemblyResolverRegistered();
-            OrtNativeBootstrap.LogStartupBannerIfSelected();
+            SessionLease unusedLease;
+            return LoadOrAcquireCore(cacheKey, modelPathOverride, vocabPathOverride, forceHeadlessOverride, false, out unusedLease);
+        }
+
+        private static LoadedSession LoadOrAcquireCore(
+            string cacheKey,
+            string modelPathOverride,
+            string vocabPathOverride,
+            bool? forceHeadlessOverride,
+            bool acquireLease,
+            out SessionLease lease)
+        {
+            lease = null;
 
             string normKey = string.IsNullOrEmpty(cacheKey) ? "" : cacheKey.Trim().ToUpperInvariant();
             if (string.IsNullOrEmpty(normKey)) return null;
 
+            Func<string, int, int, object> createHook;
             lock (_sync)
             {
                 LinkedListNode<CacheNode> existing;
@@ -295,14 +455,34 @@ namespace AiTeammate.AlphaDefect
                 {
                     _lruList.Remove(existing);
                     _lruList.AddFirst(existing);
-                    return existing.Value.Entry;
+                    LoadedSession entry = existing.Value.Entry;
+                    if (acquireLease)
+                    {
+                        entry.ActiveRefs++;
+                        lease = new SessionLease(entry);
+                    }
+                    return entry;
                 }
+
+                // OOM circuit breaker (P2-10): fail fast when too many evicted sessions are still leased.
+                if (_pendingDisposeCount >= ResolveMaxCachedSessions() + 2)
+                {
+                    return null;
+                }
+
+                createHook = _testCreateSessionHook;
             }
 
-            if (!OrtNativeBootstrap.EnsureInitialized())
+            if (createHook == null)
             {
-                LogFailureOnce(normKey, "ORT native bootstrap failed: " + (OrtNativeBootstrap.LastError ?? "unknown"));
-                return null;
+                OrtNativeBootstrap.EnsureManagedAssemblyResolverRegistered();
+                OrtNativeBootstrap.LogStartupBannerIfSelected();
+
+                if (!OrtNativeBootstrap.EnsureInitialized())
+                {
+                    LogFailureOnce(normKey, "ORT native bootstrap failed: " + (OrtNativeBootstrap.LastError ?? "unknown"));
+                    return null;
+                }
             }
 
             string charKeyNorm = NormalizeCharacterKey(normKey);
@@ -312,47 +492,58 @@ namespace AiTeammate.AlphaDefect
             int tokStride = hasSpec ? charSpec.TokFeatsStride : 22;
             int candStride = hasSpec ? charSpec.CandFeatsStride : 14;
 
-            string defaultFp16File = hasSpec
-                ? charSpec.ModelFileName
-                : ("macro_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28_fp16.onnx");
-            string defaultFp32File = hasSpec
-                ? charSpec.Fp32ModelFileName
-                : ("macro_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28_fp32.onnx");
-            string defaultVocabFile = hasSpec
-                ? charSpec.VocabFileName
-                : ("vocab_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28.json");
-            string defaultMetaFile = hasSpec
-                ? charSpec.MetaFileName
-                : ("macro_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28_meta.json");
-
             string modelPath;
-            if (!string.IsNullOrEmpty(modelPathOverride))
+            string vocabPath;
+            string metaPath;
+            if (createHook != null)
             {
-                modelPath = modelPathOverride;
+                modelPath = !string.IsNullOrEmpty(modelPathOverride) ? modelPathOverride : ("mock://" + normKey);
+                vocabPath = !string.IsNullOrEmpty(vocabPathOverride) ? vocabPathOverride : "";
+                metaPath = "";
             }
             else
             {
-                string pref = ReadEnv("AITEAMMATE_AD_PRECISION");
-                bool preferFp32 = string.Equals(pref != null ? pref.Trim() : "", "fp32", StringComparison.OrdinalIgnoreCase);
-                modelPath = preferFp32
-                    ? (ResolveAssetPath(defaultFp32File) ?? ResolveAssetPath(defaultFp16File))
-                    : (ResolveAssetPath(defaultFp16File) ?? ResolveAssetPath(defaultFp32File));
-            }
-            string vocabPath = !string.IsNullOrEmpty(vocabPathOverride)
-                ? vocabPathOverride
-                : ResolveAssetPath(defaultVocabFile);
-            string metaPath = ResolveAssetPath(defaultMetaFile);
+                string defaultFp16File = hasSpec
+                    ? charSpec.ModelFileName
+                    : ("macro_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28_fp16.onnx");
+                string defaultFp32File = hasSpec
+                    ? charSpec.Fp32ModelFileName
+                    : ("macro_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28_fp32.onnx");
+                string defaultVocabFile = hasSpec
+                    ? charSpec.VocabFileName
+                    : ("vocab_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28.json");
+                string defaultMetaFile = hasSpec
+                    ? charSpec.MetaFileName
+                    : ("macro_" + (string.IsNullOrEmpty(charKeyNorm) ? normKey : charKeyNorm).ToLowerInvariant() + "_v28_meta.json");
 
-            if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath))
-            {
-                string modDir = ResolvePrimarySearchDir();
-                LogMissingWeightsOnce(modDir);
-                return null;
-            }
-            if (string.IsNullOrEmpty(vocabPath) || !File.Exists(vocabPath))
-            {
-                LogFailureOnce(normKey, "Vocab JSON file not found for " + normKey + " (" + (vocabPath ?? "null") + ")");
-                return null;
+                if (!string.IsNullOrEmpty(modelPathOverride))
+                {
+                    modelPath = modelPathOverride;
+                }
+                else
+                {
+                    string pref = ReadEnv("AITEAMMATE_AD_PRECISION");
+                    bool preferFp32 = string.Equals(pref != null ? pref.Trim() : "", "fp32", StringComparison.OrdinalIgnoreCase);
+                    modelPath = preferFp32
+                        ? (ResolveAssetPath(defaultFp32File) ?? ResolveAssetPath(defaultFp16File))
+                        : (ResolveAssetPath(defaultFp16File) ?? ResolveAssetPath(defaultFp32File));
+                }
+                vocabPath = !string.IsNullOrEmpty(vocabPathOverride)
+                    ? vocabPathOverride
+                    : ResolveAssetPath(defaultVocabFile);
+                metaPath = ResolveAssetPath(defaultMetaFile);
+
+                if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath))
+                {
+                    string modDir = ResolvePrimarySearchDir();
+                    LogMissingWeightsOnce(modDir);
+                    return null;
+                }
+                if (string.IsNullOrEmpty(vocabPath) || !File.Exists(vocabPath))
+                {
+                    LogFailureOnce(normKey, "Vocab JSON file not found for " + normKey + " (" + (vocabPath ?? "null") + ")");
+                    return null;
+                }
             }
 
             bool headlessMode = forceHeadlessOverride.HasValue
@@ -362,26 +553,41 @@ namespace AiTeammate.AlphaDefect
             ResolveThreadCounts(headlessMode, out intraOp, out interOp);
 
             LoadedSession created = null;
+            object rawCreated = null;
             try
             {
                 AlphaDefectVocab vocab = null;
-                lock (_sync)
+                bool reqContentFeats = false;
+                AlphaDefectContentExtractor.CachedMatrix contentMatrix = null;
+                if (createHook != null)
                 {
-                    AlphaDefectVocab existingVocab;
-                    if (hasSpec && _trackedVocabs.TryGetValue(normKey, out existingVocab) && existingVocab != null)
+                    rawCreated = createHook(normKey, intraOp, interOp);
+                    if (rawCreated == null)
                     {
-                        vocab = existingVocab;
+                        LogFailureOnce(normKey, "Test createHook returned null for " + normKey);
+                        return null;
                     }
                 }
-                if (vocab == null)
+                else
                 {
-                    vocab = AlphaDefectVocab.LoadFromFile(vocabPath);
+                    lock (_sync)
+                    {
+                        AlphaDefectVocab existingVocab;
+                        if (hasSpec && _trackedVocabs.TryGetValue(normKey, out existingVocab) && existingVocab != null)
+                        {
+                            vocab = existingVocab;
+                        }
+                    }
+                    if (vocab == null)
+                    {
+                        vocab = AlphaDefectVocab.LoadFromFile(vocabPath);
+                    }
+                    rawCreated = OrtSessionBridge.CreateSessionNoInline(modelPath, intraOp, interOp);
+                    reqContentFeats = OrtSessionBridge.SessionRequiresContentFeatsNoInline(rawCreated);
+                    contentMatrix = reqContentFeats
+                        ? AlphaDefectContentExtractor.GetOrBuildContentMatrix(normKey, vocab, metaPath)
+                        : null;
                 }
-                object rawSession = OrtSessionBridge.CreateSessionNoInline(modelPath, intraOp, interOp);
-                bool reqContentFeats = OrtSessionBridge.SessionRequiresContentFeatsNoInline(rawSession);
-                AlphaDefectContentExtractor.CachedMatrix contentMatrix = reqContentFeats
-                    ? AlphaDefectContentExtractor.GetOrBuildContentMatrix(normKey, vocab, metaPath)
-                    : null;
                 created = new LoadedSession();
                 created.CharacterKey = normKey;
                 created.ModelPath = modelPath;
@@ -392,11 +598,11 @@ namespace AiTeammate.AlphaDefect
                 created.CandFeatsStride = candStride;
                 created.IntraOpNumThreads = intraOp;
                 created.InterOpNumThreads = interOp;
-                created.RawSession = rawSession;
+                created.RawSession = rawCreated;
                 created.Vocab = vocab;
                 created.RequiresContentFeats = reqContentFeats;
                 created.ContentMatrix = contentMatrix;
-                if (hasSpec && vocab != null)
+                if (createHook == null && hasSpec && vocab != null)
                 {
                     lock (_sync)
                     {
@@ -409,40 +615,69 @@ namespace AiTeammate.AlphaDefect
             }
             catch (Exception ex)
             {
-                if (created != null && created.RawSession != null)
+                object failedRaw = (created != null && created.RawSession != null) ? created.RawSession : rawCreated;
+                if (created != null) created.RawSession = null;
+                if (failedRaw != null)
                 {
-                    OrtSessionBridge.DisposeSessionNoInline(created.RawSession);
+                    DisposeRawSession(failedRaw);
                 }
                 LogFailureOnce(normKey, "Failed to create InferenceSession: " + ex.GetType().Name + ": " + ex.Message);
                 return null;
             }
 
+            List<object> toDisposeNow = null;
+            LoadedSession published = null;
             lock (_sync)
             {
                 LinkedListNode<CacheNode> raceNode;
                 if (_cache.TryGetValue(normKey, out raceNode))
                 {
-                    OrtSessionBridge.DisposeSessionNoInline(created.RawSession);
+                    if (created.RawSession != null)
+                    {
+                        toDisposeNow = new List<object>(1);
+                        toDisposeNow.Add(created.RawSession);
+                        created.RawSession = null;
+                    }
+                    created.Disposed = true;
                     _lruList.Remove(raceNode);
                     _lruList.AddFirst(raceNode);
-                    return raceNode.Value.Entry;
+                    published = raceNode.Value.Entry;
+                    if (acquireLease)
+                    {
+                        published.ActiveRefs++;
+                        lease = new SessionLease(published);
+                    }
                 }
-
-                CacheNode nodeData = new CacheNode();
-                nodeData.Key = normKey;
-                nodeData.Entry = created;
-                LinkedListNode<CacheNode> node = new LinkedListNode<CacheNode>(nodeData);
-                _lruList.AddFirst(node);
-                _cache[normKey] = node;
-                EnforceCapacityLocked();
+                else
+                {
+                    if (acquireLease)
+                    {
+                        created.ActiveRefs = 1;
+                        lease = new SessionLease(created);
+                    }
+                    CacheNode nodeData = new CacheNode();
+                    nodeData.Key = normKey;
+                    nodeData.Entry = created;
+                    LinkedListNode<CacheNode> node = new LinkedListNode<CacheNode>(nodeData);
+                    _lruList.AddFirst(node);
+                    _cache[normKey] = node;
+                    published = created;
+                    toDisposeNow = new List<object>();
+                    EnforceCapacityLocked(toDisposeNow);
+                }
             }
 
-            LogSuccessOnce(normKey, string.Format(
-                CultureInfo.InvariantCulture,
-                "[AiTeammate][AlphaDefect] session_loaded char={0} model={1} fmt={2} intra_op={3} inter_op={4} headless={5} lru_cap={6}",
-                normKey, Path.GetFileName(modelPath), obsFormat, intraOp, interOp, headlessMode ? 1 : 0, ResolveMaxCachedSessions()));
+            DisposeRawSessionList(toDisposeNow);
 
-            return created;
+            if (createHook == null && object.ReferenceEquals(published, created))
+            {
+                LogSuccessOnce(normKey, string.Format(
+                    CultureInfo.InvariantCulture,
+                    "[AiTeammate][AlphaDefect] session_loaded char={0} model={1} fmt={2} intra_op={3} inter_op={4} headless={5} lru_cap={6}",
+                    normKey, Path.GetFileName(modelPath), obsFormat, intraOp, interOp, headlessMode ? 1 : 0, ResolveMaxCachedSessions()));
+            }
+
+            return published;
         }
 
         public static List<KeyValuePair<string, AlphaDefectVocab>> GetAllTrackedVocabsByCharacter()
@@ -473,7 +708,7 @@ namespace AiTeammate.AlphaDefect
             }
         }
 
-        private static void EnforceCapacityLocked()
+        private static void EnforceCapacityLocked(List<object> toDisposeNow)
         {
             int maxCap = ResolveMaxCachedSessions();
             while (_cache.Count > maxCap && _lruList.Last != null)
@@ -483,12 +718,57 @@ namespace AiTeammate.AlphaDefect
                 if (victim.Value != null)
                 {
                     _cache.Remove(victim.Value.Key);
-                    if (victim.Value.Entry != null && victim.Value.Entry.RawSession != null)
+                    LoadedSession entry = victim.Value.Entry;
+                    if (entry != null)
                     {
-                        OrtSessionBridge.DisposeSessionNoInline(victim.Value.Entry.RawSession);
+                        bool wasAlreadyPending = entry.EvictedOrPendingDispose;
+                        entry.EvictedOrPendingDispose = true;
+                        if (!entry.Disposed)
+                        {
+                            if (entry.ActiveRefs <= 0)
+                            {
+                                entry.Disposed = true;
+                                if (entry.RawSession != null)
+                                {
+                                    toDisposeNow.Add(entry.RawSession);
+                                    entry.RawSession = null;
+                                }
+                            }
+                            else if (!wasAlreadyPending)
+                            {
+                                _pendingDisposeCount++;
+                            }
+                        }
                     }
                 }
                 _evictionCount++;
+            }
+        }
+
+        private static void DisposeRawSession(object rawSession)
+        {
+            if (rawSession == null) return;
+            Action<object> hook;
+            lock (_sync)
+            {
+                hook = _testDisposeSessionHook;
+            }
+            if (hook != null)
+            {
+                hook(rawSession);
+            }
+            else
+            {
+                OrtSessionBridge.DisposeSessionNoInline(rawSession);
+            }
+        }
+
+        private static void DisposeRawSessionList(List<object> toDispose)
+        {
+            if (toDispose == null || toDispose.Count == 0) return;
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                DisposeRawSession(toDispose[i]);
             }
         }
 

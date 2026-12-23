@@ -1848,7 +1848,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.5.0 — 2026-12-22 Cross-Turn Boss Predictor & Tiered Redline, Coop Intent Blackboard, Manual Bot Potion UI & Undo-EndTurn, Mobile Phase 1 Slimming");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.5.1 — 2026-12-22 Mobile Smoothness Phase 2 & 3 (SessionLease Refcount + Lock-Free Dispose, Async ONNX Offload for Shop/Card/Relic, 6-8ms Cross-Frame Beam Search Time-Slicing)");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 

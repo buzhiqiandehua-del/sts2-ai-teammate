@@ -1,4 +1,4 @@
-# AiTeammate v1.5.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.5.1 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,24 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v1.5.1 更新说明
+
+本次更新专注**移动端流畅档深度顺滑化（Phase 2 & Phase 3）**，彻底消除切房/选牌/商店瞬间与复杂战局中的主线程尖峰卡顿；**PC 高性能档与 Headless 保持 100% 零行为漂移**，全部 5 份 `mod/*.json` 冻结权重零改动。
+
+1. **移动端流畅档 Phase 2：ONNX `Task.Run` 异步卸载 + `SessionLease` 引用计数防 UAF**
+   - 在 `AlphaDefectSessionManager` 引入 `SessionLease` 引用计数与无锁延迟释放（含 LRU 淘汰/清缓存/上限熔断保护），配合 `AlphaDefectMacroEngine` 纯数值 `Task.Run` 异步卸载与 `RunGen/RoomGen` 世代校验。
+   - 商店、选牌奖励与选遗物（Path A / Path B）接入异步推理与并发防重入/遗物冲突重选，消除切换瞬间的 `50~300ms` 同步卡顿毛刺。
+
+2. **移动端流畅档 Phase 3：`6–8ms` 跨帧 Beam Search 时间片状态机**
+   - 将 `DecideLiveDetailedCore` 零漂移拆分为状态初始化、单节点展开与终局收尾三段可复用助手，并在流畅档上线 `StepDecideLiveTimeSlice` 跨帧状态机。
+   - 单帧搜索预算收敛至 `6~8ms`（默认 `7.0ms`，总计算上限 `48ms` / `12` 帧），每帧原子推进并严格恢复 `BeamRootCache` 与 `LocalContext.NetId`；盘面变动/清场/切回合/切战即刻失效清零，仅在完成后写入 `0.25s` 冷却。
+
+3. **零回归验证与兼容性**
+   - 新增离线并发与时间片单测覆盖（`P2-01~P2-10`、`P3-01~P3-10` 共 `20/20 PASS`），PC 高性能档、Headless、混合联机房及 1P 原版单人模式保持 **100% 零行为漂移**。
+   - 5 份 `mod/*.json` 冻结权重保持与 `v1.0.0`~`v1.5.0` **100% 比特一致**。
+
+> ⚠️ **手机端 / 安卓安装醒目提醒**：安卓启动器导入 Mod 为**整目录替换**，**移动端更新必须直接安装 `AiTeammate-v1.5.1-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**（否则会丢失 6 职业 ONNX 权重与 ORT 运行库）。
 
 ## v1.5.0 更新说明
 
@@ -296,10 +314,10 @@
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
 2. **首次安装 / 手机端更新（推荐 Full 完整包）**：
-   - 下载 Release 中的 `AiTeammate-v1.5.0-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
-   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.5.0-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
+   - 下载 Release 中的 `AiTeammate-v1.5.1-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.5.1-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
 3. **PC 老用户覆盖升级（CoreOnly 轻量包）**：
-   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` / `v1.4.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.5.0-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
+   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` / `v1.4.x` / `v1.5.0` 完整版与权重的用户，只需下载 `AiTeammate-v1.5.1-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -310,6 +328,18 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.5.1 (Mobile Smoothness Phase 2 & 3: Async ONNX Offload + 6–8ms Cross-Frame Beam Search Time-Slicing)
+**100% zero behavior drift** on PC high-performance mode and Headless benchmarks; all 5 frozen `mod/*.json` weight/score files remain untouched.
+1. **Mobile Smooth Mode Phase 2 — `Task.Run` Async ONNX Offload & `SessionLease` Ref-Counting**:
+   - Added `SessionLease` ref-counting with lock-free deferred disposal in `AlphaDefectSessionManager` (eliminating LRU eviction UAF races) and pure-numeric `Task.Run` evaluation in `AlphaDefectMacroEngine` with `RunGen/RoomGen` freshness checks.
+   - Wired async inference into shop visits, card rewards (with in-flight deduplication), and relic selection (Path A & Path B with live taken-index conflict re-pick), eliminating `50~300ms` synchronous stalls on mobile.
+2. **Mobile Smooth Mode Phase 3 — `6–8ms` Cross-Frame Beam Search Time-Slicing**:
+   - Split `DecideLiveDetailedCore` into zero-drift init/expand/finalize helpers and introduced `StepDecideLiveTimeSlice` for mobile smooth mode.
+   - Converges per-frame search budget to `6~8ms` (default `7.0ms`, capped at `48ms` / `12` frames), atomically restores `BeamRootCache` and `LocalContext.NetId` every frame, clears immediately on board/round/combat invalidation, and records the `0.25s` cooldown only after completion.
+3. **Verification & Compatibility**:
+   - Offline suites cover `P2-01..P2-10` and `P3-01..P3-10` (`20/20 PASS`). All 5 `mod/*.json` frozen weight files remain **100% bit-identical** to `v1.0.0`–`v1.5.0`.
+- **Android / Mobile Install Reminder**: Android mod launchers perform **full directory replacement** on import. **Mobile users MUST install `AiTeammate-v1.5.1-Full.zip` directly and must NOT overwrite with `CoreOnly.zip`.**
 
 ### What's New in v1.5.0 (Cross-Turn Boss Predictor, Co-op Intent Blackboard, Manual AI Potion UI & Mobile Phase 1 Slimming)
 All 5 frozen `mod/*.json` weight/score files remain **100% bit-identical** to `v1.0.0`–`v1.4.1`, with zero intrusion on vanilla 1P solo mode.
@@ -472,8 +502,8 @@ Verified with the **`Lockbox60` blind benchmark** and 100% bit-identical frozen 
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.5.0-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
-3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.5.0-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
+2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.5.1-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
+3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.5.1-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
 
 ## License
 - **AiTeammate**: [MIT License](LICENSE)

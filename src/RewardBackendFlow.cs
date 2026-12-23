@@ -22,10 +22,54 @@ using AiTeammate.AlphaDefect;
 
 namespace AiTeammate
 {
+    public sealed class InFlightDedupGate<TKey>
+    {
+        private readonly object _sync = new object();
+        private readonly HashSet<TKey> _inFlight = new HashSet<TKey>();
+
+        public bool TryEnter(TKey key)
+        {
+            if (object.Equals(key, default(TKey))) return false;
+            lock (_sync)
+            {
+                return _inFlight.Add(key);
+            }
+        }
+
+        public bool Exit(TKey key)
+        {
+            if (object.Equals(key, default(TKey))) return false;
+            lock (_sync)
+            {
+                return _inFlight.Remove(key);
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_sync)
+            {
+                _inFlight.Clear();
+            }
+        }
+
+        public int Count
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _inFlight.Count;
+                }
+            }
+        }
+    }
+
     // BS4: keep DRA installed; replace only its merged combat reward transaction.
     // The synchronizer's native per-owner state and selection Task remain authoritative.
     public static class RewardBackendFlow
     {
+        private static readonly InFlightDedupGate<CardReward> _cardRewardInFlightGate = new InFlightDedupGate<CardReward>();
         private static readonly Dictionary<Reward, RewardsSet> Owners = new Dictionary<Reward, RewardsSet>();
         private static readonly Dictionary<Reward, Task> Selections = new Dictionary<Reward, Task>();
         public static readonly HashSet<Reward> Decided = new HashSet<Reward>();
@@ -367,7 +411,7 @@ namespace AiTeammate
             FlowCoordinator.CancelRewardBatch(reason);
             foreach (NRewardsScreen screen in new List<NRewardsScreen>(Screens)) RetireOverlay(screen);
             foreach (NCardRewardSelectionScreen screen in new List<NCardRewardSelectionScreen>(CardScreens.Keys)) RetireOverlay(screen);
-            Owners.Clear(); RewardGenerations.Clear(); Sets.Clear(); Selections.Clear(); Decided.Clear(); Screens.Clear(); CardScreens.Clear(); SubmittedScreens.Clear(); CardDecisions.Clear(); ManualRewards.Clear(); ResolvedRewards.Clear(); AutoStartedScreens.Clear();
+            Owners.Clear(); RewardGenerations.Clear(); Sets.Clear(); Selections.Clear(); Decided.Clear(); Screens.Clear(); CardScreens.Clear(); SubmittedScreens.Clear(); CardDecisions.Clear(); ManualRewards.Clear(); ResolvedRewards.Clear(); AutoStartedScreens.Clear(); _cardRewardInFlightGate.Clear();
             SelectingCard = null;
             ChoiceSuppressionPatches.LastOverlaySuppressedTime = DateTime.MinValue;
             ActiveRoom = null; Producer = null; ActiveOwnerSet = null;
@@ -1452,7 +1496,31 @@ namespace AiTeammate
                     string id, source, error, scores;
                     CardModel card;
                     int index;
-                    FlowCoordinator.EvaluateCardReward(reward.Player, options, out id, out card, out source, out index, out error, out scores);
+                    if (AlphaDefectMacroEngine.ShouldOffloadOnnxAsync())
+                    {
+                        int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
+                        int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+                        FlowCoordinator.CardRewardEvalSnapshot snap = await FlowCoordinator.EvaluateCardRewardAsync(
+                            reward.Player, options, capturedRunGen, capturedRoomGen);
+                        if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+                            || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen)
+                            || !GodotObject.IsInstanceValid(screen)
+                            || !screen.IsInsideTree()
+                            || ResolvedRewards.Contains(reward))
+                        {
+                            return;
+                        }
+                        id = snap.ChosenId;
+                        card = snap.ChosenCard;
+                        source = snap.Source;
+                        index = snap.ChosenIndex;
+                        error = snap.Error;
+                        scores = snap.Scores;
+                    }
+                    else
+                    {
+                        FlowCoordinator.EvaluateCardReward(reward.Player, options, out id, out card, out source, out index, out error, out scores);
+                    }
                     if (source == "skip" || (index < 0 && card == null && source != "circuit-open"))
                     {
                         // #5.136 / #5.248: explicit skip decision - release only this card, keep the set intact.
@@ -1794,88 +1862,162 @@ namespace AiTeammate
                 if (!GodotObject.IsInstanceValid(screen) || !screen.IsInsideTree()) throw new InvalidOperationException("Native card reward screen is not live");
                 var options = AccessTools.Field(typeof(NCardRewardSelectionScreen), "_options").GetValue(screen) as IReadOnlyList<CardCreationResult>;
                 if (options == null || options.Count == 0) throw new InvalidOperationException("Native card reward options empty");
+
+                if (AlphaDefectMacroEngine.ShouldOffloadOnnxAsync() && AlphaDefectMacroEngine.IsActiveForPlayer(reward.Player))
+                {
+                    if (!_cardRewardInFlightGate.TryEnter(reward))
+                    {
+                        return;
+                    }
+                    int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
+                    int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+                    SubmitNativeCardChoiceAsync(screen, reward, choice, options, isManaged, capturedRunGen, capturedRoomGen);
+                    return;
+                }
+
                 string id, source, error, scores; CardModel card; int index;
                 FlowCoordinator.EvaluateCardReward(reward.Player, options, out id, out card, out source, out index, out error, out scores);
-                if (source == "skip" || (index < 0 && card == null && source != "circuit-open"))
-                {
-                    // #5.136 / #5.248: explicit skip decision - release only this card, keep the set intact.
-                    if (SkipP2CardRewardSingle(screen, reward, source)) return;
-                    throw new InvalidOperationException("Card skip could not be released safely");
-                }
-                if (source == "circuit-open" || index < 0 || index >= options.Count || card == null) throw new InvalidOperationException("Card decision unavailable: " + source);
-                var holder = screen.GetCardHolder(card);
-                if (holder == null) throw new InvalidOperationException("Selected native card holder missing");
-                CardDecisions[reward] = "pick=" + index + " reason=" + source + " scores=" + scores + " card=" + id;
-                GD.Print("[AiTeammate][Flow] p2-card-choice-submit owner=P2 " + CardDecisions[reward] + " native=true");
-                try
-                {
-                    List<string> macroCands = new List<string>();
-                    for (int ci = 0; ci < options.Count; ci++)
-                    {
-                        CardModel mc = options[ci].Card;
-                        macroCands.Add(mc != null && mc.Id != null ? mc.Id.ToString() : "unknown");
-                    }
-                    string attrExtra = null;
-                    try
-                    {
-                        attrExtra = (source == "alphadefect_onnx")
-                            ? AlphaDefectMacroEngine.GetLastAttributionJson(reward != null ? reward.Player : null)
-                            : DeckSynergyEvaluator.GetLastDraftAttributionJson(reward != null ? reward.Player : null);
-                    }
-                    catch { }
-                    MacroTraceRecorder.RecordDecision("P2", "card_reward", macroCands, id ?? "unknown", source ?? "core", attrExtra);
-                }
-                catch { }
-
-                Player p2 = reward.Player;
-                Player p1 = FlowCoordinator.GetPlayer1();
-                int p2DeckBefore = (p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : -1;
-                int p1DeckBefore = (p1 != null && p1.Deck != null && p1.Deck.Cards != null) ? p1.Deck.Cards.Count : -1;
-
-                AccessTools.Method(typeof(NCardRewardSelectionScreen), "SelectCard").Invoke(screen, new object[] { holder });
-
-                if (!isManaged)
-                {
-                    ResolvedRewards.Add(reward);
-                    FlowCoordinator.MarkRewardBackendConfirmed(reward, "P2");
-                    GD.Print("[AiTeammate][RewardFlow] Unmanaged P2 card reward auto-selected: " + (holder.CardModel != null ? holder.CardModel.Id.ToString() : (id ?? "unknown")));
-                }
-
-                Callable.From(delegate
-                {
-                    try
-                    {
-                        int p2DeckAfter = (p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : -1;
-                        int p1DeckAfter = (p1 != null && p1.Deck != null && p1.Deck.Cards != null) ? p1.Deck.Cards.Count : -1;
-                        GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-backend-confirmed owner=P2 deckOwner=P2 card={0} p2Deck={1} p1Deck={2}", id, p2DeckAfter, p1DeckAfter));
-                    }
-                    catch (Exception exV)
-                    {
-                        GD.PrintErr("[AiTeammate][Flow] p2-card-choice-verify error: " + exV.Message);
-                    }
-                }).CallDeferred();
+                CompleteNativeCardChoiceSubmission(screen, reward, options, isManaged, id, card, source, index, scores);
             }
             catch (Exception ex)
             {
-                int retries = 0;
-                CardChoiceRetries.TryGetValue(reward, out retries);
-                retries++;
-                CardChoiceRetries[reward] = retries;
+                HandleNativeCardChoiceError(screen, reward, ex);
+            }
+        }
 
-                if (retries < 3)
+        private static async void SubmitNativeCardChoiceAsync(
+            NCardRewardSelectionScreen screen,
+            CardReward reward,
+            Task<int?> choice,
+            IReadOnlyList<CardCreationResult> options,
+            bool isManaged,
+            int capturedRunGen,
+            int capturedRoomGen)
+        {
+            try
+            {
+                FlowCoordinator.CardRewardEvalSnapshot snap = await FlowCoordinator.EvaluateCardRewardAsync(
+                    reward.Player, options, capturedRunGen, capturedRoomGen);
+                if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+                    || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen)
+                    || !GodotObject.IsInstanceValid(screen)
+                    || !screen.IsInsideTree()
+                    || ResolvedRewards.Contains(reward)
+                    || (choice != null && choice.IsCompleted))
                 {
-                    SubmittedScreens.Remove(screen);
-                    Exception retryRoot = ex;
-                    while (retryRoot.InnerException != null) retryRoot = retryRoot.InnerException;
-                    GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-retry-scheduled owner=P2 attempt={0} error={1} inner={2}: {3}",
-                        retries, ex.Message, retryRoot.GetType().Name, retryRoot.Message));
+                    return;
                 }
-                else
+                CompleteNativeCardChoiceSubmission(
+                    screen, reward, options, isManaged,
+                    snap.ChosenId, snap.ChosenCard, snap.Source, snap.ChosenIndex, snap.Scores);
+            }
+            catch (Exception ex)
+            {
+                HandleNativeCardChoiceError(screen, reward, ex);
+            }
+            finally
+            {
+                _cardRewardInFlightGate.Exit(reward);
+            }
+        }
+
+        private static void CompleteNativeCardChoiceSubmission(
+            NCardRewardSelectionScreen screen,
+            CardReward reward,
+            IReadOnlyList<CardCreationResult> options,
+            bool isManaged,
+            string id,
+            CardModel card,
+            string source,
+            int index,
+            string scores)
+        {
+            if (source == "skip" || (index < 0 && card == null && source != "circuit-open"))
+            {
+                // #5.136 / #5.248: explicit skip decision - release only this card, keep the set intact.
+                if (SkipP2CardRewardSingle(screen, reward, source)) return;
+                throw new InvalidOperationException("Card skip could not be released safely");
+            }
+            if (source == "circuit-open" || index < 0 || index >= options.Count || card == null) throw new InvalidOperationException("Card decision unavailable: " + source);
+            var holder = screen.GetCardHolder(card);
+            if (holder == null) throw new InvalidOperationException("Selected native card holder missing");
+            CardDecisions[reward] = "pick=" + index + " reason=" + source + " scores=" + scores + " card=" + id;
+            GD.Print("[AiTeammate][Flow] p2-card-choice-submit owner=P2 " + CardDecisions[reward] + " native=true");
+            try
+            {
+                List<string> macroCands = new List<string>();
+                for (int ci = 0; ci < options.Count; ci++)
                 {
-                    ManualRewards.Add(reward);
-                    CardDecisions.Remove(reward);
-                    GD.PrintErr(string.Format("[AiTeammate][Flow] p2-card-choice-failed owner=P2 reason=retry-limit-exceeded attempts={0} error={1}", retries, ex.Message));
+                    CardModel mc = options[ci].Card;
+                    macroCands.Add(mc != null && mc.Id != null ? mc.Id.ToString() : "unknown");
                 }
+                string attrExtra = null;
+                try
+                {
+                    attrExtra = (source == "alphadefect_onnx")
+                        ? AlphaDefectMacroEngine.GetLastAttributionJson(reward != null ? reward.Player : null)
+                        : DeckSynergyEvaluator.GetLastDraftAttributionJson(reward != null ? reward.Player : null);
+                }
+                catch (Exception exAttr)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] p2-card-choice attribution error: " + exAttr.Message);
+                }
+                MacroTraceRecorder.RecordDecision("P2", "card_reward", macroCands, id ?? "unknown", source ?? "core", attrExtra);
+            }
+            catch (Exception exTrace)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] p2-card-choice trace error: " + exTrace.Message);
+            }
+
+            Player p2 = reward.Player;
+            Player p1 = FlowCoordinator.GetPlayer1();
+            int p2DeckBefore = (p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : -1;
+            int p1DeckBefore = (p1 != null && p1.Deck != null && p1.Deck.Cards != null) ? p1.Deck.Cards.Count : -1;
+
+            AccessTools.Method(typeof(NCardRewardSelectionScreen), "SelectCard").Invoke(screen, new object[] { holder });
+
+            if (!isManaged)
+            {
+                ResolvedRewards.Add(reward);
+                FlowCoordinator.MarkRewardBackendConfirmed(reward, "P2");
+                GD.Print("[AiTeammate][RewardFlow] Unmanaged P2 card reward auto-selected: " + (holder.CardModel != null ? holder.CardModel.Id.ToString() : (id ?? "unknown")));
+            }
+
+            Callable.From(delegate
+            {
+                try
+                {
+                    int p2DeckAfter = (p2 != null && p2.Deck != null && p2.Deck.Cards != null) ? p2.Deck.Cards.Count : -1;
+                    int p1DeckAfter = (p1 != null && p1.Deck != null && p1.Deck.Cards != null) ? p1.Deck.Cards.Count : -1;
+                    GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-backend-confirmed owner=P2 deckOwner=P2 card={0} p2Deck={1} p1Deck={2}", id, p2DeckAfter, p1DeckAfter));
+                }
+                catch (Exception exV)
+                {
+                    GD.PrintErr("[AiTeammate][Flow] p2-card-choice-verify error: " + exV.Message);
+                }
+            }).CallDeferred();
+        }
+
+        private static void HandleNativeCardChoiceError(NCardRewardSelectionScreen screen, CardReward reward, Exception ex)
+        {
+            int retries = 0;
+            CardChoiceRetries.TryGetValue(reward, out retries);
+            retries++;
+            CardChoiceRetries[reward] = retries;
+
+            if (retries < 3)
+            {
+                SubmittedScreens.Remove(screen);
+                Exception retryRoot = ex;
+                while (retryRoot.InnerException != null) retryRoot = retryRoot.InnerException;
+                GD.Print(string.Format("[AiTeammate][Flow] p2-card-choice-retry-scheduled owner=P2 attempt={0} error={1} inner={2}: {3}",
+                    retries, ex.Message, retryRoot.GetType().Name, retryRoot.Message));
+            }
+            else
+            {
+                ManualRewards.Add(reward);
+                CardDecisions.Remove(reward);
+                GD.PrintErr(string.Format("[AiTeammate][Flow] p2-card-choice-failed owner=P2 reason=retry-limit-exceeded attempts={0} error={1}", retries, ex.Message));
             }
         }
 
