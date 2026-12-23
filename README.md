@@ -1,4 +1,4 @@
-# AiTeammate v1.4.1 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v1.5.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,40 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v1.5.0 更新说明
+
+本次更新带来**跨回合 Boss 预测与分层安全红线**、**多人队内意图黑板**、**悬浮窗手动指挥 AI 扔药水（支持自动撤销结束回合后扔药再重结束）**以及**移动端 Phase 1 零行为漂移减负**，并已完成 **Lockbox60 三版同种子配对实测验证**。全部 5 份 `mod/*.json` 冻结权重保持与 `v1.0.0`~`v1.4.1` **100% 比特一致**，1P 单人模式保持零侵入。
+
+1. **跨回合 Boss 预测与分层红线（`CrossTurnBossPredictor5_325`）**
+   - 新增跨回合 Boss 行动预测器与分层 TTK 安全红线，配合 `rootSim` 回合历史回填与真实遗物计数器，降低 Boss / 精英战因短视贪攻引发的次回合猝死。
+   - 强化 `Enrage` / `AeonGlass` 战术处理与 `DynamicVars` / Ancient 事件评估精度，并修复遗物日志记录异常。
+
+2. **多人意图黑板与条件协同估值（`CoopIntentBlackboard5_320`）**
+   - 新增队内共享意图黑板（按版本号精确失效缓存），配合确定性无头协同调度器与 4P 团队协同聚合。
+   - 补齐条件型多人遗物 EV 评估（如 `Brimstone` / `PhilosopherStone`），修复易伤 / 多队友协同计分与 4P 药水使用资格 / 增益逻辑。
+
+3. **全新三级悬浮面板：手动指挥 AI 队友投掷药水（`ManualBotPotionCommand5_330`）**
+   - 局内悬浮 UI 新增 3 级轻量菜单：**选 AI 队友 → 选药水 → 选目标（友方 / 敌方 / 无目标直投）**。
+   - 支持已结束回合的 AI 队友自动执行 **撤销结束回合 → 扔药水 → 重新结束回合**，内置 `350ms` 防抖、上下文令牌校验与执行后 `InvalidateBotCombatPlans("manual-bot-potion")` 自动重规划。
+
+4. **移动端 Phase 1 零行为漂移瘦身 & 跨房稳定性加固**
+   - 缓存 `ObserverMode` 与环境反射查询，队伍查询改为零每帧堆分配复用缓冲，空闲期 UI 自动瘦身。
+   - 防护 `CardPileCmd.CreateCardNodeAndUpdateVisuals` 视觉空引用（NRE），拦截跨房残留的僵尸 `CombatManager.IsInProgress`，加固混合房 `NetId` 与渲染安全守卫。
+   - 延续 `v1.4.1` 对 `CoopVision 2.0.0` 与 `STS2-RitsuLib v0.6.24+` 的兼容修复。
+
+5. **实测战绩（A10 4P 全程配对验证）**
+   - **Act 2 `n=40` 实测**：胜局均损 **`29.610` → `25.486 HP`（`-13.9%`）**。
+   - **Lockbox60 三版同种子配对（60/60 完赛，阵容 0 不一致，日志 60/60 可读）**：
+     - 过 Act 1 Boss（进 Act 2）：Baseline `45/60 (75.0%)` / v1.4.0 `43/60 (71.7%)` / **v1.5.0 `51/60 (85.0%)`（`+13.3 pp` vs v1.4.0）**
+     - Act 2 Boss 抵达率：Baseline `25/60 (41.7%)` / v1.4.0 `30/60 (50.0%)` / **v1.5.0 `39/60 (65.0%)`（`+15.0 pp` vs v1.4.0）**
+     - 进 Act 3 到达率：Baseline `10/60 (16.7%)` / v1.4.0 `12/60 (20.0%)` / **v1.5.0 `14/60 (23.3%)`（`+3.3 pp` vs v1.4.0）**
+     - Act 3 Boss 抵达率：Baseline `4/60 (6.7%)` / v1.4.0 `9/60 (15.0%)` / **v1.5.0 `11/60 (18.3%)`（`+3.3 pp` vs v1.4.0）**
+     - 平均止步 Floor：`26.55` / `26.87` / **`30.27`（`+3.40` vs v1.4.0）**；平均战斗数：`11.08` / `11.35` / **`12.93`（`+1.58`）**
+     - `DECIMILLIPEDE` 致死：`13 (21.7%)` / `8 (13.3%)` / **`5 (8.3%)`（`-5.0 pp` vs v1.4.0）**
+     - 终态分布：胜 `0` / 负 `57` / `timeout` `2` / `crash` `1`（**0 stall**；2 局 `run_timeout_6000s` 均为 Act 3 高层，1 局 Act 3 F38 `process_exit_3221225477` crash）。
+
+> ⚠️ **手机端 / 安卓安装醒目提醒**：安卓启动器导入 Mod 为**整目录替换**，**移动端更新必须直接安装 `AiTeammate-v1.5.0-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**（否则会丢失 6 职业 ONNX 权重与 ORT 运行库）。
 
 ## v1.4.1 更新说明（热修复）
 
@@ -262,10 +296,10 @@
 ### 安装指南
 1. **零前置依赖（开箱即用）**：**AiTeammate 完全独立运行，零第三方 Mod 依赖**（`AiTeammate.json` 中 `"dependencies": []`，直接兼容《杀戮尖塔 2》原生 Mod 加载器与 Steam 创意工坊，无需安装任何前置库）。
 2. **首次安装 / 手机端更新（推荐 Full 完整包）**：
-   - 下载 Release 中的 `AiTeammate-v1.4.1-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
-   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.4.1-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
+   - 下载 Release 中的 `AiTeammate-v1.5.0-Full.zip`，解压至游戏目录 `<Slay the Spire 2>/mods/AiTeammate/`（已内含默认配置 `aiteammate_settings.json` 与 6 角色 AlphaDefect FP16 ONNX 权重及 ORT 运行库，开箱即用）。
+   - **安卓/手机端玩家注意**：安卓启动器导入 Mod 为整目录替换，**更新时请务必直接安装 `AiTeammate-v1.5.0-Full.zip`，切勿使用 `CoreOnly.zip` 覆盖**。
 3. **PC 老用户覆盖升级（CoreOnly 轻量包）**：
-   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` / `v1.4.0` 完整版与权重的用户，只需下载 `AiTeammate-v1.4.1-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
+   - PC 端已安装过 `v1.1.x` / `v1.2.x` / `v1.3.x` / `v1.4.x` 完整版与权重的用户，只需下载 `AiTeammate-v1.5.0-CoreOnly.zip` 解压覆盖同一目录（该包剔除了 `aiteammate_settings.json`，不会覆盖你的个人设置；未装权重时亦会自动平滑回退至内置 `neural` 后端）。
 
 ### 问题反馈 (Bug Report)
 - 如遇崩溃、卡死或明显出牌异常，请在 [GitHub Issues](../../issues) 提交反馈，并附上日志文件 `%APPDATA%\SlayTheSpire2\logs\godot.log`（以及复现步骤与截图）。
@@ -276,6 +310,21 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v1.5.0 (Cross-Turn Boss Predictor, Co-op Intent Blackboard, Manual AI Potion UI & Mobile Phase 1 Slimming)
+All 5 frozen `mod/*.json` weight/score files remain **100% bit-identical** to `v1.0.0`–`v1.4.1`, with zero intrusion on vanilla 1P solo mode.
+1. **Cross-Turn Boss Predictor & Tiered Redline (`CrossTurnBossPredictor5_325`)**:
+   - Added cross-turn boss action prediction and tiered TTK safety redlines with `rootSim` turn-history backfill and real relic counters, plus `Enrage` / `AeonGlass` tactic fixes and `DynamicVars` / Ancient event evaluation improvements.
+2. **Co-op Intent Blackboard & Conditional Synergy EV (`CoopIntentBlackboard5_320`)**:
+   - Added a versioned shared teammate intent blackboard, deterministic headless co-op scheduler, 4P team synergy aggregation, conditional multi-player relic EV (`Brimstone` / `PhilosopherStone`), and 4P potion eligibility/boost fixes.
+3. **Manual AI Potion Command Floating UI (`ManualBotPotionCommand5_330`)**:
+   - Added a 3-level floating menu (**Bot → Potion → Target**) supporting auto undo-end-turn → throw potion → re-end-turn for already-ended AI bots, with `350ms` debounce, context token guards, and post-command `InvalidateBotCombatPlans("manual-bot-potion")` replanning.
+4. **Mobile Perf Phase 1 & Cross-Room Stability Hardening**:
+   - Cached `ObserverMode` and environment reflection queries, switched squad queries to zero-alloc reusable buffers, added idle UI slimming, guarded `CardPileCmd.CreateCardNodeAndUpdateVisuals` NREs and zombie `CombatManager.IsInProgress` across rooms, and hardened hybrid `NetId`/render guards.
+5. **A10 4P Benchmark Results**:
+   - **Act 2 `n=40`**: average winning HP loss improved from **`29.610` → `25.486 HP` (`-13.9%`)**.
+   - **Lockbox60 (60/60 paired seeds, 0 lineup mismatch, 60/60 logs readable)**: Act 1 clear **`51/60 (85.0%)`** (`+13.3 pp` vs v1.4.0 `43/60`), Act 2 Boss reach **`39/60 (65.0%)`** (`+15.0 pp` vs `30/60`), Act 3 reach **`14/60 (23.3%)`** (`+3.3 pp` vs `12/60`), Act 3 Boss reach **`11/60 (18.3%)`** (`+3.3 pp` vs `9/60`), mean floor **`30.27`** (`+3.40` vs `26.87`), mean combats **`12.93`** (`+1.58`), `DECIMILLIPEDE` deaths **`5/60 (8.3%)`** (`-5.0 pp` vs `8/60`). Outcomes: `0 win / 57 lose / 2 timeout (Act 3 run_timeout_6000s) / 1 crash (Act 3 F38)` with **0 stalls**.
+- **Android / Mobile Install Reminder**: Android mod launchers perform **full directory replacement** on import. **Mobile users MUST install `AiTeammate-v1.5.0-Full.zip` directly and must NOT overwrite with `CoreOnly.zip`.**
 
 ### What's New in v1.4.1 (Hotfix: CoopVision 2.0.0 Byte-254, RitsuLib v0.6.24+ NetChecksums, Mobile Touch & Init Hardening)
 1. **CoopVision 2.0.0 Local Co-op Coexistence Fix (Issue #4)**:
@@ -423,8 +472,8 @@ Verified with the **`Lockbox60` blind benchmark** and 100% bit-identical frozen 
 
 ### Installation
 1. **Zero Dependencies**: Works out-of-the-box with Slay the Spire 2's built-in mod loader and Steam Workshop (`"dependencies": []`).
-2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.4.1-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
-3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.4.1-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
+2. **Fresh Install / Mobile Update (Full Pack)**: Extract `AiTeammate-v1.5.0-Full.zip` into `<Slay the Spire 2>/mods/AiTeammate/` (includes default `aiteammate_settings.json`, all 6 AlphaDefect FP16 ONNX models, and ONNX Runtime libraries). **Android/Mobile users MUST install `Full.zip` directly — do NOT use `CoreOnly.zip`, because Android launchers replace the entire mod directory.**
+3. **PC In-Place Upgrade (CoreOnly Pack)**: Existing PC users can extract `AiTeammate-v1.5.0-CoreOnly.zip` over the same folder without overwriting `aiteammate_settings.json` (automatically falls back to the built-in `neural` backend if ONNX weights are not present).
 
 ## License
 - **AiTeammate**: [MIT License](LICENSE)
