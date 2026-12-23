@@ -8367,6 +8367,31 @@ namespace AiTeammate
             public bool HasPreSnap;
             public CombatCrossAttnReranker5_226.CoopTeamSnapshot PreSnap;
             public CrossTurnBossPredictor5_325.CrossTurnRootSnapshot CrossTurnSnap;
+
+            // v1.6.0-s0-pr1: strict root constants (zero-drift)
+            public int LivingPlayerCount;
+            public bool HasActorRelicFlags;
+            public bool ActorHasBlackBlood;
+            public bool ActorHasBurningBlood;
+            public bool ActorHasBloodVial;
+            public bool ActorHasBathTowel;
+            public bool ActorHasMeatOnTheBone;
+            public bool HasNnueRoomInfo;
+            public int NnueAct;
+            public float NnueRoomElite;
+            public float NnueRoomBoss;
+            public bool BossOrElite5199;
+            public bool HasKnowledgeDemonChecked;
+            public Creature KnowledgeDemonCreature;
+            public bool HasIncomingPoweredAttackHits;
+            public int IncomingPoweredAttackHits;
+            public bool HasEnemyStaticFlags;
+            public bool HasAnyReviveOrMultiPhase;
+            public Dictionary<Creature, bool> ReviveOrMultiPhaseMap;
+            public bool HasAnyPaperCutsOrStabsOrDummy;
+            public Dictionary<Creature, int> EnemyDummyTimeLimitMap;
+            public Dictionary<Creature, int> EnemyPaperCutsMap;
+            public Dictionary<Creature, int> EnemyPainfulStabsMap;
         }
 
         [ThreadStatic]
@@ -8386,12 +8411,112 @@ namespace AiTeammate
             BeamRootEncounterCache next = new BeamRootEncounterCache();
             next.CombatRef = cs;
             next.ActorRef = actor;
+            int livingPlayers = 0;
+            if (cs != null && cs.Players != null)
+            {
+                for (int lp = 0; lp < cs.Players.Count; lp++)
+                {
+                    if (cs.Players[lp] != null && cs.Players[lp].Creature != null && cs.Players[lp].Creature.IsAlive)
+                    {
+                        livingPlayers++;
+                    }
+                }
+            }
+            next.LivingPlayerCount = livingPlayers > 0 ? livingPlayers : 1;
+            if (actor != null)
+            {
+                try
+                {
+                    next.ActorHasBlackBlood = HasRelicExact(actor, "BLACK_BLOOD", "BlackBlood");
+                    next.ActorHasBurningBlood = !next.ActorHasBlackBlood && HasRelicExact(actor, "BURNING_BLOOD", "BurningBlood");
+                    next.ActorHasBloodVial = HasRelicExact(actor, "BLOOD_VIAL", "BloodVial");
+                    next.ActorHasBathTowel = HasRelicExact(actor, "BATH_TOWEL", "BathTowel");
+                    next.ActorHasMeatOnTheBone = HasRelicExact(actor, "MEAT_ON_THE_BONE", "MeatOnTheBone");
+                    next.HasActorRelicFlags = true;
+                }
+                catch (Exception exRel)
+                {
+                    next.HasActorRelicFlags = false;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][RootCache] actor relic flags failed: " + exRel.Message);
+                }
+            }
+            try
+            {
+                float rElite = 0f;
+                float rBoss = 0f;
+                next.NnueAct = CombatNnueEvaluator5_193.ReadAct();
+                CombatNnueEvaluator5_193.ReadRoomFlags(ref rElite, ref rBoss);
+                next.NnueRoomElite = rElite;
+                next.NnueRoomBoss = rBoss;
+                next.HasNnueRoomInfo = true;
+            }
+            catch (Exception exRm)
+            {
+                next.HasNnueRoomInfo = false;
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][RootCache] room flags failed: " + exRm.Message);
+            }
+            if (cs != null)
+            {
+                try
+                {
+                    next.IncomingPoweredAttackHits = CountIncomingPoweredAttackHits(cs);
+                    next.HasIncomingPoweredAttackHits = true;
+                }
+                catch (Exception exHits)
+                {
+                    next.HasIncomingPoweredAttackHits = false;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][RootCache] CountIncomingPoweredAttackHits failed: " + exHits.Message);
+                }
+            }
             if (cs != null && cs.Enemies != null)
             {
+                next.HasKnowledgeDemonChecked = true;
+                next.HasEnemyStaticFlags = true;
                 for (int i = 0; i < cs.Enemies.Count; i++)
                 {
                     Creature e = cs.Enemies[i];
                     if (e == null) continue;
+                    if (e.MaxHp >= 80) next.BossOrElite5199 = true;
+                    if (next.KnowledgeDemonCreature == null && e.IsAlive && e.CurrentHp > 0 && Act2BossTactics5_200.IsKnowledgeDemon(e))
+                    {
+                        next.KnowledgeDemonCreature = e;
+                    }
+                    if (CoopIntentBlackboard5_320.HasReviveOrMultiPhaseProtection(e))
+                    {
+                        if (!next.HasAnyReviveOrMultiPhase)
+                        {
+                            next.HasAnyReviveOrMultiPhase = true;
+                            next.ReviveOrMultiPhaseMap = new Dictionary<Creature, bool>();
+                        }
+                        next.ReviveOrMultiPhaseMap[e] = true;
+                    }
+                    if (e.IsAlive && e.CurrentHp > 0)
+                    {
+                        int dummyAmt = GetPowerAmountExact(e, "BATTLEWORN_DUMMY_TIME_LIMIT_POWER", "BattlewornDummyTimeLimitPower");
+                        if (dummyAmt > 0)
+                        {
+                            next.HasAnyPaperCutsOrStabsOrDummy = true;
+                            if (next.EnemyDummyTimeLimitMap == null) next.EnemyDummyTimeLimitMap = new Dictionary<Creature, int>();
+                            next.EnemyDummyTimeLimitMap[e] = dummyAmt;
+                        }
+                        if (IsEnemyAttacking(e))
+                        {
+                            int paperAmt = GetPowerAmountExact(e, "PAPER_CUTS_POWER", "PaperCutsPower");
+                            int stabsAmt = GetPowerAmountExact(e, "PAINFUL_STABS_POWER", "PainfulStabsPower");
+                            if (paperAmt > 0)
+                            {
+                                next.HasAnyPaperCutsOrStabsOrDummy = true;
+                                if (next.EnemyPaperCutsMap == null) next.EnemyPaperCutsMap = new Dictionary<Creature, int>();
+                                next.EnemyPaperCutsMap[e] = paperAmt;
+                            }
+                            if (stabsAmt > 0)
+                            {
+                                next.HasAnyPaperCutsOrStabsOrDummy = true;
+                                if (next.EnemyPainfulStabsMap == null) next.EnemyPainfulStabsMap = new Dictionary<Creature, int>();
+                                next.EnemyPainfulStabsMap[e] = stabsAmt;
+                            }
+                        }
+                    }
                     if (HasPowerExact(e, "ADAPTABLE_POWER", "AdaptablePower"))
                     {
                         if (!next.HasAdaptableEnemy)
@@ -8479,6 +8604,28 @@ namespace AiTeammate
         public static BeamRootEncounterCache GetCurrentThreadBeamRootCacheForTest()
         {
             return _beamRootCache;
+        }
+
+        public static bool TryGetCachedReviveOrMultiPhaseProtection(Creature enemy, out bool hasProtection)
+        {
+            hasProtection = false;
+            if (enemy == null) return false;
+            BeamRootEncounterCache rc = _beamRootCache;
+            if (rc == null || !rc.HasEnemyStaticFlags) return false;
+            if (rc.CombatRef != null && enemy.CombatState != null && !object.ReferenceEquals(rc.CombatRef, enemy.CombatState))
+            {
+                return false;
+            }
+            if (!rc.HasAnyReviveOrMultiPhase)
+            {
+                hasProtection = false;
+                return true;
+            }
+            bool cachedVal;
+            hasProtection = rc.ReviveOrMultiPhaseMap != null
+                && rc.ReviveOrMultiPhaseMap.TryGetValue(enemy, out cachedVal)
+                && cachedVal;
+            return true;
         }
 
         public static bool IsAdaptableReviving(Creature c)

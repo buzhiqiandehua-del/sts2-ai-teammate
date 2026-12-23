@@ -114,7 +114,7 @@ namespace AiTeammate
 			base.Visible = flag;
 			if (_button != null)
 			{
-				Vector2 size = GetViewportRect().Size;
+				Vector2 size = AiTeammateUiToggleOverlay.SafeGetViewportSize(this);
 				base.Position = new Vector2(Math.Max(0f, size.X - 240f), Math.Max(0f, size.Y - 160f));
 				_button.Visible = flag;
 				if (flag && !_shownLogged)
@@ -1001,10 +1001,19 @@ namespace AiTeammate
 			}
 		}
 
+		internal static Vector2 SafeGetViewportSize(Control node)
+		{
+			if (node == null || !GodotObject.IsInstanceValid(node) || !node.IsInsideTree())
+			{
+				return Vector2.Zero;
+			}
+			return node.GetViewportRect().Size;
+		}
+
 		private void ClampPanelPositionToViewport(Vector2 position)
 		{
 			if (_panel == null) return;
-			Vector2 vector = ((_root != null) ? _root.GetViewportRect().Size : Vector2.Zero);
+			Vector2 vector = SafeGetViewportSize(_root);
 			if (vector.X > 0f && vector.Y > 0f)
 			{
 				position.X = Math.Max(0f, Math.Min(position.X, Math.Max(0f, vector.X - _panel.Size.X)));
@@ -1024,7 +1033,7 @@ namespace AiTeammate
 			{
 				return;
 			}
-			Vector2 size = _root.GetViewportRect().Size;
+			Vector2 size = SafeGetViewportSize(_root);
 			if (size.X <= 100f || size.Y <= 100f)
 			{
 				return;
@@ -1295,7 +1304,7 @@ namespace AiTeammate
 				float safeVpHeight = 720f;
 				try
 				{
-					Vector2 vpSize = (_root != null) ? _root.GetViewportRect().Size : Vector2.Zero;
+					Vector2 vpSize = SafeGetViewportSize(_root);
 					if (vpSize.Y > 100f)
 					{
 						float safeL, safeT, safeR, safeB;
@@ -1651,7 +1660,7 @@ namespace AiTeammate
 			if (inputEventMouseMotion != null && _treeDragging && _treePanel != null)
 			{
 				Vector2 position = inputEventMouseMotion.GlobalPosition - _treeDragOffset;
-				Vector2 vector = ((_root != null) ? _root.GetViewportRect().Size : Vector2.Zero);
+				Vector2 vector = SafeGetViewportSize(_root);
 				if (vector.X > 0f && vector.Y > 0f)
 				{
 					position.X = Math.Max(0f, Math.Min(position.X, vector.X - _treePanel.Size.X));
@@ -2969,7 +2978,7 @@ namespace AiTeammate
 			}
 			_lastScan = utcNow;
 			Player player = FlowCoordinator.GetPlayer2();
-			string text = CurrentFingerprint(player) + "#" + HeaderText(player) + "#" + (int)GetViewportRect().Size.X;
+			string text = CurrentFingerprint(player) + "#" + HeaderText(player) + "#" + (int)AiTeammateUiToggleOverlay.SafeGetViewportSize(this).X;
 			if (!force && text == _fingerprint)
 			{
 				return;
@@ -3010,7 +3019,7 @@ namespace AiTeammate
 		{
 			if (_panel != null)
 			{
-				Vector2 size = GetViewportRect().Size;
+				Vector2 size = AiTeammateUiToggleOverlay.SafeGetViewportSize(this);
 				float num = Math.Max(0.7f, Math.Min(1.2f, size.Y / 900f));
 				float num2 = 150f * num;
 				float num3 = 210f * num;
@@ -3028,7 +3037,7 @@ namespace AiTeammate
 
 		private Control BuildCardWidget(CardModel card)
 		{
-			float num = Math.Max(0.7f, Math.Min(1.2f, GetViewportRect().Size.Y / 900f));
+			float num = Math.Max(0.7f, Math.Min(1.2f, AiTeammateUiToggleOverlay.SafeGetViewportSize(this).Y / 900f));
 			PanelContainer panelContainer = new PanelContainer();
 			panelContainer.MouseFilter = MouseFilterEnum.Ignore;
 			panelContainer.CustomMinimumSize = new Vector2(150f * num, 210f * num);
@@ -3348,7 +3357,7 @@ namespace AiTeammate
 
 		private Rect2 GetP2CharacterRect(Player p2)
 		{
-			Vector2 size = GetViewportRect().Size;
+			Vector2 size = AiTeammateUiToggleOverlay.SafeGetViewportSize(this);
 			float num = Math.Max(0.65f, Math.Min(1.35f, size.Y / 900f));
 			Rect2 result = new Rect2(new Vector2(Math.Max(8f, size.X * 0.012f), size.Y * 0.25f), new Vector2(Math.Min(size.X * 0.28f, 380f * num), Math.Min(size.Y * 0.42f, 360f * num)));
 			Rect2 rect;

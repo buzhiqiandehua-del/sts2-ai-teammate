@@ -525,9 +525,20 @@ namespace AiTeammate
                 }
             }
             catch { }
-            int act = ReadAct();
+            int act;
             float roomElite = 0f, roomBoss = 0f;
-            ReadRoomFlags(ref roomElite, ref roomBoss);
+            var rcNnue = LearnedValueStore.GetActiveBeamRootCache(cs);
+            if (rcNnue != null && rcNnue.HasNnueRoomInfo)
+            {
+                act = rcNnue.NnueAct;
+                roomElite = rcNnue.NnueRoomElite;
+                roomBoss = rcNnue.NnueRoomBoss;
+            }
+            else
+            {
+                act = ReadAct();
+                ReadRoomFlags(ref roomElite, ref roomBoss);
+            }
 
             dst[0] = selfMax > 0f ? selfHp / selfMax : 0f;
             dst[1] = selfMax / 100f;
@@ -662,7 +673,7 @@ namespace AiTeammate
             catch { }
         }
 
-        static int ReadAct()
+        internal static int ReadAct()
         {
             try
             {
@@ -673,7 +684,7 @@ namespace AiTeammate
             return 0;
         }
 
-        static void ReadRoomFlags(ref float elite, ref float boss)
+        internal static void ReadRoomFlags(ref float elite, ref float boss)
         {
             try
             {
