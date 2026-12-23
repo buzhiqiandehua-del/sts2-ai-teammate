@@ -13,19 +13,29 @@ using System.Reflection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 
 namespace AiTeammate
 {
     public static class CombatNnueEvaluator5_193
     {
         public const int Version = 2;
+        public const int Version3 = 3;
         public const int LegacyVersion1 = 1;
         public const int InputDim = 56;
+        public const int InputDimV3 = 72;
         public const int LegacyInputDim = 48;
         public const int Hidden1 = 64;
         public const int Hidden2 = 32;
+        public const int Hidden1V3 = 128;
+        public const int Hidden2V3 = 64;
+        public const int OutputDimV3 = 3;
         public const int WeightCount = 5249;
         public const int WeightCountV2 = 5761;
+        public const int WeightCountV3 = (InputDimV3 * Hidden1V3) + Hidden1V3
+            + (Hidden1V3 * Hidden1V3) + Hidden1V3
+            + (Hidden1V3 * Hidden2V3) + Hidden2V3
+            + (Hidden2V3 * OutputDimV3) + OutputDimV3;
         public const double MaxResidual = 15.0;
         public const string EnvResidualMult = "AITEAMMATE_NNUE_RESIDUAL_MULT";
         public const double MinResidualMult = 0.0;
@@ -51,6 +61,7 @@ namespace AiTeammate
         };
 
         static float[] _w1, _b1, _w2, _b2, _w3, _b3, _mean, _std;
+        static float[] _v3W1, _v3B1, _v3Wr, _v3Br, _v3W2, _v3B2, _v3W3, _v3B3, _v3Mean, _v3Std, _v3HeadWeights;
         static double _alpha = 15.0, _scale = 1.0;
         static bool _loaded, _warned;
         static int _loadedVersion;
@@ -67,6 +78,12 @@ namespace AiTeammate
         [ThreadStatic] static float[] _h1;
         [ThreadStatic] static float[] _h2;
 
+        [ThreadStatic] static float[] _v3Raw;
+        [ThreadStatic] static float[] _v3Norm;
+        [ThreadStatic] static float[] _v3H1;
+        [ThreadStatic] static float[] _v3H1Res;
+        [ThreadStatic] static float[] _v3H2;
+
         static float[] W1 { get { if (_w1 == null) _w1 = new float[InputDim * Hidden1]; return _w1; } }
         static float[] B1 { get { if (_b1 == null) _b1 = new float[Hidden1]; return _b1; } }
         static float[] W2 { get { if (_w2 == null) _w2 = new float[Hidden2 * Hidden1]; return _w2; } }
@@ -80,6 +97,15 @@ namespace AiTeammate
             if (_norm == null || _norm.Length < InputDim) _norm = new float[InputDim];
             if (_h1 == null) _h1 = new float[Hidden1];
             if (_h2 == null) _h2 = new float[Hidden2];
+        }
+
+        static void EnsureBuffersV3()
+        {
+            if (_v3Raw == null || _v3Raw.Length < InputDimV3) _v3Raw = new float[InputDimV3];
+            if (_v3Norm == null || _v3Norm.Length < InputDimV3) _v3Norm = new float[InputDimV3];
+            if (_v3H1 == null || _v3H1.Length < Hidden1V3) _v3H1 = new float[Hidden1V3];
+            if (_v3H1Res == null || _v3H1Res.Length < Hidden1V3) _v3H1Res = new float[Hidden1V3];
+            if (_v3H2 == null || _v3H2.Length < Hidden2V3) _v3H2 = new float[Hidden2V3];
         }
 
         static void Warn(string reason)
@@ -240,6 +266,72 @@ namespace AiTeammate
                         && string.Equals(path, _loadedPath, StringComparison.OrdinalIgnoreCase)) return true;
                     string json = File.ReadAllText(path);
                     int version = ReadInt(json, "nnue_version", -1);
+                    if (version == Version3)
+                    {
+                        float[] mn3 = ReadFloatArray(json, "mean", InputDimV3);
+                        float[] sd3 = ReadFloatArray(json, "std", InputDimV3);
+                        if (mn3 == null || sd3 == null) { Disable("v3-mean-std-mismatch"); return false; }
+                        float[] w1_3 = ReadFloatArray(json, "w1", Hidden1V3 * InputDimV3);
+                        float[] b1_3 = ReadFloatArray(json, "b1", Hidden1V3);
+                        float[] wr_3 = ReadFloatArray(json, "wr", Hidden1V3 * Hidden1V3);
+                        float[] br_3 = ReadFloatArray(json, "br", Hidden1V3);
+                        float[] w2_3 = ReadFloatArray(json, "w2", Hidden2V3 * Hidden1V3);
+                        float[] b2_3 = ReadFloatArray(json, "b2", Hidden2V3);
+                        float[] w3_3 = ReadFloatArray(json, "w3", OutputDimV3 * Hidden2V3);
+                        float[] b3_3 = ReadFloatArray(json, "b3", OutputDimV3);
+                        if (w1_3 == null || b1_3 == null || wr_3 == null || br_3 == null
+                            || w2_3 == null || b2_3 == null || w3_3 == null || b3_3 == null)
+                        {
+                            Disable("v3-weight-shape-mismatch");
+                            return false;
+                        }
+                        float[] hw3;
+                        if (FindKey(json, "head_weights") >= 0)
+                        {
+                            hw3 = ReadFloatArray(json, "head_weights", OutputDimV3);
+                            if (hw3 == null) { Disable("v3-head-weights-mismatch"); return false; }
+                        }
+                        else
+                        {
+                            hw3 = new float[] { 1.0f, -1.2f, -0.35f };
+                        }
+                        for (int i = 0; i < InputDimV3; i++)
+                        {
+                            if (sd3[i] < 1e-5f) sd3[i] = 1e-4f;
+                        }
+                        double alpha3 = ReadDouble(json, "alpha", 15.0);
+                        double scale3 = ReadDouble(json, "scale", 1.0);
+                        if (double.IsNaN(alpha3) || double.IsInfinity(alpha3)
+                            || double.IsNaN(scale3) || double.IsInfinity(scale3))
+                        {
+                            Disable("v3-alpha-scale-invalid");
+                            return false;
+                        }
+                        _v3Mean = mn3; _v3Std = sd3;
+                        _v3W1 = w1_3; _v3B1 = b1_3;
+                        _v3Wr = wr_3; _v3Br = br_3;
+                        _v3W2 = w2_3; _v3B2 = b2_3;
+                        _v3W3 = w3_3; _v3B3 = b3_3;
+                        _v3HeadWeights = hw3;
+                        _alpha = alpha3;
+                        _scale = scale3;
+                        _loadedVersion = Version3;
+                        _loaded = true;
+                        _loadedPath = path;
+                        _lastWriteUtc = write;
+                        double resMult3 = GetResidualMult();
+                        try
+                        {
+                            BattleTraceRecorder.SafePrint("[AiTeammate][NNUE] loaded " + path
+                                + " version=" + version + " params=" + WeightCountV3
+                                + (Math.Abs(resMult3 - 1.0) > 1e-12 ? string.Format(CultureInfo.InvariantCulture, " residual_mult={0:0.###}", resMult3) : ""));
+                        }
+                        catch (Exception logEx)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][NNUE] load log failed: " + logEx.Message);
+                        }
+                        return true;
+                    }
                     if (version != Version && version != LegacyVersion1) { Disable("version-mismatch"); return false; }
                     int fileInputDim = (version >= Version) ? InputDim : LegacyInputDim;
                     float[] mnFile = ReadFloatArray(json, "mean", fileInputDim);
@@ -398,6 +490,11 @@ namespace AiTeammate
         public static bool ForwardRaw(float[] raw, out double value)
         {
             value = 0.0;
+            if (_loadedVersion == Version3)
+            {
+                double pWin, hpLoss, remTurns;
+                return ForwardRawV3(raw, out value, out pWin, out hpLoss, out remTurns);
+            }
             int minReq = (_loadedVersion >= Version) ? InputDim : LegacyInputDim;
             if (!_loaded || raw == null || raw.Length < minReq) return false;
             EnsureBuffers();
@@ -410,6 +507,97 @@ namespace AiTeammate
                 if (float.IsNaN(_norm[i])) { Warn("nan-feature"); return false; }
             }
             return ForwardNormalized(_norm, out value);
+        }
+
+        // ------------------------------------------------------------------------------------
+        //  v3 72-dim residual MLP forward pass (72 -> 128 + res(128->128) -> 64 -> 3 heads).
+        //  Zero heap allocation in the hot path via [ThreadStatic] buffers.
+        // ------------------------------------------------------------------------------------
+        public static bool ForwardRawV3(float[] raw72, out double combined, out double pWin, out double hpLossHat, out double remTurnsHat)
+        {
+            combined = 0.0;
+            pWin = 0.5;
+            hpLossHat = 0.0;
+            remTurnsHat = 0.0;
+            if (!_loaded || _loadedVersion != Version3 || raw72 == null || raw72.Length < InputDimV3) return false;
+            if (_v3Mean == null || _v3Std == null || _v3W1 == null || _v3B1 == null
+                || _v3Wr == null || _v3Br == null || _v3W2 == null || _v3B2 == null
+                || _v3W3 == null || _v3B3 == null || _v3HeadWeights == null)
+            {
+                return false;
+            }
+            EnsureBuffersV3();
+            try
+            {
+                for (int i = 0; i < InputDimV3; i++)
+                {
+                    float rv = raw72[i];
+                    if (float.IsNaN(rv) || float.IsInfinity(rv)) { Warn("v3-nan-feature"); return false; }
+                    float x = (rv - _v3Mean[i]) / _v3Std[i];
+                    _v3Norm[i] = x < -5f ? -5f : (x > 5f ? 5f : x);
+                }
+
+                // Linear1 (72 -> 128) + ClipReLU(0, 1)
+                for (int o = 0; o < Hidden1V3; o++)
+                {
+                    float acc = _v3B1[o];
+                    int baseAt = o * InputDimV3;
+                    for (int i = 0; i < InputDimV3; i++) acc += _v3W1[baseAt + i] * _v3Norm[i];
+                    _v3H1[o] = acc < 0f ? 0f : (acc > 1f ? 1f : acc);
+                }
+
+                // ResLinear (128 -> 128): h1_res = ClipReLU(h1 + ResLinear(h1), 0, 1)
+                for (int o = 0; o < Hidden1V3; o++)
+                {
+                    float acc = _v3Br[o];
+                    int baseAt = o * Hidden1V3;
+                    for (int i = 0; i < Hidden1V3; i++) acc += _v3Wr[baseAt + i] * _v3H1[i];
+                    float sum = _v3H1[o] + acc;
+                    _v3H1Res[o] = sum < 0f ? 0f : (sum > 1f ? 1f : sum);
+                }
+
+                // Linear2 (128 -> 64) + ClipReLU(0, 1)
+                for (int o = 0; o < Hidden2V3; o++)
+                {
+                    float acc = _v3B2[o];
+                    int baseAt = o * Hidden1V3;
+                    for (int i = 0; i < Hidden1V3; i++) acc += _v3W2[baseAt + i] * _v3H1Res[i];
+                    _v3H2[o] = acc < 0f ? 0f : (acc > 1f ? 1f : acc);
+                }
+
+                // Linear3 (64 -> 3)
+                double winLogit = _v3B3[0];
+                double hpLossRaw = _v3B3[1];
+                double remTurnsRaw = _v3B3[2];
+                for (int i = 0; i < Hidden2V3; i++)
+                {
+                    float h = _v3H2[i];
+                    winLogit += _v3W3[i] * h;
+                    hpLossRaw += _v3W3[Hidden2V3 + i] * h;
+                    remTurnsRaw += _v3W3[(2 * Hidden2V3) + i] * h;
+                }
+
+                double clampedLogit = winLogit < -20.0 ? -20.0 : (winLogit > 20.0 ? 20.0 : winLogit);
+                double pw = 1.0 / (1.0 + Math.Exp(-clampedLogit));
+                double hl = hpLossRaw < 0.0 ? 0.0 : (hpLossRaw > 2.0 ? 2.0 : hpLossRaw);
+                double rt = remTurnsRaw < 0.0 ? 0.0 : (remTurnsRaw > 2.0 ? 2.0 : remTurnsRaw);
+                double lin = _v3HeadWeights[0] * (2.0 * pw - 1.0)
+                    + _v3HeadWeights[1] * hl
+                    + _v3HeadWeights[2] * rt;
+                double comb = Math.Tanh(lin);
+                if (double.IsNaN(comb) || double.IsInfinity(comb)) { Warn("v3-nan-inference"); return false; }
+
+                pWin = pw;
+                hpLossHat = hl;
+                remTurnsHat = rt;
+                combined = comb;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Warn("v3-inference-error:" + ex.GetType().Name);
+                return false;
+            }
         }
 
         // ------------------------------------------------------------------------------------
@@ -609,6 +797,209 @@ namespace AiTeammate
             }
         }
 
+        // ------------------------------------------------------------------------------------
+        //  72-dim feature extraction for v3 (0..55 identical to ExtractFeatures, 56..71 4P cross-turn).
+        //  Zero reflection, zero heap allocation; 100% reconstructible from CoopValueSampleExporter6_0 JSONL.
+        // ------------------------------------------------------------------------------------
+        public static void ExtractFeaturesV3(CombatState cs, Player actor, LearnedValueStore.SimCombatOverlay sim,
+            int energy, double netIncoming, double rawIncoming, bool boardCleared, bool killAvailable, float[] dst)
+        {
+            if (dst == null || dst.Length < InputDimV3) return;
+            ExtractFeatures(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, dst);
+            for (int i = InputDim; i < InputDimV3; i++) dst[i] = 0f;
+
+            int partySize = 0;
+            int aliveCount = 0;
+            int below50Count = 0;
+            int below35Count = 0;
+            int lethalCount = 0;
+            float min1 = 2.0f;
+            float min2 = 2.0f;
+            float teamNetInc = 0f;
+            float teamRawInc = 0f;
+            float teamBlock = 0f;
+            float teamScaling = 0f;
+            int teamPotions = 0;
+            bool actorAlive = false;
+            float actorHpRatio = 2.0f;
+            float actorFinalBlock = 0f;
+            float actorFinalRawInc = boardCleared ? 0f : (float)Math.Max(0.0, rawIncoming);
+
+            try
+            {
+                if (cs != null && cs.Players != null)
+                {
+                    partySize = cs.Players.Count;
+                    for (int i = 0; i < partySize; i++)
+                    {
+                        Player pl = cs.Players[i];
+                        if (pl == null || pl.Creature == null) continue;
+                        int hp = Math.Max(0, pl.Creature.CurrentHp);
+                        if (!pl.Creature.IsAlive || hp <= 0) continue;
+
+                        int maxHp = Math.Max(1, pl.Creature.MaxHp);
+                        float hpRatio = (float)hp / (float)maxHp;
+                        if (hpRatio < 0f) hpRatio = 0f;
+                        if (hpRatio > 1f) hpRatio = 1f;
+
+                        aliveCount++;
+                        if (hpRatio <= min1)
+                        {
+                            min2 = min1;
+                            min1 = hpRatio;
+                        }
+                        else if (hpRatio < min2)
+                        {
+                            min2 = hpRatio;
+                        }
+                        if (hpRatio < 0.5f) below50Count++;
+                        if (hpRatio < 0.35f) below35Count++;
+
+                        bool isActor = object.ReferenceEquals(pl, actor);
+                        float blk = Math.Max(0f, pl.Creature.Block);
+                        if (isActor)
+                        {
+                            if (sim != null) blk += Math.Max(0, sim.SimActorBlock);
+                            actorAlive = true;
+                            actorHpRatio = hpRatio;
+                            actorFinalBlock = blk;
+                        }
+                        else if (sim != null)
+                        {
+                            int addBlk = 0;
+                            if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(pl.Creature, out addBlk))
+                            {
+                                blk += Math.Max(0, addBlk);
+                            }
+                            blk += Math.Max(0, sim.SimTeamBlockGained);
+                        }
+                        teamBlock += blk;
+
+                        float pRaw = 0f;
+                        float pNet = 0f;
+                        if (!boardCleared)
+                        {
+                            if (isActor)
+                            {
+                                pRaw = (float)Math.Max(0.0, rawIncoming);
+                                pNet = (float)Math.Max(0.0, netIncoming);
+                            }
+                            else
+                            {
+                                int rawI = 0;
+                                int netI = 0;
+                                CombatCrossAttnReranker5_226.EstimatePlayerIncomingAndNetDamage(cs, pl, sim, out rawI, out netI);
+                                pRaw = Math.Max(0f, rawI);
+                                pNet = Math.Max(0f, netI);
+                            }
+                        }
+                        teamRawInc += pRaw;
+                        teamNetInc += pNet;
+                        if (!boardCleared && pNet >= hp) lethalCount++;
+
+                        int pStr = LearnedValueStore.GetPowerAmount(pl.Creature, "STRENGTH");
+                        int pDex = LearnedValueStore.GetPowerAmount(pl.Creature, "DEXTERITY");
+                        int pFoc = LearnedValueStore.GetPowerAmount(pl.Creature, "FOCUS");
+                        if (isActor && sim != null)
+                        {
+                            pStr += sim.SimStrengthDelta;
+                            pDex += sim.SimDexterityDelta;
+                            pFoc += sim.SimFocusDelta;
+                        }
+                        teamScaling += (pStr + pDex + pFoc);
+
+                        if (pl.PotionSlots != null)
+                        {
+                            for (int pi = 0; pi < pl.PotionSlots.Count; pi++)
+                            {
+                                if (pl.PotionSlots[pi] != null) teamPotions++;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][NNUE] ExtractFeaturesV3 ally pass failed: " + ex.Message);
+            }
+
+            float enemyTotalHp = 0f;
+            float enemyTotalMaxHp = 0f;
+            int enemyReviveOrPhase = 0;
+            float enemyTotalPoison = 0f;
+            float enemyTotalDoom = 0f;
+            int enemyAttackHits = 0;
+
+            try
+            {
+                if (!boardCleared && cs != null && cs.Enemies != null)
+                {
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        Creature e = cs.Enemies[i];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        enemyTotalHp += Math.Max(0, e.CurrentHp);
+                        enemyTotalMaxHp += Math.Max(0, e.MaxHp);
+                        if (CoopIntentBlackboard5_320.HasReviveOrMultiPhaseProtection(e)) enemyReviveOrPhase++;
+                        enemyTotalPoison += Math.Max(0, LearnedValueStore.GetPowerAmountExact(e, "POISON_POWER", "PoisonPower"));
+                        enemyTotalDoom += Math.Max(0f, (float)Math.Round((double)LearnedValueStore.GetCreatureTotalDoom(e, sim)));
+
+                        if (e.Monster != null && e.Monster.NextMove != null && e.Monster.NextMove.Intents != null)
+                        {
+                            for (int ii = 0; ii < e.Monster.NextMove.Intents.Count; ii++)
+                            {
+                                AttackIntent ai = e.Monster.NextMove.Intents[ii] as AttackIntent;
+                                if (ai == null) continue;
+                                enemyAttackHits += Math.Max(1, ai.Repeats);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][NNUE] ExtractFeaturesV3 enemy pass failed: " + ex.Message);
+            }
+
+            float secondMin = 0f;
+            if (aliveCount == 1) secondMin = min1;
+            else if (aliveCount >= 2) secondMin = min2;
+
+            float invAlive = aliveCount > 0 ? (1.0f / (float)aliveCount) : 0f;
+            float enemyHpRatio = enemyTotalMaxHp > 0f ? (enemyTotalHp / enemyTotalMaxHp) : 0f;
+            if (enemyHpRatio < 0f) enemyHpRatio = 0f;
+            if (enemyHpRatio > 1f) enemyHpRatio = 1f;
+
+            float dotRatio = (enemyTotalHp > 0f) ? ((enemyTotalPoison + enemyTotalDoom) / Math.Max(1f, enemyTotalHp)) : 0f;
+            if (dotRatio < 0f) dotRatio = 0f;
+            if (dotRatio > 2f) dotRatio = 2f;
+
+            float teamBlkRatio = teamBlock / Math.Max(1f, teamRawInc);
+            if (teamBlkRatio < 0f) teamBlkRatio = 0f;
+            if (teamBlkRatio > 2f) teamBlkRatio = 2f;
+
+            float actorBlkRatio = actorFinalBlock / Math.Max(1f, actorFinalRawInc);
+            if (actorBlkRatio < 0f) actorBlkRatio = 0f;
+            if (actorBlkRatio > 2f) actorBlkRatio = 2f;
+
+            dst[56] = secondMin;
+            dst[57] = below50Count * invAlive;
+            dst[58] = below35Count * invAlive;
+            dst[59] = teamNetInc / 100f;
+            dst[60] = lethalCount * invAlive;
+            dst[61] = enemyTotalMaxHp / 500f;
+            dst[62] = enemyHpRatio;
+            dst[63] = enemyReviveOrPhase / 4f;
+            dst[64] = dotRatio;
+            dst[65] = teamScaling / 20f;
+            dst[66] = teamBlkRatio;
+            dst[67] = (float)aliveCount / (float)Math.Max(1, partySize);
+            dst[68] = (actorAlive && aliveCount > 0 && actorHpRatio <= min1 + 1e-6f) ? 1f : 0f;
+            dst[69] = enemyAttackHits / 12f;
+            dst[70] = teamPotions / 12f;
+            dst[71] = actorBlkRatio;
+        }
+
         private static readonly ConcurrentDictionary<Type, PropertyInfo> _actPropCache = new ConcurrentDictionary<Type, PropertyInfo>();
         private static readonly ConcurrentDictionary<Type, PropertyInfo> _currentRoomPropCache = new ConcurrentDictionary<Type, PropertyInfo>();
         private static readonly ConcurrentDictionary<Type, PropertyInfo> _roomTypePropCache = new ConcurrentDictionary<Type, PropertyInfo>();
@@ -714,6 +1105,19 @@ namespace AiTeammate
                     return 0.0;                       // never soften a lethal line
             }
             catch { return 0.0; }
+            if (_loadedVersion == Version3)
+            {
+                if (cs == null || cs.Players == null || cs.Players.Count < 2) return 0.0;
+                EnsureBuffersV3();
+                ExtractFeaturesV3(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _v3Raw);
+                double combV3, pWinV3, hpLossV3, remTurnsV3;
+                if (!ForwardRawV3(_v3Raw, out combV3, out pWinV3, out hpLossV3, out remTurnsV3)) return 0.0;
+                double rV3 = _alpha * _scale * combV3;
+                if (double.IsNaN(rV3) || double.IsInfinity(rV3)) { Warn("v3-nan-residual"); return 0.0; }
+                double baseResV3 = Math.Max(-MaxResidual, Math.Min(MaxResidual, rV3));
+                double multV3 = GetResidualMult();
+                return (multV3 == 1.0) ? baseResV3 : (baseResV3 * multV3);
+            }
             EnsureBuffers();
             ExtractFeatures(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _raw);
             double v;
@@ -737,6 +1141,7 @@ namespace AiTeammate
             if (CombatCrossAttnReranker5_226.IsUnknownCharacterActor(actor)) return false;
             MaybeReload();
             if (!_loaded) return false;
+            if (_loadedVersion == Version3 && (cs == null || cs.Players == null || cs.Players.Count < 2)) return false;
             if (currentScore <= -900.0) return true;
             try
             {
@@ -748,10 +1153,20 @@ namespace AiTeammate
                     return true;
             }
             catch { return false; }
-            EnsureBuffers();
-            ExtractFeatures(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _raw);
             double v;
-            if (!ForwardRaw(_raw, out v)) return false;
+            if (_loadedVersion == Version3)
+            {
+                EnsureBuffersV3();
+                ExtractFeaturesV3(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _v3Raw);
+                double pWinV3, hpLossV3, remTurnsV3;
+                if (!ForwardRawV3(_v3Raw, out v, out pWinV3, out hpLossV3, out remTurnsV3)) return false;
+            }
+            else
+            {
+                EnsureBuffers();
+                ExtractFeatures(cs, actor, sim, energy, netIncoming, rawIncoming, boardCleared, killAvailable, _raw);
+                if (!ForwardRaw(_raw, out v)) return false;
+            }
             rawTanh = v;
             double r = _alpha * _scale * v;
             if (double.IsNaN(r) || double.IsInfinity(r)) return false;
