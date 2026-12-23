@@ -296,7 +296,7 @@ namespace AiTeammate
                 catch { }
             }
 
-            if (opt != null) ApplyOption(c, opt, actor);
+            if (opt != null) ApplyOption(c, opt, actor, rs);
             return c;
         }
 
@@ -313,12 +313,23 @@ namespace AiTeammate
             string id = RelicId(relic);
             RelicProfile p = RelicSemanticRegistry.Get(id);
             if (p == null) return 20.0;
-            harmful = RelicSemanticRegistry.IsHarmfulForActor(relic as RelicModel, actor, rs);
+            RelicModel rm = relic as RelicModel;
+            harmful = RelicSemanticRegistry.IsHarmfulForActor(rm, actor, rs);
+            if (!ObserverMode.IsObserverOnlyActive() && rs != null && rs.Players != null && rs.Players.Count >= 2 && rm != null)
+            {
+                return RelicSemanticRegistry.EvaluateMacroValue(rm, actor, rs) * 6.0;
+            }
             return p.BaseMacroTier * 6.0;
         }
 
         /// <summary>Copies EventOption metadata (Relic, WillKillPlayer, IsLocked, IsProceed, TextKey).</summary>
         public static void ApplyOption(EventDecisionContext c, EventOption opt, Player actor)
+        {
+            ApplyOption(c, opt, actor, null);
+        }
+
+        /// <summary>Copies EventOption metadata with run state for conditional multiplayer relic scoring.</summary>
+        public static void ApplyOption(EventDecisionContext c, EventOption opt, Player actor, IRunState rs)
         {
             if (c == null || opt == null) return;
             try { c.TextKey = opt.TextKey ?? ""; } catch { }
@@ -341,9 +352,20 @@ namespace AiTeammate
                 if (!string.IsNullOrEmpty(c.RelicId))
                 {
                     RelicProfile prof = RelicSemanticRegistry.Get(c.RelicId);
-                    c.RelicScore = prof != null ? prof.BaseMacroTier * 6.0 : 20.0;
-                    c.RelicHarmful = EventOptionOutcome.HarmfulRelicPenalty(c.RelicId) > 0
-                        || (prof != null && prof.Category == RelicCategory.TrapOrFake);
+                    bool coopEval = !ObserverMode.IsObserverOnlyActive() && rs != null && rs.Players != null && rs.Players.Count >= 2;
+                    if (coopEval && opt.Relic != null)
+                    {
+                        c.RelicScore = RelicSemanticRegistry.EvaluateMacroValue(opt.Relic, actor, rs) * 6.0;
+                        c.RelicHarmful = EventOptionOutcome.HarmfulRelicPenalty(c.RelicId) > 0
+                            || (prof != null && prof.Category == RelicCategory.TrapOrFake)
+                            || RelicSemanticRegistry.IsHarmfulForActor(opt.Relic, actor, rs);
+                    }
+                    else
+                    {
+                        c.RelicScore = prof != null ? prof.BaseMacroTier * 6.0 : 20.0;
+                        c.RelicHarmful = EventOptionOutcome.HarmfulRelicPenalty(c.RelicId) > 0
+                            || (prof != null && prof.Category == RelicCategory.TrapOrFake);
+                    }
                 }
             }
             catch { }

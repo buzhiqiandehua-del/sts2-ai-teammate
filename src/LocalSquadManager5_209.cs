@@ -142,6 +142,7 @@ namespace AiTeammate
             _activeCombatRound = -1;
             _activeCombatGeneration = -1;
             CoopPhaseScheduler5_232.ResetAll();
+            CoopIntentBlackboard5_320.ResetAll();
         }
 
         /// <summary>
@@ -159,6 +160,7 @@ namespace AiTeammate
                 _activeCombatGeneration = TurnCoordinator.CombatGeneration;
             }
             CoopPhaseScheduler5_232.ResetForNewRound(round);
+            CoopIntentBlackboard5_320.ResetForNewRound(round, TurnCoordinator.CombatGeneration);
         }
 
         /// <summary>
@@ -236,12 +238,26 @@ namespace AiTeammate
             return best;
         }
 
-        public static CoopPhaseScheduler5_232.CoopScheduleDecision LastPhaseDecision { get; private set; }
+        public static bool IsHeadlessLegacyOrderEnabled()
+        {
+            try
+            {
+                string env = Environment.GetEnvironmentVariable("AITEAMMATE_HEADLESS_LEGACY_ORDER");
+                return !string.IsNullOrEmpty(env) && env.Trim() == "1";
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] read AITEAMMATE_HEADLESS_LEGACY_ORDER failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static CoopPhaseScheduler5_232.CoopScheduleDecision LastPhaseDecision { get; set; }
 
         public static Player PickNextActiveCombatBot(CombatState cs, CombatManager cm)
         {
-            if (cs == null || cm == null || cs.Players == null) return null;
-            if (ObserverMode.IsObserverOnlyActive() || !HybridRoomRoster.HasAnyManagedAiBot()) return null;
+            if (ObserverMode.IsObserverOnlyActive() || cs == null || cm == null || cs.Players == null || cs.Players.Count < 2) return null;
+            if (!HybridRoomRoster.HasAnyManagedAiBot()) return null;
 
             // Defensive backstop: even if SetupPlayerTurnPostfix was skipped, never carry a bot
             // cursor across a round or combat boundary.
@@ -249,39 +265,67 @@ namespace AiTeammate
 
             if (HeadlessClimbRuntime.IsHeadlessActive)
             {
-                var botSnaps = new List<BotTurnSnapshot>();
-                for (int i = 0; i < cs.Players.Count; i++)
+                if (IsHeadlessLegacyOrderEnabled())
                 {
-                    Player bp = cs.Players[i];
-                    if (bp == null || !IsAiBot(bp)) continue;
-                    bool alive = bp.Creature != null && bp.Creature.IsAlive && bp.Creature.CurrentHp > 0;
-                    bool ready = true;
-                    try { ready = cm.IsPlayerReadyToEndTurn(bp); } catch { ready = true; }
-                    botSnaps.Add(new BotTurnSnapshot
+                    var botSnaps = new List<BotTurnSnapshot>();
+                    for (int i = 0; i < cs.Players.Count; i++)
                     {
-                        NetId = bp.NetId,
-                        IsAlive = alive,
-                        IsReadyToEndTurn = ready
-                    });
+                        Player bp = cs.Players[i];
+                        if (bp == null || !IsAiBot(bp)) continue;
+                        bool alive = bp.Creature != null && bp.Creature.IsAlive && bp.Creature.CurrentHp > 0;
+                        bool ready = true;
+                        try { ready = cm.IsPlayerReadyToEndTurn(bp); }
+                        catch (Exception ex)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] IsPlayerReadyToEndTurn failed: " + ex.Message);
+                            ready = true;
+                        }
+                        botSnaps.Add(new BotTurnSnapshot
+                        {
+                            NetId = bp.NetId,
+                            IsAlive = alive,
+                            IsReadyToEndTurn = ready
+                        });
+                    }
+                    ulong detBotId = PickNextHeadlessSlot(botSnaps);
+                    LastPhaseDecision = new CoopPhaseScheduler5_232.CoopScheduleDecision
+                    {
+                        ChosenNetId = detBotId,
+                        Phase = detBotId != 0UL ? CoopPhaseScheduler5_232.CoopTurnPhase.DamageOrBlock : CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn,
+                        ShouldDeferEndTurn = false,
+                        Reason = "headless_sequential"
+                    };
+                    if (detBotId != _activeCombatBotNetId)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2} mode=legacy",
+                            cs.RoundNumber, detBotId, _activeCombatBotNetId));
+                    }
+                    _activeCombatBotNetId = detBotId;
+                    if (detBotId == 0UL) return null;
+                    for (int i = 0; i < cs.Players.Count; i++)
+                    {
+                        if (cs.Players[i] != null && cs.Players[i].NetId == detBotId) return cs.Players[i];
+                    }
+                    return null;
                 }
-                ulong detBotId = PickNextHeadlessSlot(botSnaps);
-                LastPhaseDecision = new CoopPhaseScheduler5_232.CoopScheduleDecision
+
+                var detDecision = CoopPhaseScheduler5_232.PickNextCombatBot(cs, cm, _activeCombatBotNetId, _lastActedBotNetId, 0L, true);
+                LastPhaseDecision = detDecision;
+                if (detDecision.ShouldDeferEndTurn)
                 {
-                    ChosenNetId = detBotId,
-                    Phase = detBotId != 0UL ? CoopPhaseScheduler5_232.CoopTurnPhase.DamageOrBlock : CoopPhaseScheduler5_232.CoopTurnPhase.EndTurn,
-                    ShouldDeferEndTurn = false,
-                    Reason = "headless_sequential"
-                };
-                if (detBotId != _activeCombatBotNetId)
-                {
-                    Godot.GD.Print(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2}",
-                        cs.RoundNumber, detBotId, _activeCombatBotNetId));
+                    return null;
                 }
-                _activeCombatBotNetId = detBotId;
-                if (detBotId == 0UL) return null;
+                ulong nextDetId = detDecision.ChosenNetId;
+                if (nextDetId != _activeCombatBotNetId)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-turn-pipeline round={0} owner=P{1} previous={2} mode=det_phase",
+                        cs.RoundNumber, nextDetId, _activeCombatBotNetId));
+                }
+                _activeCombatBotNetId = nextDetId;
+                if (nextDetId == 0UL) return null;
                 for (int i = 0; i < cs.Players.Count; i++)
                 {
-                    if (cs.Players[i] != null && cs.Players[i].NetId == detBotId) return cs.Players[i];
+                    if (cs.Players[i] != null && cs.Players[i].NetId == nextDetId) return cs.Players[i];
                 }
                 return null;
             }
@@ -333,22 +377,38 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// M2 Module 3: Returns all living human players in combat (!IsAiBot),
-        /// used across multi-human co-op gates so remote humans are treated first-class alongside Host P1.
+        /// M2 Module 3 / v1.5.0-Mobile-Phase1: Zero-allocation overload that populates a reusable list
+        /// with all living human players in combat (!IsAiBot).
         /// </summary>
-        public static List<Player> GetLivingHumanPlayers(CombatState cs)
+        public static List<Player> FillLivingHumanPlayers(CombatState cs, List<Player> target)
         {
-            var list = new List<Player>();
-            if (cs == null || cs.Players == null) return list;
+            if (target == null)
+            {
+                target = new List<Player>();
+            }
+            else
+            {
+                target.Clear();
+            }
+            if (cs == null || cs.Players == null) return target;
             for (int i = 0; i < cs.Players.Count; i++)
             {
                 Player p = cs.Players[i];
                 if (p != null && !IsAiBot(p) && p.Creature != null && p.Creature.IsAlive && p.Creature.CurrentHp > 0)
                 {
-                    list.Add(p);
+                    target.Add(p);
                 }
             }
-            return list;
+            return target;
+        }
+
+        /// <summary>
+        /// M2 Module 3: Returns all living human players in combat (!IsAiBot),
+        /// used across multi-human co-op gates so remote humans are treated first-class alongside Host P1.
+        /// </summary>
+        public static List<Player> GetLivingHumanPlayers(CombatState cs)
+        {
+            return FillLivingHumanPlayers(cs, new List<Player>());
         }
 
         /// <summary>

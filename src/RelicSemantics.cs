@@ -88,13 +88,28 @@ namespace AiTeammate
         public int ActIndex;
         public int TotalFloor;
         public string ActorClass = "";
+        public int PartySize = 1;
+        public int ActorMaxEnergy = 3;
+        public int TeamWeakOrStrDownCount;
+        public int TeamDefenseSupportCount;
+        public bool IsHybridHumanRoom;
     }
 
     /// <summary>Snapshot of the actor's relics for one combat.</summary>
     public sealed class CombatRelicContext
     {
         private readonly HashSet<string> _ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public bool UseEnhancedCounters;
         public int PenNibCounter;
+        public int NunchakuCounter;
+        public int PocketwatchCounter;
+        public int TuningForkCounter;
+        public int TuningForkThreshold = 10;
+        public int HappyFlowerCounter;
+        public bool HappyFlowerNextTurnEnergy;
+        public int IronClubCounter;
+        public int BrilliantScarfCounter;
+        public int StoneCalendarCounter;
         public int AttackCounter;
         public int CardsPlayedThisCombat;
         public bool PaelsLegionReady = true;
@@ -339,7 +354,162 @@ namespace AiTeammate
             if (string.Equals(d.ActorClass, "DEFECT", StringComparison.OrdinalIgnoreCase)) d.HasOrbs = true;
             if (string.Equals(d.ActorClass, "NECROBINDER", StringComparison.OrdinalIgnoreCase)) d.HasOsty = true;
             if (string.Equals(d.ActorClass, "REGENT", StringComparison.OrdinalIgnoreCase)) d.HasStar = true;
+
+            try
+            {
+                if (actor.MaxEnergy > 0) d.ActorMaxEnergy = actor.MaxEnergy;
+            }
+            catch (Exception exEn)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] read ActorMaxEnergy failed: " + exEn.Message);
+            }
+
+            if (!ObserverMode.IsObserverOnlyActive() && runState != null && runState.Players != null && runState.Players.Count >= 2)
+            {
+                d.PartySize = runState.Players.Count;
+                try
+                {
+                    bool hasHuman = false;
+                    bool hasBot = false;
+                    if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        hasBot = true;
+                        for (int pi = 0; pi < runState.Players.Count; pi++)
+                        {
+                            Player pl = runState.Players[pi];
+                            if (pl != null && !HybridRoomRoster.IsHybridRealMultiplayerBot(pl.NetId))
+                            {
+                                hasHuman = true;
+                                break;
+                            }
+                        }
+                        if (!hasHuman) hasHuman = true;
+                    }
+                    else if (!LocalDuoHost.IsAutoClimbP1Active)
+                    {
+                        for (int pi = 0; pi < runState.Players.Count; pi++)
+                        {
+                            Player pl = runState.Players[pi];
+                            if (pl == null) continue;
+                            if (LocalSquadManager5_209.IsAiBot(pl)) hasBot = true;
+                            else hasHuman = true;
+                        }
+                    }
+                    d.IsHybridHumanRoom = hasHuman && hasBot;
+                }
+                catch (Exception exHyb)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] BuildDeckProfile hybrid check failed: " + exHyb.Message);
+                    d.IsHybridHumanRoom = false;
+                }
+
+                try
+                {
+                    for (int pi = 0; pi < runState.Players.Count; pi++)
+                    {
+                        Player pl = runState.Players[pi];
+                        if (pl == null || pl.Deck == null || pl.Deck.Cards == null) continue;
+                        var pCards = pl.Deck.Cards;
+                        for (int ci = 0; ci < pCards.Count; ci++)
+                        {
+                            CardModel pc = pCards[ci];
+                            if (pc == null) continue;
+                            if (IsTeamWeakOrStrDownCard(pc)) d.TeamWeakOrStrDownCount++;
+                            if (IsTeamDefenseSupportCard(pc)) d.TeamDefenseSupportCount++;
+                        }
+                    }
+                }
+                catch (Exception exTeam)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] BuildDeckProfile team hedge scan failed: " + exTeam.Message);
+                }
+            }
             return d;
+        }
+
+        private static bool IsTeamWeakOrStrDownCard(CardModel c)
+        {
+            if (c == null) return false;
+            try
+            {
+                if (c.DynamicVars != null)
+                {
+                    if (c.DynamicVars.ContainsKey("Weak") && c.DynamicVars["Weak"] != null && c.DynamicVars["Weak"].BaseValue > 0) return true;
+                    if (c.DynamicVars.ContainsKey("WeakPower") && c.DynamicVars["WeakPower"] != null && c.DynamicVars["WeakPower"].BaseValue > 0) return true;
+                    if (c.DynamicVars.ContainsKey("StrengthLoss") && c.DynamicVars["StrengthLoss"] != null && c.DynamicVars["StrengthLoss"].BaseValue > 0) return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] IsTeamWeakOrStrDownCard var probe failed: " + ex.Message);
+            }
+            string u = (c.Id != null && c.Id.Entry != null) ? c.Id.Entry.ToUpperInvariant() : "";
+            if (u.StartsWith("CARD.", StringComparison.Ordinal)) u = u.Substring(5);
+            int plus = u.IndexOf('+');
+            if (plus >= 0) u = u.Substring(0, plus);
+            return u == "NEUTRALIZE" || u == "SUCKER_PUNCH" || u == "CLOTHESLINE" || u == "UPPERCUT"
+                || u == "GO_FOR_THE_EYES" || u == "LEG_SWEEP" || u == "PIERCING_WAIL" || u == "DARK_SHACKLES"
+                || u == "DISARM" || u == "MALAISE" || u == "BLIND" || u == "SUPPRESS" || u == "VITRIOL"
+                || u == "HAZE" || u == "ENFEEBLING_TOUCH" || u == "MANGLE" || u == "SHARED_FATE"
+                || u == "CRUSH_UNDER";
+        }
+
+        private static bool IsTeamDefenseSupportCard(CardModel c)
+        {
+            if (c == null) return false;
+            if (c.TargetType == TargetType.AllAllies || c.TargetType == TargetType.AnyAlly || c.TargetType == TargetType.AnyPlayer)
+            {
+                if (c.Type == CardType.Skill || c.Type == CardType.Power) return true;
+            }
+            string u = (c.Id != null && c.Id.Entry != null) ? c.Id.Entry.ToUpperInvariant() : "";
+            if (u.StartsWith("CARD.", StringComparison.Ordinal)) u = u.Substring(5);
+            int plus = u.IndexOf('+');
+            if (plus >= 0) u = u.Substring(0, plus);
+            return u == "RALLY" || u == "HUDDLE" || u == "LIFT" || u == "IMPERVIOUS"
+                || u == "AFTERIMAGE" || u == "WRAITH_FORM" || u == "APPARITION" || u == "BUFFER"
+                || u == "DEMONIC_SHIELD" || u == "BEACON_OF_HOPE" || u == "LEG_SWEEP";
+        }
+
+        private static bool IsExtremeBrimstone3P(RelicDeckProfile d)
+        {
+            return d != null && d.AttackCount >= 12 && d.AvgCost <= 1.2 && d.TeamWeakOrStrDownCount >= 4;
+        }
+
+        public static double ComputePhilosophersStoneCoopDelta(RelicDeckProfile d)
+        {
+            if (d == null || d.PartySize < 2) return 0.0;
+            double delta = 0.0;
+            if (d.PartySize == 2) delta -= 10.0;
+            else if (d.PartySize == 3) delta -= 20.0;
+            else delta -= 30.0;
+
+            if (d.ActIndex <= 1 && d.NonBasicDefenseCount < 3) delta -= 14.0;
+            if (d.HpRatio < 0.55) delta -= 24.0;
+
+            int hedgeCount = Math.Max(0, d.TeamWeakOrStrDownCount) + Math.Max(0, d.TeamDefenseSupportCount);
+            if (hedgeCount > 0) delta += Math.Min(14.0, hedgeCount * 3.5);
+
+            int maxEn = d.ActorMaxEnergy > 0 ? d.ActorMaxEnergy : 3;
+            if (maxEn <= 3)
+            {
+                bool highLeverage = d.AvgCost >= 1.30
+                    || d.HighCostCount >= 3
+                    || d.DrawCardCount >= 2
+                    || d.TeamDefenseSupportCount >= 2;
+                if (highLeverage)
+                {
+                    double lev = 10.0;
+                    if (d.AvgCost >= 1.45) lev += 4.0;
+                    else if (d.AvgCost >= 1.30) lev += 2.0;
+                    if (d.DrawCardCount >= 2 || d.TeamDefenseSupportCount >= 2) lev += 2.0;
+                    delta += Math.Min(16.0, lev);
+                }
+            }
+            else if (maxEn >= 4)
+            {
+                delta -= 14.0;
+            }
+            return delta;
         }
 
         static bool Owns(Player actor, string id)
@@ -433,7 +603,16 @@ namespace AiTeammate
                     v -= 6.0;
                     break;
                 case "PHILOSOPHERS_STONE":
-                    if ((d.ActIndex <= 1 && d.NonBasicDefenseCount < 3) || d.HpRatio < 0.55) v -= 24.0;
+                    if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2)
+                    {
+                        double psDelta = ComputePhilosophersStoneCoopDelta(d);
+                        if (psDelta <= -30.0) return psDelta;
+                        v += psDelta;
+                    }
+                    else
+                    {
+                        if ((d.ActIndex <= 1 && d.NonBasicDefenseCount < 3) || d.HpRatio < 0.55) v -= 24.0;
+                    }
                     break;
                 case "ECTOPLASM":
                     if (d.ActIndex <= 0) v -= 26.0;
@@ -475,7 +654,35 @@ namespace AiTeammate
                     if (d.DrawCardCount >= 3) v -= 26.0;
                     break;
                 case "BRIMSTONE":
-                    v += (d.AttackCount >= 10 && d.AvgCost <= 1.3) ? 10.0 : -12.0;
+                    if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2)
+                    {
+                        if (d.IsHybridHumanRoom) return Math.Min(v - 150.0, -100.0);
+                        v += (d.AttackCount >= 10 && d.AvgCost <= 1.3) ? 10.0 : -12.0;
+                        if (d.PartySize >= 3)
+                        {
+                            if (IsExtremeBrimstone3P(d))
+                            {
+                                v -= 45.0;
+                            }
+                            else
+                            {
+                                return Math.Min(v - 95.0, -35.0);
+                            }
+                        }
+                        else
+                        {
+                            v -= 38.0;
+                            if (d.AttackCount >= 10 && d.AvgCost <= 1.25 && d.TeamWeakOrStrDownCount >= 2)
+                            {
+                                v += 18.0 + Math.Min(8.0, (d.TeamWeakOrStrDownCount - 2) * 4.0);
+                            }
+                            if (v < 0.0) return v;
+                        }
+                    }
+                    else
+                    {
+                        v += (d.AttackCount >= 10 && d.AvgCost <= 1.3) ? 10.0 : -12.0;
+                    }
                     break;
                 case "BREAD":
                     v -= isAct1 ? 14.0 : 6.0;
@@ -717,6 +924,18 @@ namespace AiTeammate
             if (k == "MUMMIFIED_HAND" && d.PowerCount < 2) return true;
             if (k == "SNECKO_SKULL" && !d.HasPoison) return true;
             if (k == "TINGSHA" && !d.HasDiscard) return true;
+            if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2)
+            {
+                if (k == "BRIMSTONE")
+                {
+                    if (d.IsHybridHumanRoom) return true;
+                    if (d.PartySize >= 3 && !IsExtremeBrimstone3P(d)) return true;
+                }
+                else if (k == "PHILOSOPHERS_STONE")
+                {
+                    if (ComputePhilosophersStoneCoopDelta(d) <= -30.0) return true;
+                }
+            }
             return false;
         }
 
@@ -730,6 +949,23 @@ namespace AiTeammate
             RelicDeckProfile d = BuildDeckProfile(actor, runState);
             if (IsAntiSynergy(id, d)) return true;
             if (id == "SOZU" && (Owns(actor, "WHITE_BEAST_STATUE") || Owns(actor, "POTION_BELT"))) return true;
+            if (!ObserverMode.IsObserverOnlyActive() && d.PartySize >= 2 && (id == "BRIMSTONE" || id == "PHILOSOPHERS_STONE"))
+            {
+                if (EvaluateMacroValueWithProfile(id, d, actor) <= -30.0) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Side-effect-free coop veto check for shop / treasure / ancient entry points.</summary>
+        public static bool IsVetoedForCoopActor(RelicModel relic, Player actor, IRunState runState, string context)
+        {
+            if (ObserverMode.IsObserverOnlyActive() || relic == null || runState == null || runState.Players == null || runState.Players.Count < 2)
+                return false;
+            string id = Norm(relic.Id != null ? relic.Id.Entry : null);
+            RelicDeckProfile d = BuildDeckProfile(actor, runState);
+            if (IsAntiSynergy(id, d)) return true;
+            if (id == "SOZU" && (Owns(actor, "WHITE_BEAST_STATUE") || Owns(actor, "POTION_BELT"))) return true;
+            if (EvaluateMacroValueWithProfile(id, d, actor) <= -30.0) return true;
             return false;
         }
 
@@ -739,15 +975,88 @@ namespace AiTeammate
         static int TryReadCounter(RelicModel r)
         {
             if (r == null) return 0;
-            try { return r.DisplayAmount; } catch { }
+            try { return r.DisplayAmount; }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] TryReadCounter failed: " + ex.Message);
+            }
             return 0;
         }
 
+        static int TryReadIntPropertyOrField(RelicModel r, string propName, string fieldName, int fallback)
+        {
+            if (r == null) return fallback;
+            System.Type t = r.GetType();
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            if (!string.IsNullOrEmpty(propName))
+            {
+                try
+                {
+                    System.Reflection.PropertyInfo p = t.GetProperty(propName, flags);
+                    if (p != null)
+                    {
+                        object v = p.GetValue(r, null);
+                        if (v != null) return Convert.ToInt32(v);
+                    }
+                }
+                catch (Exception exProp)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] read prop " + propName + " failed: " + exProp.Message);
+                }
+            }
+            if (!string.IsNullOrEmpty(fieldName))
+            {
+                try
+                {
+                    System.Reflection.FieldInfo f = t.GetField(fieldName, flags);
+                    if (f != null)
+                    {
+                        object v = f.GetValue(r);
+                        if (v != null) return Convert.ToInt32(v);
+                    }
+                }
+                catch (Exception exFld)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] read field " + fieldName + " failed: " + exFld.Message);
+                }
+            }
+            return fallback;
+        }
+
         // The beam scores thousands of cards per turn, so the relic snapshot is cached per thread
-        // and only rebuilt when the relic list (count + live counters) actually changes.
+        // and keyed on player identity, NetId, CombatGen, RoundNumber, enhanced flag, and live counters.
         [ThreadStatic] static Player _cachedCtxPlayer;
+        [ThreadStatic] static ulong _cachedCtxNetId;
+        [ThreadStatic] static int _cachedCtxCombatGen;
+        [ThreadStatic] static int _cachedCtxRound;
+        [ThreadStatic] static bool _cachedCtxEnhanced;
         [ThreadStatic] static int _cachedCtxSignature;
         [ThreadStatic] static CombatRelicContext _cachedCtx;
+
+        public static void InvalidateThreadCache()
+        {
+            _cachedCtxPlayer = null;
+            _cachedCtxNetId = 0UL;
+            _cachedCtxCombatGen = -1;
+            _cachedCtxRound = -1;
+            _cachedCtxEnhanced = false;
+            _cachedCtxSignature = 0;
+            _cachedCtx = null;
+        }
+
+        static int ReadRelicCounterForId(RelicModel r, string id)
+        {
+            int display = TryReadCounter(r);
+            if (id == "PEN_NIB") return TryReadIntPropertyOrField(r, "AttacksPlayed", "_attacksPlayed", display);
+            if (id == "NUNCHAKU") return TryReadIntPropertyOrField(r, "AttacksPlayed", "_attacksPlayed", display);
+            if (id == "POCKETWATCH") return TryReadIntPropertyOrField(r, "", "_cardsPlayedThisTurn", display);
+            if (id == "TUNING_FORK") return TryReadIntPropertyOrField(r, "SkillsPlayed", "_skillsPlayed", display);
+            if (id == "HAPPY_FLOWER") return TryReadIntPropertyOrField(r, "TurnsSeen", "_turnsSeen", display);
+            if (id == "IRON_CLUB") return TryReadIntPropertyOrField(r, "CardsPlayed", "_cardsPlayed", display);
+            if (id == "BRILLIANT_SCARF") return TryReadIntPropertyOrField(r, "CardsPlayedThisTurn", "_cardsPlayedThisTurn", display);
+            return display;
+        }
 
         static int ComputeRelicSignature(Player actor)
         {
@@ -761,28 +1070,51 @@ namespace AiTeammate
                 {
                     RelicModel r = relics[i];
                     if (r == null) { sig = sig * 31 + 7; continue; }
-                    sig = sig * 31 + (r.Id != null && r.Id.Entry != null ? r.Id.Entry.GetHashCode() : 0);
-                    sig = sig * 31 + TryReadCounter(r);
+                    string id = (r.Id != null && r.Id.Entry != null) ? Norm(r.Id.Entry) : "";
+                    sig = sig * 31 + id.GetHashCode();
+                    sig = sig * 31 + ReadRelicCounterForId(r, id);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] ComputeRelicSignature failed: " + ex.Message);
+            }
             return sig;
         }
 
         public static CombatRelicContext BuildCombatContext(Player actor)
         {
+            return BuildCombatContext(actor, null);
+        }
+
+        public static CombatRelicContext BuildCombatContext(Player actor, CombatState cs)
+        {
             if (actor == null) return new CombatRelicContext();
+            bool enhanced = (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2);
+            int round = cs != null ? cs.RoundNumber : -1;
+            int combatGen = TurnCoordinator.CombatGeneration;
+            ulong netId = actor.NetId;
             int sig = ComputeRelicSignature(actor);
-            if (ReferenceEquals(actor, _cachedCtxPlayer) && sig == _cachedCtxSignature && _cachedCtx != null)
+            if (ReferenceEquals(actor, _cachedCtxPlayer)
+                && netId == _cachedCtxNetId
+                && combatGen == _cachedCtxCombatGen
+                && round == _cachedCtxRound
+                && enhanced == _cachedCtxEnhanced
+                && sig == _cachedCtxSignature
+                && _cachedCtx != null)
             {
                 return _cachedCtx;
             }
             var ctx = new CombatRelicContext();
+            ctx.UseEnhancedCounters = enhanced;
             try
             {
                 ctx.PotionCount = actor.PotionSlots != null ? actor.PotionSlots.Count : 0;
             }
-            catch { }
+            catch (Exception exPot)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] read PotionSlots failed: " + exPot.Message);
+            }
             try
             {
                 var relics = actor.Relics;
@@ -796,7 +1128,38 @@ namespace AiTeammate
                         ctx.Add(id);
                         if (id == "PEN_NIB")
                         {
-                            ctx.PenNibCounter = TryReadCounter(r);
+                            ctx.PenNibCounter = enhanced ? ReadRelicCounterForId(r, id) : TryReadCounter(r);
+                        }
+                        else if (enhanced && id == "NUNCHAKU")
+                        {
+                            ctx.NunchakuCounter = ReadRelicCounterForId(r, id);
+                        }
+                        else if (enhanced && id == "POCKETWATCH")
+                        {
+                            ctx.PocketwatchCounter = ReadRelicCounterForId(r, id);
+                        }
+                        else if (enhanced && id == "TUNING_FORK")
+                        {
+                            ctx.TuningForkCounter = ReadRelicCounterForId(r, id);
+                            int thresh = TryReadIntPropertyOrField(r, "SkillsThreshold", "", 10);
+                            ctx.TuningForkThreshold = thresh > 0 ? thresh : 10;
+                        }
+                        else if (enhanced && id == "HAPPY_FLOWER")
+                        {
+                            ctx.HappyFlowerCounter = ReadRelicCounterForId(r, id);
+                            ctx.HappyFlowerNextTurnEnergy = (ctx.HappyFlowerCounter >= 0 && (ctx.HappyFlowerCounter % 3) == 2);
+                        }
+                        else if (enhanced && id == "IRON_CLUB")
+                        {
+                            ctx.IronClubCounter = ReadRelicCounterForId(r, id);
+                        }
+                        else if (enhanced && id == "BRILLIANT_SCARF")
+                        {
+                            ctx.BrilliantScarfCounter = ReadRelicCounterForId(r, id);
+                        }
+                        else if (enhanced && id == "STONE_CALENDAR")
+                        {
+                            ctx.StoneCalendarCounter = TryReadCounter(r);
                         }
                         if (id == "PAELS_LEGION")
                         {
@@ -807,13 +1170,23 @@ namespace AiTeammate
                                     || st.IndexOf("Active", StringComparison.OrdinalIgnoreCase) >= 0
                                     || st.IndexOf("None", StringComparison.OrdinalIgnoreCase) >= 0;
                             }
-                            catch { }
+                            catch (Exception exPl)
+                            {
+                                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] read PAELS_LEGION status failed: " + exPl.Message);
+                            }
                         }
                     }
                 }
             }
-            catch { }
+            catch (Exception exRelics)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] BuildCombatContext failed: " + exRelics.Message);
+            }
             _cachedCtxPlayer = actor;
+            _cachedCtxNetId = netId;
+            _cachedCtxCombatGen = combatGen;
+            _cachedCtxRound = round;
+            _cachedCtxEnhanced = enhanced;
             _cachedCtxSignature = sig;
             _cachedCtx = ctx;
             return ctx;
@@ -861,7 +1234,7 @@ namespace AiTeammate
             Creature target, LearnedValueStore.SimCombatOverlay sim, double baseScore)
         {
             if (card == null || actor == null) return 0.0;
-            return ScoreCombatCardRelicAdjustment(cs, actor, card, target, sim, baseScore, BuildCombatContext(actor));
+            return ScoreCombatCardRelicAdjustment(cs, actor, card, target, sim, baseScore, BuildCombatContext(actor, cs));
         }
 
         /// <summary>Overload that takes an explicit context (used by the unit suite).</summary>
@@ -876,6 +1249,9 @@ namespace AiTeammate
                 int cardsPlayed = SimCards(sim);
                 int attacksPlayed = SimAttacks(sim);
                 int skillsPlayed = SimSkills(sim);
+                int simCardsDelta = sim != null ? Math.Max(0, sim.SimCardsPlayedThisTurn - sim.SimRootCardsPlayedThisTurn) : 0;
+                int simAttacksDelta = sim != null ? Math.Max(0, sim.SimAttacksPlayedThisTurn - sim.SimRootAttacksPlayedThisTurn) : 0;
+                int simSkillsDelta = sim != null ? Math.Max(0, sim.SimSkillsPlayedThisTurn - sim.SimRootSkillsPlayedThisTurn) : 0;
                 int energyAvailable = sim != null ? sim.SimEnergy : (actor.PlayerCombatState != null ? actor.PlayerCombatState.Energy : 0);
                 int curBlock = (actor.Creature != null ? actor.Creature.Block : 0) + (sim != null ? sim.SimActorBlock : 0);
                 bool firstCardOfTurn = cardsPlayed == 0;
@@ -917,12 +1293,30 @@ namespace AiTeammate
                     }
 
                     // ---- Pen Nib: counter 9 means this Attack doubles ----
-                    if (ctx.Has("PEN_NIB") && ctx.PenNibCounter >= 9)
+                    if (ctx.Has("PEN_NIB"))
                     {
-                        double dmg = 0.0;
-                        try { dmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, sim, energyAvailable); }
-                        catch { }
-                        adj += 10.0 + Math.Min(60.0, dmg * 0.55);
+                        if (ctx.UseEnhancedCounters)
+                        {
+                            int effPenNib = ((ctx.PenNibCounter + simAttacksDelta) % 10 + 10) % 10;
+                            if (effPenNib == 9)
+                            {
+                                double dmg = 0.0;
+                                try { dmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, sim, energyAvailable); }
+                                catch (Exception exPn) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] PenNib dmg probe failed: " + exPn.Message); }
+                                adj += 10.0 + Math.Min(60.0, dmg * 0.55);
+                                if (dmg > 0.0 && dmg <= 6.0 && energyAvailable >= 1)
+                                {
+                                    adj -= 8.0; // avoid wasting 9-stack Pen Nib on tiny chip damage
+                                }
+                            }
+                        }
+                        else if (ctx.PenNibCounter >= 9)
+                        {
+                            double dmg = 0.0;
+                            try { dmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, sim, energyAvailable); }
+                            catch (Exception exPnLegacy) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] PenNib legacy dmg probe failed: " + exPnLegacy.Message); }
+                            adj += 10.0 + Math.Min(60.0, dmg * 0.55);
+                        }
                     }
 
                     // ---- 3-Attack triggers: finish the cycle ----
@@ -940,7 +1334,18 @@ namespace AiTeammate
                     }
 
                     // ---- Nunchaku: 10th Attack grants Energy ----
-                    if (ctx.Has("NUNCHAKU") && ((attacksPlayed + 1) % 10) == 0) adj += 12.0;
+                    if (ctx.Has("NUNCHAKU"))
+                    {
+                        if (ctx.UseEnhancedCounters)
+                        {
+                            int effNunchaku = ((ctx.NunchakuCounter + simAttacksDelta) % 10 + 10) % 10;
+                            if (effNunchaku == 9) adj += 12.0;
+                        }
+                        else if (((attacksPlayed + 1) % 10) == 0)
+                        {
+                            adj += 12.0;
+                        }
+                    }
 
                     // ---- Undying Sigil: push an attacker across its Doom threshold ----
                     if (ctx.Has("UNDYING_SIGIL") && target != null && target.IsAlive)
@@ -989,7 +1394,19 @@ namespace AiTeammate
 
                     // ---- Letter Opener: 3rd Skill hits all enemies ----
                     if (ctx.Has("LETTER_OPENER") && ((skillsPlayed % 3) == 2)) adj += 13.0;
-                    if (ctx.Has("TUNING_FORK") && ((skillsPlayed + 1) % 10) == 0) adj += 12.0;
+                    if (ctx.Has("TUNING_FORK"))
+                    {
+                        if (ctx.UseEnhancedCounters)
+                        {
+                            int tfThresh = ctx.TuningForkThreshold > 0 ? ctx.TuningForkThreshold : 10;
+                            int effTf = ((ctx.TuningForkCounter + simSkillsDelta) % tfThresh + tfThresh) % tfThresh;
+                            if (effTf == tfThresh - 1) adj += 12.0;
+                        }
+                        else if (((skillsPlayed + 1) % 10) == 0)
+                        {
+                            adj += 12.0;
+                        }
+                    }
                 }
 
                 if (IsPower(card))
@@ -1004,16 +1421,38 @@ namespace AiTeammate
                 }
 
                 // ---- Brilliant Scarf: the 6th card of the turn is free ----
-                if (ctx.Has("BRILLIANT_SCARF") && cardsPlayed == 5)
+                if (ctx.Has("BRILLIANT_SCARF"))
                 {
-                    int cost = 0;
-                    try { cost = card.EnergyCost != null ? Math.Max(0, card.EnergyCost.GetWithModifiers(CostModifiers.All)) : 0; }
-                    catch { }
-                    adj += 10.0 + cost * 8.0;
+                    int effBs = ctx.UseEnhancedCounters ? Math.Max(ctx.BrilliantScarfCounter + simCardsDelta, cardsPlayed) : cardsPlayed;
+                    if (effBs == 5)
+                    {
+                        int cost = 0;
+                        try { cost = card.EnergyCost != null ? Math.Max(0, card.EnergyCost.GetWithModifiers(CostModifiers.All)) : 0; }
+                        catch (Exception exBs) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] BrilliantScarf cost probe failed: " + exBs.Message); }
+                        adj += 10.0 + cost * 8.0;
+                    }
                 }
 
                 // ---- Iron Club: every 4th card draws ----
-                if (ctx.Has("IRON_CLUB") && ((cardsPlayed + 1) % 4) == 0) adj += 6.0;
+                if (ctx.Has("IRON_CLUB"))
+                {
+                    if (ctx.UseEnhancedCounters)
+                    {
+                        int effIc = ((ctx.IronClubCounter + simCardsDelta) % 4 + 4) % 4;
+                        if (effIc == 3) adj += 6.0;
+                    }
+                    else if (((cardsPlayed + 1) % 4) == 0)
+                    {
+                        adj += 6.0;
+                    }
+                }
+
+                // ---- Pocketwatch: avoid breaking <= 3 card draw-3 window with a low-value 4th card ----
+                if (ctx.UseEnhancedCounters && ctx.Has("POCKETWATCH"))
+                {
+                    int effPw = Math.Max(ctx.PocketwatchCounter + simCardsDelta, cardsPlayed);
+                    if (effPw == 3 && baseScore < 18.0) adj -= 10.0;
+                }
 
                 // ---- Fiddle: no draw during the turn, so pure draw cards are dead energy ----
                 if (ctx.Has("FIDDLE") && (u.Contains("DRAW") || u.Contains("SKIM") || u.Contains("ACROBATICS")
@@ -1072,14 +1511,51 @@ namespace AiTeammate
             int cardsPlayed, int attacksPlayed, int skillsPlayed, int endBlock, int cardsInHand)
         {
             if (actor == null) return 0.0;
-            return ScoreTerminalRelicAdjustment(actor, cs, energyLeft, cardsPlayed, attacksPlayed, skillsPlayed, endBlock, cardsInHand, BuildCombatContext(actor));
+            return ScoreTerminalRelicAdjustment(actor, cs, energyLeft, cardsPlayed, attacksPlayed, skillsPlayed, endBlock, cardsInHand,
+                cardsPlayed, attacksPlayed, skillsPlayed, BuildCombatContext(actor, cs));
+        }
+
+        public static double ScoreTerminalRelicAdjustment(Player actor, CombatState cs, int energyLeft,
+            int cardsPlayed, int attacksPlayed, int skillsPlayed, int endBlock, int cardsInHand,
+            int simCardsDelta, int simAttacksDelta, int simSkillsDelta)
+        {
+            if (actor == null) return 0.0;
+            return ScoreTerminalRelicAdjustment(actor, cs, energyLeft, cardsPlayed, attacksPlayed, skillsPlayed, endBlock, cardsInHand,
+                simCardsDelta, simAttacksDelta, simSkillsDelta, BuildCombatContext(actor, cs));
         }
 
         /// <summary>Overload that takes an explicit context (used by the unit suite).</summary>
         public static double ScoreTerminalRelicAdjustment(Player actor, CombatState cs, int energyLeft,
             int cardsPlayed, int attacksPlayed, int skillsPlayed, int endBlock, int cardsInHand, CombatRelicContext ctx)
         {
+            return ScoreTerminalRelicAdjustment(actor, cs, energyLeft, cardsPlayed, attacksPlayed, skillsPlayed, endBlock, cardsInHand,
+                cardsPlayed, attacksPlayed, skillsPlayed, ctx);
+        }
+
+        public static double ScoreTerminalRelicAdjustment(Player actor, CombatState cs, int energyLeft,
+            int cardsPlayed, int attacksPlayed, int skillsPlayed, int endBlock, int cardsInHand,
+            int simCardsDelta, int simAttacksDelta, int simSkillsDelta, CombatRelicContext ctx)
+        {
             if (actor == null || ctx == null) return 0.0;
+            return ScoreTerminalRelicAdjustmentCore(cs, energyLeft, cardsPlayed, attacksPlayed, skillsPlayed, endBlock, cardsInHand,
+                simCardsDelta, simAttacksDelta, simSkillsDelta, ctx);
+        }
+
+        /// <summary>Pure testable evaluator for turn-end relic adjustments (no live Player required).</summary>
+        public static double EvaluateTerminalRelicPure(CombatRelicContext ctx, int turn, int energyLeft,
+            int cardsPlayed, int attacksPlayed, int skillsPlayed, int endBlock, int cardsInHand,
+            int simCardsDelta, int simAttacksDelta, int simSkillsDelta)
+        {
+            if (ctx == null) return 0.0;
+            return ScoreTerminalRelicAdjustmentCore(null, energyLeft, cardsPlayed, attacksPlayed, skillsPlayed, endBlock, cardsInHand,
+                simCardsDelta, simAttacksDelta, simSkillsDelta, ctx, turn);
+        }
+
+        static double ScoreTerminalRelicAdjustmentCore(CombatState cs, int energyLeft,
+            int cardsPlayed, int attacksPlayed, int skillsPlayed, int endBlock, int cardsInHand,
+            int simCardsDelta, int simAttacksDelta, int simSkillsDelta, CombatRelicContext ctx, int explicitTurn = -1)
+        {
+            if (ctx == null) return 0.0;
             double v = 0.0;
             try
             {
@@ -1106,22 +1582,103 @@ namespace AiTeammate
                 if (ctx.Has("RIPPLE_BASIN") && attacksPlayed == 0) v += 9.0;
 
                 // Low card count payoffs.
-                if (ctx.Has("POCKETWATCH") && cardsPlayed <= 3) v += 13.0;
+                if (ctx.Has("POCKETWATCH"))
+                {
+                    if (ctx.UseEnhancedCounters)
+                    {
+                        int endPw = Math.Max(ctx.PocketwatchCounter + simCardsDelta, cardsPlayed);
+                        if (endPw <= 3) v += 13.0;
+                        else if (endPw == 4) v -= 6.0;
+                    }
+                    else if (cardsPlayed <= 3)
+                    {
+                        v += 13.0;
+                    }
+                }
 
                 // Cycle-completion counters that land exactly at turn end.
-                if (ctx.Has("NUNCHAKU") && ((attacksPlayed % 10) == 9)) v += 10.0;
-                if (ctx.Has("TUNING_FORK") && ((skillsPlayed % 10) == 9)) v += 9.0;
+                if (ctx.UseEnhancedCounters)
+                {
+                    if (ctx.Has("PEN_NIB"))
+                    {
+                        int endPenNib = ((ctx.PenNibCounter + simAttacksDelta) % 10 + 10) % 10;
+                        if (endPenNib == 9) v += 11.0;
+                    }
+                    if (ctx.Has("NUNCHAKU"))
+                    {
+                        int endNunchaku = ((ctx.NunchakuCounter + simAttacksDelta) % 10 + 10) % 10;
+                        if (endNunchaku == 9) v += 10.0;
+                    }
+                    if (ctx.Has("TUNING_FORK"))
+                    {
+                        int tfThresh = ctx.TuningForkThreshold > 0 ? ctx.TuningForkThreshold : 10;
+                        int endTf = ((ctx.TuningForkCounter + simSkillsDelta) % tfThresh + tfThresh) % tfThresh;
+                        if (endTf == tfThresh - 1) v += 9.0;
+                    }
+                    if (ctx.Has("HAPPY_FLOWER") && ctx.HappyFlowerNextTurnEnergy)
+                    {
+                        v += 3.5;
+                    }
+                }
+                else
+                {
+                    if (ctx.Has("NUNCHAKU") && ((attacksPlayed % 10) == 9)) v += 10.0;
+                    if (ctx.Has("TUNING_FORK") && ((skillsPlayed % 10) == 9)) v += 9.0;
+                }
 
                 // Paels Eye: a zero-card turn exhausts the hand and grants a fresh turn.
                 if (ctx.Has("PAELS_EYE") && cardsPlayed == 0 && cardsInHand > 0) v += 45.0;
 
                 // Stone Calendar countdown: surviving to turn 7 is worth a lot.
-                int turn = 0;
-                try { turn = cs != null ? cs.RoundNumber : 0; } catch { }
-                if (ctx.Has("STONE_CALENDAR") && (turn == 6 || turn == 7)) v += 10.0;
+                int turn = explicitTurn >= 0 ? explicitTurn : 0;
+                if (explicitTurn < 0)
+                {
+                    try { turn = cs != null ? cs.RoundNumber : 0; }
+                    catch (Exception exTurn) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] StoneCalendar round read failed: " + exTurn.Message); }
+                }
+                int scTurn = (ctx.UseEnhancedCounters && ctx.StoneCalendarCounter > 0) ? ctx.StoneCalendarCounter : turn;
+                if (ctx.Has("STONE_CALENDAR") && (scTurn == 6 || scTurn == 7)) v += 10.0;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Relic] ScoreTerminalRelicAdjustmentCore failed: " + ex.Message);
+            }
             return v;
+        }
+
+        /// <summary>Pure testable helper for Pen Nib / Nunchaku / Tuning Fork counter step triggers.</summary>
+        public static double EvaluateCounterAttackTriggerPure(CombatRelicContext ctx, int simAttacksDelta, double attackDmg, int energyAvailable)
+        {
+            if (ctx == null || !ctx.UseEnhancedCounters) return 0.0;
+            double adj = 0.0;
+            if (ctx.Has("PEN_NIB"))
+            {
+                int effPenNib = ((ctx.PenNibCounter + simAttacksDelta) % 10 + 10) % 10;
+                if (effPenNib == 9)
+                {
+                    adj += 10.0 + Math.Min(60.0, Math.Max(0.0, attackDmg) * 0.55);
+                    if (attackDmg > 0.0 && attackDmg <= 6.0 && energyAvailable >= 1) adj -= 8.0;
+                }
+            }
+            if (ctx.Has("NUNCHAKU"))
+            {
+                int effNunchaku = ((ctx.NunchakuCounter + simAttacksDelta) % 10 + 10) % 10;
+                if (effNunchaku == 9) adj += 12.0;
+            }
+            return adj;
+        }
+
+        public static double EvaluateCounterSkillTriggerPure(CombatRelicContext ctx, int simSkillsDelta)
+        {
+            if (ctx == null || !ctx.UseEnhancedCounters) return 0.0;
+            double adj = 0.0;
+            if (ctx.Has("TUNING_FORK"))
+            {
+                int tfThresh = ctx.TuningForkThreshold > 0 ? ctx.TuningForkThreshold : 10;
+                int effTf = ((ctx.TuningForkCounter + simSkillsDelta) % tfThresh + tfThresh) % tfThresh;
+                if (effTf == tfThresh - 1) adj += 12.0;
+            }
+            return adj;
         }
 
         /// <summary>

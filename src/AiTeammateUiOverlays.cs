@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Runs;
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -137,6 +138,57 @@ namespace AiTeammate
 
 		private const string HotkeyBugReportAction = "aiteammate_export_bug_report_f11";
 
+		private static StringName _hotkeySearchTreeName;
+
+		private static StringName _hotkeyHoldKillName;
+
+		private static StringName _hotkeyCoopSyncName;
+
+		private static StringName _hotkeyReleaseAiTurnName;
+
+		private static StringName _hotkeyBugReportName;
+
+		private static void EnsureHotkeyStringNames()
+		{
+			if (_hotkeySearchTreeName == null) _hotkeySearchTreeName = new StringName(HotkeySearchTreeAction);
+			if (_hotkeyHoldKillName == null) _hotkeyHoldKillName = new StringName(HotkeyHoldKillAction);
+			if (_hotkeyCoopSyncName == null) _hotkeyCoopSyncName = new StringName(HotkeyCoopSyncAction);
+			if (_hotkeyReleaseAiTurnName == null) _hotkeyReleaseAiTurnName = new StringName(HotkeyReleaseAiTurnAction);
+			if (_hotkeyBugReportName == null) _hotkeyBugReportName = new StringName(HotkeyBugReportAction);
+		}
+
+		public static bool ShouldPollKeyboardHotkeys(bool isMobilePlatform)
+		{
+			return !isMobilePlatform;
+		}
+
+		private bool _hasAnchorLayoutCache = false;
+		private Vector2 _lastAnchorViewportSize = Vector2.Zero;
+		private float _lastAnchorSafeL = 0f;
+		private float _lastAnchorSafeT = 0f;
+		private float _lastAnchorSafeR = 0f;
+		private float _lastAnchorSafeB = 0f;
+		private float _lastAnchorPanelW = 0f;
+		private float _lastAnchorPanelH = 0f;
+		private bool _lastAnchorIsMobile = false;
+
+		public static bool ShouldRecomputeAnchoredLayout(
+			bool hasCache,
+			float vpW, float vpH, float lastVpW, float lastVpH,
+			float safeL, float safeT, float safeR, float safeB,
+			float lastSafeL, float lastSafeT, float lastSafeR, float lastSafeB,
+			float panelW, float panelH, float lastPanelW, float lastPanelH,
+			bool isMobile, bool lastIsMobile)
+		{
+			if (!hasCache) return true;
+			if (isMobile != lastIsMobile) return true;
+			if (Math.Abs(vpW - lastVpW) > 0.5f || Math.Abs(vpH - lastVpH) > 0.5f) return true;
+			if (Math.Abs(safeL - lastSafeL) > 0.5f || Math.Abs(safeT - lastSafeT) > 0.5f
+				|| Math.Abs(safeR - lastSafeR) > 0.5f || Math.Abs(safeB - lastSafeB) > 0.5f) return true;
+			if (Math.Abs(panelW - lastPanelW) > 0.5f || Math.Abs(panelH - lastPanelH) > 0.5f) return true;
+			return false;
+		}
+
 		private static AiTeammateUiToggleOverlay _instance;
 
 		private Control _root;
@@ -164,6 +216,42 @@ namespace AiTeammate
 		private Button _btnUnknownModEventFallback;
 
 		private Button _btnReleaseAiTurn;
+
+		private Button _btnManualPotion;
+
+		private PanelContainer _manualPotionPanel;
+
+		private VBoxContainer _manualPotionOuterVBox;
+
+		private Label _manualPotionStatusLabel;
+
+		private ScrollContainer _manualPotionScroll;
+
+		private VBoxContainer _manualPotionListVBox;
+
+		private bool _lastManualPotionVisibleUi = false;
+
+		private bool _lastManualPotionPendingUi = false;
+
+		private string _manualPotionToastText = "";
+
+		private double _manualPotionToastUntilSec = 0.0;
+
+		private bool _manualPotionMenuOpen = false;
+
+		private int _manualPotionLevel = 0;
+
+		private ulong _manualPotionSelectedBotNetId = 0UL;
+
+		private int _manualPotionSelectedSlotIndex = -1;
+
+		private int _manualPotionOpenCombatGen = -1;
+
+		private bool _manualPotionOpenInCombat = false;
+
+		private int _manualPotionOpenRound = -1;
+
+		private object _manualPotionOpenRoomRef = null;
 
 		private Button _btnLocalRoomRestart;
 
@@ -238,6 +326,42 @@ namespace AiTeammate
 		public static readonly string[] SupportedToggleButtons = new string[3] { "禁杀模式: 开/关 [F9]", "算力: 高性能/流畅", "顺序出牌: 开/关 [F10]" };
 
 		private static double _lastEnsureInitAttemptSec = -10.0;
+
+		public static void GetManualPotionMenuMetrics(
+			bool isMobile,
+			out float btnWidth,
+			out float btnHeight,
+			out int fontSize,
+			out int separation)
+		{
+			if (isMobile)
+			{
+				btnWidth = 240f;
+				btnHeight = 46f;
+				fontSize = 15;
+				separation = 8;
+			}
+			else
+			{
+				btnWidth = 200f;
+				btnHeight = 30f;
+				fontSize = 13;
+				separation = 4;
+			}
+		}
+
+		public static float ComputeManualPotionScrollHeight(
+			float safeViewportHeight,
+			int itemCount,
+			float itemHeight,
+			float separation)
+		{
+			float vh = (safeViewportHeight > 120f) ? safeViewportHeight : 720f;
+			float maxH = Math.Max(90f, vh * 0.44f);
+			int cnt = Math.Max(1, itemCount);
+			float contentH = (float)cnt * itemHeight + (float)Math.Max(0, cnt - 1) * separation + 8f;
+			return Math.Min(maxH, contentH);
+		}
 
 		public static void GetControlMetrics(
 			bool isMobile,
@@ -539,7 +663,7 @@ namespace AiTeammate
 						_instance._btnPerfMode.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnPerfMode.AddThemeFontSizeOverride("font_size", btnFont);
 						_instance._btnPerfMode.FocusMode = Control.FocusModeEnum.None;
-						_instance._btnPerfMode.TooltipText = "战斗算力模式：高性能(CrossAttn精排) / 流畅(低配省电，跳过精排并收紧40%搜索上限)";
+						_instance._btnPerfMode.TooltipText = "战斗算力模式：高性能(CrossAttn精排) / 流畅(低配省电，跳过精排；移动端限制 240节点/6宽、12ms预算、0.25s冷却)";
 						_instance._btnPerfMode.Pressed += OnPerfModePressed;
 						_instance._vbox.AddChild(_instance._btnPerfMode, false, InternalMode.Disabled);
 						_instance._btnCoopSyncMode = new Button();
@@ -565,6 +689,55 @@ namespace AiTeammate
 						_instance._btnReleaseAiTurn.Visible = false;
 						_instance._btnReleaseAiTurn.Pressed += OnReleaseAiTurnPressed;
 						_instance._vbox.AddChild(_instance._btnReleaseAiTurn, false, InternalMode.Disabled);
+						_instance._btnManualPotion = new Button();
+						_instance._btnManualPotion.Name = "ManualBotPotionButton";
+						_instance._btnManualPotion.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnManualPotion.AddThemeFontSizeOverride("font_size", btnFont);
+						_instance._btnManualPotion.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnManualPotion.MouseFilter = Control.MouseFilterEnum.Stop;
+						_instance._btnManualPotion.Text = "扔药水 ▸";
+						_instance._btnManualPotion.TooltipText = "手动指挥托管的 AI 队友使用/投掷药水（三级折叠菜单）";
+						_instance._btnManualPotion.AddThemeColorOverride("font_color", new Color(0.65f, 0.92f, 1f, 0.98f));
+						_instance._btnManualPotion.Visible = false;
+						_instance._btnManualPotion.Pressed += _instance.OnManualPotionRootPressed;
+						_instance._vbox.AddChild(_instance._btnManualPotion, false, InternalMode.Disabled);
+						_instance._manualPotionPanel = new PanelContainer();
+						_instance._manualPotionPanel.Name = "ManualBotPotionPanel";
+						_instance._manualPotionPanel.MouseFilter = Control.MouseFilterEnum.Stop;
+						_instance._manualPotionPanel.Visible = false;
+						StyleBoxFlat mpPanelStyle = new StyleBoxFlat();
+						mpPanelStyle.BgColor = new Color(0.05f, 0.07f, 0.12f, 0.94f);
+						mpPanelStyle.BorderColor = new Color(0.32f, 0.52f, 0.75f, 0.85f);
+						mpPanelStyle.SetBorderWidthAll(1);
+						mpPanelStyle.SetCornerRadiusAll(6);
+						mpPanelStyle.SetContentMarginAll(isMobile ? 6f : 4f);
+						_instance._manualPotionPanel.AddThemeStyleboxOverride("panel", mpPanelStyle);
+						_instance._manualPotionOuterVBox = new VBoxContainer();
+						_instance._manualPotionOuterVBox.AddThemeConstantOverride("separation", isMobile ? 6 : 4);
+						_instance._manualPotionOuterVBox.MouseFilter = Control.MouseFilterEnum.Pass;
+						_instance._manualPotionPanel.AddChild(_instance._manualPotionOuterVBox, false, InternalMode.Disabled);
+						_instance._manualPotionStatusLabel = new Label();
+						_instance._manualPotionStatusLabel.AddThemeFontSizeOverride("font_size", isMobile ? 13 : 11);
+						_instance._manualPotionStatusLabel.AddThemeColorOverride("font_color", new Color(1f, 0.65f, 0.35f, 0.98f));
+						_instance._manualPotionStatusLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+						_instance._manualPotionStatusLabel.MouseFilter = Control.MouseFilterEnum.Ignore;
+						_instance._manualPotionStatusLabel.Visible = false;
+						_instance._manualPotionOuterVBox.AddChild(_instance._manualPotionStatusLabel, false, InternalMode.Disabled);
+						_instance._manualPotionScroll = new ScrollContainer();
+						_instance._manualPotionScroll.Name = "ManualBotPotionScroll";
+						_instance._manualPotionScroll.HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled;
+						_instance._manualPotionScroll.VerticalScrollMode = ScrollContainer.ScrollMode.Auto;
+						_instance._manualPotionScroll.MouseFilter = Control.MouseFilterEnum.Pass;
+						_instance._manualPotionListVBox = new VBoxContainer();
+						float mpBtnW, mpBtnH;
+						int mpFont, mpSep;
+						GetManualPotionMenuMetrics(isMobile, out mpBtnW, out mpBtnH, out mpFont, out mpSep);
+						_instance._manualPotionListVBox.AddThemeConstantOverride("separation", mpSep);
+						_instance._manualPotionListVBox.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+						_instance._manualPotionListVBox.MouseFilter = Control.MouseFilterEnum.Pass;
+						_instance._manualPotionScroll.AddChild(_instance._manualPotionListVBox, false, InternalMode.Disabled);
+						_instance._manualPotionOuterVBox.AddChild(_instance._manualPotionScroll, false, InternalMode.Disabled);
+						_instance._vbox.AddChild(_instance._manualPotionPanel, false, InternalMode.Disabled);
 						_instance._btnLocalRoomRestart = new Button();
 						_instance._btnLocalRoomRestart.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnLocalRoomRestart.AddThemeFontSizeOverride("font_size", btnFont);
@@ -842,6 +1015,11 @@ namespace AiTeammate
 
 		private void RepositionPanelAnchored()
 		{
+			RepositionPanelAnchored(false);
+		}
+
+		private void RepositionPanelAnchored(bool force)
+		{
 			if (_hasUserDragged || _root == null || _panel == null)
 			{
 				return;
@@ -856,6 +1034,25 @@ namespace AiTeammate
 			TryGetViewportSafeRect(size, out safeL, out safeT, out safeR, out safeB);
 			float panelW = (_panel.Size.X > 10f) ? _panel.Size.X : (isMobile ? 120f : 80f);
 			float panelH = (_panel.Size.Y > 10f) ? _panel.Size.Y : (isMobile ? 52f : 36f);
+			if (!force && !ShouldRecomputeAnchoredLayout(
+				_hasAnchorLayoutCache,
+				size.X, size.Y, _lastAnchorViewportSize.X, _lastAnchorViewportSize.Y,
+				safeL, safeT, safeR, safeB,
+				_lastAnchorSafeL, _lastAnchorSafeT, _lastAnchorSafeR, _lastAnchorSafeB,
+				panelW, panelH, _lastAnchorPanelW, _lastAnchorPanelH,
+				isMobile, _lastAnchorIsMobile))
+			{
+				return;
+			}
+			_hasAnchorLayoutCache = true;
+			_lastAnchorViewportSize = size;
+			_lastAnchorSafeL = safeL;
+			_lastAnchorSafeT = safeT;
+			_lastAnchorSafeR = safeR;
+			_lastAnchorSafeB = safeB;
+			_lastAnchorPanelW = panelW;
+			_lastAnchorPanelH = panelH;
+			_lastAnchorIsMobile = isMobile;
 			float targetX, targetY;
 			ComputeAnchoredPanelPosition(size.X, size.Y, panelW, panelH, isMobile, safeL, safeT, safeR, safeB, out targetX, out targetY);
 			if (Math.Abs(_panel.Position.X - targetX) > 4f || Math.Abs(_panel.Position.Y - targetY) > 4f)
@@ -866,7 +1063,7 @@ namespace AiTeammate
 
 		public override void _Ready()
 		{
-			RepositionPanelAnchored();
+			RepositionPanelAnchored(true);
 		}
 
 		private void ApplyCollapsedState()
@@ -913,6 +1110,40 @@ namespace AiTeammate
 			{
 				_btnReleaseAiTurn.Visible = waitingP1;
 			}
+			if (_btnManualPotion != null)
+			{
+				bool mpAllowed = ManualBotPotionCommand5_330.CanShowManualPotionUi();
+				bool mpPending = ManualBotPotionCommand5_330.HasPendingUndoThrowSequence();
+				double nowToastSec = LocalRoomRestartSlController.NowSeconds();
+				bool toastActive = !string.IsNullOrEmpty(_manualPotionToastText) && nowToastSec < _manualPotionToastUntilSec;
+				if (!toastActive && !string.IsNullOrEmpty(_manualPotionToastText))
+				{
+					_manualPotionToastText = "";
+				}
+				_lastManualPotionVisibleUi = mpAllowed;
+				_lastManualPotionPendingUi = mpPending || toastActive;
+				_btnManualPotion.Visible = !_isCollapsed && mpAllowed;
+				if ((_isCollapsed || !mpAllowed) && _manualPotionMenuOpen)
+				{
+					CollapseManualPotionMenu(false);
+				}
+				if (_manualPotionMenuOpen)
+				{
+					_btnManualPotion.Text = "扔药水 ▾";
+				}
+				else if (mpPending)
+				{
+					_btnManualPotion.Text = "已撤回回合，正在投药...";
+				}
+				else if (toastActive)
+				{
+					_btnManualPotion.Text = _manualPotionToastText;
+				}
+				else
+				{
+					_btnManualPotion.Text = "扔药水 ▸";
+				}
+			}
 			if (_btnLocalRoomRestart != null)
 			{
 				bool slAllowed = LocalDuoHost.CanShowLocalRoomRestartUi();
@@ -936,7 +1167,7 @@ namespace AiTeammate
 				_panel.ResetSize();
 				if (!_hasUserDragged)
 				{
-					RepositionPanelAnchored();
+					RepositionPanelAnchored(true);
 				}
 			}
 		}
@@ -944,7 +1175,390 @@ namespace AiTeammate
 		private void OnFoldPressed()
 		{
 			_isCollapsed = !_isCollapsed;
+			if (_isCollapsed && _manualPotionMenuOpen)
+			{
+				CollapseManualPotionMenu(false);
+			}
 			ApplyCollapsedState();
+		}
+
+		private void ClearManualPotionListChildren()
+		{
+			if (_manualPotionListVBox == null) return;
+			try
+			{
+				Node[] children = _manualPotionListVBox.GetChildren().ToArray();
+				for (int i = 0; i < children.Length; i++)
+				{
+					Node child = children[i];
+					if (child != null && GodotObject.IsInstanceValid(child))
+					{
+						_manualPotionListVBox.RemoveChild(child);
+						child.QueueFree();
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] ClearManualPotionListChildren error: " + ex.Message);
+			}
+		}
+
+		private void CollapseManualPotionMenu(bool resizePanel)
+		{
+			_manualPotionMenuOpen = false;
+			_manualPotionLevel = 0;
+			_manualPotionSelectedBotNetId = 0UL;
+			_manualPotionSelectedSlotIndex = -1;
+			_manualPotionOpenCombatGen = -1;
+			_manualPotionOpenInCombat = false;
+			_manualPotionOpenRound = -1;
+			_manualPotionOpenRoomRef = null;
+			ClearManualPotionListChildren();
+			if (_manualPotionStatusLabel != null)
+			{
+				_manualPotionStatusLabel.Text = "";
+				_manualPotionStatusLabel.Visible = false;
+			}
+			if (_manualPotionPanel != null)
+			{
+				_manualPotionPanel.Visible = false;
+			}
+			if (_btnManualPotion != null)
+			{
+				_btnManualPotion.Text = "扔药水 ▸";
+			}
+			if (resizePanel && _panel != null)
+			{
+				_panel.ResetSize();
+				if (!_hasUserDragged)
+				{
+					RepositionPanelAnchored(true);
+				}
+				else
+				{
+					ClampPanelPositionToViewport(_panel.Position);
+				}
+			}
+		}
+
+		private Button CreateManualPotionMenuButton(string text, bool disabled, Color? textColor)
+		{
+			bool isMobile = FlowCoordinator.IsMobilePlatform();
+			float btnW, btnH;
+			int fontSize, sep;
+			GetManualPotionMenuMetrics(isMobile, out btnW, out btnH, out fontSize, out sep);
+			Button btn = new Button();
+			btn.Text = text ?? "";
+			btn.CustomMinimumSize = new Vector2(btnW, btnH);
+			btn.AddThemeFontSizeOverride("font_size", fontSize);
+			btn.FocusMode = Control.FocusModeEnum.None;
+			btn.MouseFilter = Control.MouseFilterEnum.Stop;
+			btn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+			btn.ClipText = true;
+			btn.Disabled = disabled;
+			if (disabled)
+			{
+				btn.AddThemeColorOverride("font_color", new Color(0.58f, 0.62f, 0.70f, 0.72f));
+				btn.AddThemeColorOverride("font_disabled_color", new Color(0.58f, 0.62f, 0.70f, 0.72f));
+			}
+			else if (textColor.HasValue)
+			{
+				btn.AddThemeColorOverride("font_color", textColor.Value);
+			}
+			else
+			{
+				btn.AddThemeColorOverride("font_color", new Color(0.92f, 0.96f, 1f, 0.98f));
+			}
+			return btn;
+		}
+
+		private void FinalizeManualPotionPanelLayout(int itemCount, string noticeText)
+		{
+			bool isMobile = FlowCoordinator.IsMobilePlatform();
+			float btnW, btnH;
+			int fontSize, sep;
+			GetManualPotionMenuMetrics(isMobile, out btnW, out btnH, out fontSize, out sep);
+			if (_manualPotionListVBox != null)
+			{
+				_manualPotionListVBox.AddThemeConstantOverride("separation", sep);
+			}
+			if (_manualPotionStatusLabel != null)
+			{
+				bool hasNotice = !string.IsNullOrEmpty(noticeText);
+				_manualPotionStatusLabel.Text = hasNotice ? noticeText : "";
+				_manualPotionStatusLabel.CustomMinimumSize = new Vector2(btnW, 0f);
+				_manualPotionStatusLabel.Visible = hasNotice;
+			}
+			if (_manualPotionScroll != null)
+			{
+				float safeVpHeight = 720f;
+				try
+				{
+					Vector2 vpSize = (_root != null) ? _root.GetViewportRect().Size : Vector2.Zero;
+					if (vpSize.Y > 100f)
+					{
+						float safeL, safeT, safeR, safeB;
+						TryGetViewportSafeRect(vpSize, out safeL, out safeT, out safeR, out safeB);
+						float h = safeB - safeT;
+						safeVpHeight = (h > 120f) ? h : vpSize.Y;
+					}
+				}
+				catch (Exception exVp)
+				{
+					BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] viewport safe height probe error: " + exVp.Message);
+				}
+				float scrollH = ComputeManualPotionScrollHeight(safeVpHeight, itemCount, btnH, (float)sep);
+				_manualPotionScroll.CustomMinimumSize = new Vector2(btnW + 10f, scrollH);
+			}
+			if (_manualPotionPanel != null)
+			{
+				_manualPotionPanel.Visible = true;
+			}
+			if (_btnManualPotion != null)
+			{
+				_btnManualPotion.Text = "扔药水 ▾";
+			}
+			if (_panel != null)
+			{
+				_panel.ResetSize();
+				if (!_hasUserDragged)
+				{
+					RepositionPanelAnchored(true);
+				}
+				else
+				{
+					ClampPanelPositionToViewport(_panel.Position);
+				}
+			}
+		}
+
+		private void OnManualPotionRootPressed()
+		{
+			try
+			{
+				if (_manualPotionMenuOpen)
+				{
+					CollapseManualPotionMenu(true);
+					return;
+				}
+				if (!ManualBotPotionCommand5_330.CanShowManualPotionUi())
+				{
+					CollapseManualPotionMenu(true);
+					return;
+				}
+				ShowManualPotionLevel1(null);
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] OnManualPotionRootPressed error: " + ex.Message);
+			}
+		}
+
+		private void CaptureManualPotionMenuContext()
+		{
+			int ctxGen;
+			bool ctxInCombat;
+			int ctxRound;
+			object ctxRoom;
+			ManualBotPotionCommand5_330.CaptureMenuContextTokens(out ctxGen, out ctxInCombat, out ctxRound, out ctxRoom);
+			_manualPotionOpenCombatGen = ctxGen;
+			_manualPotionOpenInCombat = ctxInCombat;
+			_manualPotionOpenRound = ctxRound;
+			_manualPotionOpenRoomRef = ctxRoom;
+		}
+
+		private void ShowManualPotionLevel1(string noticeText)
+		{
+			if (_manualPotionListVBox == null || !ManualBotPotionCommand5_330.CanShowManualPotionUi())
+			{
+				CollapseManualPotionMenu(true);
+				return;
+			}
+			_manualPotionMenuOpen = true;
+			_manualPotionLevel = 1;
+			_manualPotionSelectedBotNetId = 0UL;
+			_manualPotionSelectedSlotIndex = -1;
+			CaptureManualPotionMenuContext();
+			ClearManualPotionListChildren();
+
+			List<ManualBotSlotInfo> bots = ManualBotPotionCommand5_330.QueryManagedBotSlots();
+			int itemCount = 0;
+			if (bots == null || bots.Count == 0)
+			{
+				Button emptyBtn = CreateManualPotionMenuButton("(暂无托管AI)", true, null);
+				_manualPotionListVBox.AddChild(emptyBtn, false, InternalMode.Disabled);
+				itemCount = 1;
+			}
+			else
+			{
+				for (int i = 0; i < bots.Count; i++)
+				{
+					ManualBotSlotInfo info = bots[i];
+					if (info == null) continue;
+					Color? slotColor = (!info.Disabled && info.IsEndedTurn && info.CanUnEndTurn)
+						? (Color?)new Color(1f, 0.90f, 0.65f, 0.98f)
+						: null;
+					Button btn = CreateManualPotionMenuButton(info.ButtonText, info.Disabled, slotColor);
+					if (!info.Disabled)
+					{
+						ulong capturedBotNetId = info.BotNetId;
+						btn.Pressed += delegate { ShowManualPotionLevel2(capturedBotNetId, null); };
+					}
+					_manualPotionListVBox.AddChild(btn, false, InternalMode.Disabled);
+					itemCount++;
+				}
+			}
+			FinalizeManualPotionPanelLayout(itemCount, noticeText);
+		}
+
+		private void ShowManualPotionLevel2(ulong botNetId, string noticeText)
+		{
+			if (_manualPotionListVBox == null || !ManualBotPotionCommand5_330.CanShowManualPotionUi())
+			{
+				CollapseManualPotionMenu(true);
+				return;
+			}
+			_manualPotionMenuOpen = true;
+			_manualPotionLevel = 2;
+			_manualPotionSelectedBotNetId = botNetId;
+			_manualPotionSelectedSlotIndex = -1;
+			CaptureManualPotionMenuContext();
+			ClearManualPotionListChildren();
+
+			int itemCount = 0;
+			Button backBtn = CreateManualPotionMenuButton("‹ 返回", false, new Color(0.75f, 0.86f, 1f, 0.95f));
+			backBtn.Pressed += delegate { ShowManualPotionLevel1(null); };
+			_manualPotionListVBox.AddChild(backBtn, false, InternalMode.Disabled);
+			itemCount++;
+
+			List<ManualBotPotionSlotInfo> potions = ManualBotPotionCommand5_330.QueryBotPotions(botNetId);
+			if (potions == null || potions.Count == 0)
+			{
+				Button emptyBtn = CreateManualPotionMenuButton("(当前无药水)", true, null);
+				_manualPotionListVBox.AddChild(emptyBtn, false, InternalMode.Disabled);
+				itemCount++;
+			}
+			else
+			{
+				for (int i = 0; i < potions.Count; i++)
+				{
+					ManualBotPotionSlotInfo pot = potions[i];
+					if (pot == null) continue;
+					Button btn = CreateManualPotionMenuButton(pot.ButtonText, pot.Disabled, new Color(0.78f, 0.98f, 0.85f, 0.98f));
+					if (!pot.Disabled)
+					{
+						ulong capBotId = botNetId;
+						int capSlot = pot.SlotIndex;
+						btn.Pressed += delegate { ShowManualPotionLevel3(capBotId, capSlot, null); };
+					}
+					_manualPotionListVBox.AddChild(btn, false, InternalMode.Disabled);
+					itemCount++;
+				}
+			}
+			FinalizeManualPotionPanelLayout(itemCount, noticeText);
+		}
+
+		private void ShowManualPotionLevel3(ulong botNetId, int slotIndex, string noticeText)
+		{
+			if (_manualPotionListVBox == null || !ManualBotPotionCommand5_330.CanShowManualPotionUi())
+			{
+				CollapseManualPotionMenu(true);
+				return;
+			}
+			_manualPotionMenuOpen = true;
+			_manualPotionLevel = 3;
+			_manualPotionSelectedBotNetId = botNetId;
+			_manualPotionSelectedSlotIndex = slotIndex;
+			CaptureManualPotionMenuContext();
+			ClearManualPotionListChildren();
+
+			int itemCount = 0;
+			ulong capBackBotId = botNetId;
+			Button backBtn = CreateManualPotionMenuButton("‹ 返回", false, new Color(0.75f, 0.86f, 1f, 0.95f));
+			backBtn.Pressed += delegate { ShowManualPotionLevel2(capBackBotId, null); };
+			_manualPotionListVBox.AddChild(backBtn, false, InternalMode.Disabled);
+			itemCount++;
+
+			string targetFailReason;
+			List<ManualPotionTargetOption> targets = ManualBotPotionCommand5_330.QueryPotionTargets(botNetId, slotIndex, out targetFailReason);
+			if (targets == null || targets.Count == 0)
+			{
+				string reasonLabel = string.IsNullOrEmpty(targetFailReason) ? "(无可用目标)" : string.Format("({0})", targetFailReason);
+				Button emptyBtn = CreateManualPotionMenuButton(reasonLabel, true, null);
+				_manualPotionListVBox.AddChild(emptyBtn, false, InternalMode.Disabled);
+				itemCount++;
+			}
+			else
+			{
+				for (int i = 0; i < targets.Count; i++)
+				{
+					ManualPotionTargetOption opt = targets[i];
+					if (opt == null) continue;
+					Color accent = opt.TargetEnemyCombatId.HasValue
+						? new Color(1f, 0.72f, 0.62f, 0.98f)
+						: new Color(0.65f, 0.98f, 0.72f, 0.98f);
+					Button btn = CreateManualPotionMenuButton(opt.Label, false, accent);
+					ulong capBotId = botNetId;
+					int capSlot = slotIndex;
+					ulong? capPlayerId = opt.TargetPlayerNetId;
+					uint? capEnemyId = opt.TargetEnemyCombatId;
+					btn.Pressed += delegate { OnManualPotionTargetClicked(capBotId, capSlot, capPlayerId, capEnemyId); };
+					_manualPotionListVBox.AddChild(btn, false, InternalMode.Disabled);
+					itemCount++;
+				}
+			}
+			FinalizeManualPotionPanelLayout(itemCount, noticeText);
+		}
+
+		private void OnManualPotionTargetClicked(ulong botNetId, int slotIndex, ulong? targetPlayerNetId, uint? targetEnemyCombatId)
+		{
+			try
+			{
+				string failReason;
+				bool startedUndoSequence;
+				bool ok = ManualBotPotionCommand5_330.TryExecuteManualBotPotion(
+					botNetId,
+					slotIndex,
+					targetPlayerNetId,
+					targetEnemyCombatId,
+					out failReason,
+					out startedUndoSequence);
+				if (ok)
+				{
+					if (startedUndoSequence)
+					{
+						_manualPotionToastText = "已撤回回合，正在投药...";
+						_manualPotionToastUntilSec = LocalRoomRestartSlController.NowSeconds() + 2.5;
+					}
+					CollapseManualPotionMenu(true);
+					if (startedUndoSequence)
+					{
+						UpdateButtons();
+					}
+				}
+				else
+				{
+					string msg = string.IsNullOrEmpty(failReason) ? "当前无法使用" : failReason;
+					if (_manualPotionLevel == 3)
+					{
+						ShowManualPotionLevel3(botNetId, slotIndex, msg);
+					}
+					else if (_manualPotionLevel == 2)
+					{
+						ShowManualPotionLevel2(botNetId, msg);
+					}
+					else
+					{
+						ShowManualPotionLevel1(msg);
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] OnManualPotionTargetClicked error: " + ex.Message);
+				CollapseManualPotionMenu(true);
+			}
 		}
 
 		private void OnTreeFoldPressed()
@@ -1858,6 +2472,60 @@ namespace AiTeammate
 		}
 
 		private static double _lastLiveUiSyncAtSec = -1.0;
+		private const double LiveUiSyncIntervalSec = 0.15;
+
+		private static void SyncLiveUiState(double slNowSec)
+		{
+			if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
+			if (_lastLiveUiSyncAtSec >= 0.0 && slNowSec >= _lastLiveUiSyncAtSec && (slNowSec - _lastLiveUiSyncAtSec) < LiveUiSyncIntervalSec)
+			{
+				return;
+			}
+			_lastLiveUiSyncAtSec = slNowSec;
+			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
+			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
+			bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
+			LocalSlState slStateNow = LocalRoomRestartSlController.State;
+			bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
+			bool treasureRescueNow = LocalDuoHost.CanShowTreasureRescueUi();
+			bool manualPotionVisibleNow = ManualBotPotionCommand5_330.CanShowManualPotionUi();
+			bool manualPotionPendingNow = ManualBotPotionCommand5_330.HasPendingUndoThrowSequence()
+				|| (!string.IsNullOrEmpty(_instance._manualPotionToastText) && slNowSec < _instance._manualPotionToastUntilSec);
+			bool manualMenuContextChanged = false;
+			if (_instance._manualPotionMenuOpen)
+			{
+				if (!manualPotionVisibleNow
+					|| _instance._isCollapsed
+					|| ManualBotPotionCommand5_330.HasMenuContextChanged(
+						_instance._manualPotionOpenCombatGen,
+						_instance._manualPotionOpenInCombat,
+						_instance._manualPotionOpenRound,
+						_instance._manualPotionOpenRoomRef))
+				{
+					manualMenuContextChanged = true;
+					_instance.CollapseManualPotionMenu(true);
+				}
+			}
+			if (waitingNow != _instance._lastWaitingForP1Ui
+				|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
+				|| slExpired
+				|| slStateNow != _instance._lastLocalSlStateUi
+				|| slVisibleNow != _instance._lastLocalSlVisibleUi
+				|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi
+				|| manualPotionVisibleNow != _instance._lastManualPotionVisibleUi
+				|| manualPotionPendingNow != _instance._lastManualPotionPendingUi
+				|| manualMenuContextChanged)
+			{
+				_instance._lastWaitingForP1Ui = waitingNow;
+				_instance._lastModCompatNoticeUi = noticeNow;
+				_instance._lastLocalSlStateUi = slStateNow;
+				_instance._lastLocalSlVisibleUi = slVisibleNow;
+				_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
+				_instance._lastManualPotionVisibleUi = manualPotionVisibleNow;
+				_instance._lastManualPotionPendingUi = manualPotionPendingNow;
+				UpdateButtons();
+			}
+		}
 
 		public static void TickLiveUiSync()
 		{
@@ -1874,31 +2542,11 @@ namespace AiTeammate
 					}
 					if (_instance == null || !GodotObject.IsInstanceValid(_instance)) return;
 				}
-				if (_lastLiveUiSyncAtSec >= 0.0 && (slNowSec - _lastLiveUiSyncAtSec) < 0.1) return;
-				_lastLiveUiSyncAtSec = slNowSec;
-				bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
-				string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
-				bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
-				LocalSlState slStateNow = LocalRoomRestartSlController.State;
-				bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
-				bool treasureRescueNow = LocalDuoHost.CanShowTreasureRescueUi();
-				if (waitingNow != _instance._lastWaitingForP1Ui
-					|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
-					|| slExpired
-					|| slStateNow != _instance._lastLocalSlStateUi
-					|| slVisibleNow != _instance._lastLocalSlVisibleUi
-					|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi)
-				{
-					_instance._lastWaitingForP1Ui = waitingNow;
-					_instance._lastModCompatNoticeUi = noticeNow;
-					_instance._lastLocalSlStateUi = slStateNow;
-					_instance._lastLocalSlVisibleUi = slVisibleNow;
-					_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
-					UpdateButtons();
-				}
+				SyncLiveUiState(slNowSec);
 			}
-			catch
+			catch (Exception ex)
 			{
+				BattleTraceRecorder.SafePrintErr("[AiTeammate][UI] TickLiveUiSync error: " + ex.Message);
 			}
 		}
 
@@ -1907,25 +2555,29 @@ namespace AiTeammate
 		public override void _Process(double delta)
 		{
 			base.Visible = true;
-			if (IsSearchTreeDebugEnabled() && Input.IsActionJustPressed("aiteammate_toggle_search_tree_f6"))
+			if (ShouldPollKeyboardHotkeys(BattleTraceRecorder.IsMobilePlatform()))
 			{
-				ToggleSearchTreeUi("hotkey-F6");
-			}
-			if (Input.IsActionJustPressed("aiteammate_toggle_hold_kill_f9"))
-			{
-				ToggleHoldKill("hotkey-F9");
-			}
-			if (Input.IsActionJustPressed(HotkeyCoopSyncAction))
-			{
-				ToggleCoopWaitForHumanFirst("hotkey-F10");
-			}
-			if (Input.IsActionJustPressed(HotkeyReleaseAiTurnAction))
-			{
-				ReleaseHumanFirstAiTurn("hotkey-F7");
-			}
-			if (Input.IsActionJustPressed(HotkeyBugReportAction))
-			{
-				TriggerBugReportExport("hotkey-F11");
+				EnsureHotkeyStringNames();
+				if (IsSearchTreeDebugEnabled() && Input.IsActionJustPressed(_hotkeySearchTreeName))
+				{
+					ToggleSearchTreeUi("hotkey-F6");
+				}
+				if (Input.IsActionJustPressed(_hotkeyHoldKillName))
+				{
+					ToggleHoldKill("hotkey-F9");
+				}
+				if (Input.IsActionJustPressed(_hotkeyCoopSyncName))
+				{
+					ToggleCoopWaitForHumanFirst("hotkey-F10");
+				}
+				if (Input.IsActionJustPressed(_hotkeyReleaseAiTurnName))
+				{
+					ReleaseHumanFirstAiTurn("hotkey-F7");
+				}
+				if (Input.IsActionJustPressed(_hotkeyBugReportName))
+				{
+					TriggerBugReportExport("hotkey-F11");
+				}
 			}
 			if (_bugReportToastRemainingSec > 0.0)
 			{
@@ -1944,24 +2596,7 @@ namespace AiTeammate
 			}
 			_uiStatePollAccumSec = 0.0;
 			RepositionPanelAnchored();
-			bool waitingNow = HumanFirstTurnGate.IsWaitingForP1;
-			string noticeNow = ModCompatModalAndVoteGuard.ManualTakeoverNoticeText;
-			double slNowSec = LocalRoomRestartSlController.NowSeconds();
-			bool slExpired = LocalRoomRestartSlController.Refresh(slNowSec);
-			LocalSlState slStateNow = LocalRoomRestartSlController.State;
-			bool slVisibleNow = LocalDuoHost.CanShowLocalRoomRestartUi();
-			if (waitingNow != _lastWaitingForP1Ui
-				|| !string.Equals(noticeNow, _lastModCompatNoticeUi, StringComparison.Ordinal)
-				|| slExpired
-				|| slStateNow != _lastLocalSlStateUi
-				|| slVisibleNow != _lastLocalSlVisibleUi)
-			{
-				_lastWaitingForP1Ui = waitingNow;
-				_lastModCompatNoticeUi = noticeNow;
-				_lastLocalSlStateUi = slStateNow;
-				_lastLocalSlVisibleUi = slVisibleNow;
-				UpdateButtons();
-			}
+			SyncLiveUiState(LocalRoomRestartSlController.NowSeconds());
 			_treeRefreshAccum += delta;
 			if (_treeUiDirty || _lastRenderedSnapshotVersion != NativeTacticalRlEngine.SnapshotVersion || _treeRefreshAccum >= 0.1)
 			{

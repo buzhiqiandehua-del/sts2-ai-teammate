@@ -89,7 +89,7 @@ namespace AiTeammate
         {
             if (string.IsNullOrEmpty(u)) return false;
             return u == "DEMON_FORM" || u == "INFLAME" || u == "SPOT_WEAKNESS" || u == "LIMIT_BREAK"
-                || u == "BRIMSTONE" || u == "BARRICADE" || u == "CORRUPTION" || u == "FEEL_NO_PAIN" || u == "DARK_EMBRACE"
+                || u == "BARRICADE" || u == "CORRUPTION" || u == "FEEL_NO_PAIN" || u == "DARK_EMBRACE"
                 || u == "NOXIOUS_FUMES" || u == "ACCELERANT" || u == "ENVENOM" || u == "ACCURACY" || u == "AFTERIMAGE" || u == "FOOTWORK"
                 || u == "DEFRAGMENT" || u == "CAPACITOR" || u == "BIASED_COGNITION" || u == "LOOP" || u == "CREATIVE_AI" || u == "ECHO_FORM" || u == "CONSUME"
                 || u == "ORBIT" || u == "SEEKING_EDGE" || u == "THE_SEALED_THRONE" || u == "CHILD_OF_THE_STARS"

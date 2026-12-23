@@ -813,6 +813,9 @@ namespace AiTeammate
             public HashSet<CardModel> Used;
             public HashSet<int> UsedPotionSlots;
             public LearnedValueStore.SimCombatOverlay Sim;
+            public double LastEvalCrossTurnAdj;
+            public double LastEvalNetHpLoss;
+            public bool LastEvalIsBossOrElite;
         }
 
         /// <summary>
@@ -863,6 +866,10 @@ namespace AiTeammate
 
             // ---------------- defense ----------------
             if (info.Block > 0) next.SimActorBlock += info.Block;
+            if (info.MaxHp > 0 && !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+            {
+                next.SimMetaMaxHpGain += info.MaxHp;
+            }
             if (info.NextTurnBlock > 0) next.SimNextTurnBlock += info.NextTurnBlock;
             if (info.TriplesCurrentBlock)
             {
@@ -2465,6 +2472,7 @@ namespace AiTeammate
                 int maxVitalSpark = 0;
                 if (rc2465 == null || rc2465.HasVitalSparkOrEnrageEnemy)
                 {
+                    bool triggeredAliveEnrage = false;
                     for (int i = 0; i < cs.Enemies.Count; i++)
                     {
                         Creature en = cs.Enemies[i];
@@ -2474,9 +2482,18 @@ namespace AiTeammate
                         {
                             int prevS = next.HasSimEnemyStrengthDelta && next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
                             next.SimEnemyStrengthDelta[en] = prevS + enrageAmt;
+                            int extraHere = next.HasSimExtraDamage && next.SimExtraDamage.ContainsKey(en) ? next.SimExtraDamage[en] : 0;
+                            if (en.CurrentHp + Math.Max(0, en.Block) - extraHere > 0)
+                            {
+                                triggeredAliveEnrage = true;
+                            }
                         }
                         int vsAmt = Act2EliteTactics5_204.GetEnemyVitalSparkAmount(en);
                         if (vsAmt > maxVitalSpark) maxVitalSpark = vsAmt;
+                    }
+                    if (triggeredAliveEnrage && !ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
+                    {
+                        next.SimEnrageSkillsPlayedThisTurn++;
                     }
                 }
                 if (hasTaintedAffliction && taintedCardAmt > 0)
@@ -4871,18 +4888,24 @@ namespace AiTeammate
             int relicCardsPlayed = 0;
             int relicAttacksPlayed = 0;
             int relicSkillsPlayed = 0;
+            int simCardsDelta = 0;
+            int simAttacksDelta = 0;
+            int simSkillsDelta = 0;
             try
             {
                 relicCardsPlayed = node.Sim != null ? node.Sim.SimCardsPlayedThisTurn : 0;
                 relicAttacksPlayed = node.Sim != null ? node.Sim.SimAttacksPlayedThisTurn : 0;
                 relicSkillsPlayed = node.Sim != null ? node.Sim.SimSkillsPlayedThisTurn : 0;
+                simCardsDelta = node.Sim != null ? Math.Max(0, node.Sim.SimCardsPlayedThisTurn - node.Sim.SimRootCardsPlayedThisTurn) : 0;
+                simAttacksDelta = node.Sim != null ? Math.Max(0, node.Sim.SimAttacksPlayedThisTurn - node.Sim.SimRootAttacksPlayedThisTurn) : 0;
+                simSkillsDelta = node.Sim != null ? Math.Max(0, node.Sim.SimSkillsPlayedThisTurn - node.Sim.SimRootSkillsPlayedThisTurn) : 0;
                 int handNow = 0;
                 if (actor != null && actor.PlayerCombatState != null && actor.PlayerCombatState.Hand != null
                     && actor.PlayerCombatState.Hand.Cards != null)
                 {
                     handNow = actor.PlayerCombatState.Hand.Cards.Count;
                 }
-                relicHandAtEnd = Math.Max(0, handNow - relicCardsPlayed);
+                relicHandAtEnd = Math.Max(0, handNow - simCardsDelta);
                 int relicBlk = RelicSemanticRegistry.GetTurnEndBlockBonus(actor, totalBlk, relicHandAtEnd);
                 if (relicBlk > 0) totalBlk += relicBlk;
             }
@@ -5208,7 +5231,7 @@ namespace AiTeammate
                 {
                     if (actor != null && actor.PlayerCombatState != null && actor.PlayerCombatState.Hand != null
                         && actor.PlayerCombatState.Hand.Cards != null)
-                        handAtEndForShivs = Math.Max(0, actor.PlayerCombatState.Hand.Cards.Count - relicCardsPlayed);
+                        handAtEndForShivs = Math.Max(0, actor.PlayerCombatState.Hand.Cards.Count - simCardsDelta);
                 }
                 catch { }
                 int shivRoom = Math.Max(0, 10 - handAtEndForShivs);
@@ -5356,6 +5379,62 @@ namespace AiTeammate
                 potionTempoTerm += node.Sim.SimCardDrawValue * 3.2 + node.Sim.SimFreeCardTotal * 1.5;
                 if (node.Sim.SimExtraTurn) potionTempoTerm += 80.0;
                 potionCostTerm = node.Sim.SimPotionOpportunityCost;
+                if (node.Sim.SimPotionsUsedCount > 0 && !ObserverMode.IsObserverOnlyActive()
+                    && cs != null && cs.Players != null && cs.Players.Count >= 2)
+                {
+                    if (node.Sim.SimMetaMaxHpGain > 0)
+                    {
+                        potionTempoTerm += node.Sim.SimMetaMaxHpGain * 5.0;
+                    }
+                    var ctPotSnap = rcTerm != null ? rcTerm.CrossTurnSnap : null;
+                    bool isPotBoss = (ctPotSnap != null && ctPotSnap.IsBoss);
+                    int potActIdx = (ctPotSnap != null) ? Math.Max(0, ctPotSnap.EstimatedAct - 1) : 0;
+                    if (!isPotBoss)
+                    {
+                        bool pb, pe;
+                        GetPotionRoomFlags(out pb, out pe);
+                        isPotBoss = pb;
+                    }
+                    if (isPotBoss)
+                    {
+                        if (potActIdx >= 2) potionCostTerm = 0.0;
+                        double pTeamHpSum = 0.0;
+                        int pTeamCnt = 0;
+                        for (int pti = 0; pti < cs.Players.Count; pti++)
+                        {
+                            Player ptp = cs.Players[pti];
+                            if (ptp == null || ptp.Creature == null || !ptp.Creature.IsAlive || ptp.Creature.CurrentHp <= 0) continue;
+                            pTeamHpSum += (double)ptp.Creature.CurrentHp / (double)Math.Max(1, ptp.Creature.MaxHp);
+                            pTeamCnt++;
+                        }
+                        double pTeamAvgHp = pTeamCnt > 0 ? (pTeamHpSum / pTeamCnt) : 1.0;
+                        double pBossCur = 0.0;
+                        double pBossMax = 0.0;
+                        if (cs.Enemies != null)
+                        {
+                            for (int pei = 0; pei < cs.Enemies.Count; pei++)
+                            {
+                                Creature pbe = cs.Enemies[pei];
+                                if (pbe == null || !pbe.IsAlive || pbe.CurrentHp <= 0) continue;
+                                pBossCur += pbe.CurrentHp;
+                                pBossMax += Math.Max(1, pbe.MaxHp);
+                            }
+                        }
+                        double pBossRatio = pBossMax > 0.0 ? (pBossCur / pBossMax) : 1.0;
+                        potionTempoTerm += PotionRoomPolicy5_190.ComputeBossPotionTerminalBonusPure(
+                            cs.Players.Count,
+                            false,
+                            isPotBoss,
+                            potActIdx,
+                            cs.RoundNumber,
+                            node.Sim.SimPotionsUsedCount,
+                            pTeamAvgHp,
+                            pBossRatio,
+                            netHpLoss,
+                            effectiveHp,
+                            lethalIncomingPenalty);
+                    }
+                }
             }
             double totalScoreWeight = LearnedValueStore.UseSearchTreeDominantCombat ? 0.15 : 0.25;
             bool isSuicidalGambit = false;
@@ -5398,7 +5477,8 @@ namespace AiTeammate
             try
             {
                 relicTurnEndTerm = RelicSemanticRegistry.ScoreTerminalRelicAdjustment(
-                    actor, cs, node.Energy, relicCardsPlayed, relicAttacksPlayed, relicSkillsPlayed, totalBlk, relicHandAtEnd);
+                    actor, cs, node.Energy, relicCardsPlayed, relicAttacksPlayed, relicSkillsPlayed, totalBlk, relicHandAtEnd,
+                    simCardsDelta, simAttacksDelta, simSkillsDelta);
             }
             catch { }
 
@@ -5555,17 +5635,11 @@ namespace AiTeammate
                     metaScalingTerminalAdjust178 += MetaScalingCardPolicy.ScoreUnplayedMetaCards(
                         remainingHand178, node.Energy, 1, true);
                 }
-                if (cs != null && cs.Players != null)
+                if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
                 {
-                    for (int pi178 = 0; pi178 < cs.Players.Count; pi178++)
-                    {
-                        var mate178 = cs.Players[pi178];
-                        if (mate178 == null || mate178 == actor) continue;
-                        TeammateYieldInfo yi178 = MetaScalingCardPolicy.EvaluateTeammateFatalYield(
-                            cs, actor, mate178, node.Sim);
-                        metaScalingTerminalAdjust178 += yi178.ScoreAdjust;
-                        break;
-                    }
+                    TeammateYieldInfo yi178 = MetaScalingCardPolicy.EvaluateBestTeammateFatalYield(
+                        cs, actor, node.Sim);
+                    metaScalingTerminalAdjust178 += yi178.ScoreAdjust;
                 }
             }
             catch { }
@@ -5634,9 +5708,77 @@ namespace AiTeammate
                 hasOverblockExemption5276,
                 boardCleared,
                 pureOverblockSteps5276);
+            double coopBlackboardAdj5320 = CoopIntentBlackboard5_320.EvaluateTerminalAdjustment(
+                cs, actor, node.Sim, baseBlk, totalBlk, remainingIncoming, netHpLoss, effectiveHp, boardCleared, hasOverblockExemption5276);
+            double crossTurnTtkAdj5325 = 0.0;
+            bool crossTurnIsBossOrElite5325 = false;
+            double enrage4PPenalty = 0.0;
+            if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+            {
+                var ctSnap5325 = rcTerm != null ? rcTerm.CrossTurnSnap : null;
+                crossTurnIsBossOrElite5325 = (ctSnap5325 != null && ctSnap5325.IsBossOrElite);
+                crossTurnTtkAdj5325 = CrossTurnBossPredictor5_325.EvaluateLiveTerminalAdjustment(
+                    cs, actor, node.Sim, ctSnap5325,
+                    baseBlk, totalBlk, remainingIncoming, netHpLoss, effectiveHp, lethalIncomingPenalty, boardCleared);
+
+                if (!boardCleared && node.Sim != null && node.Sim.SimEnrageSkillsPlayedThisTurn > 0 && cs.Enemies != null)
+                {
+                    int aliveEnrageAmt = 0;
+                    int enrageAttackingHits = 0;
+                    for (int eiEnr = 0; eiEnr < cs.Enemies.Count; eiEnr++)
+                    {
+                        Creature enEnr = cs.Enemies[eiEnr];
+                        if (enEnr == null || !enEnr.IsAlive || enEnr.CurrentHp <= 0) continue;
+                        int extraEnr = (node.Sim.HasSimExtraDamage && node.Sim.SimExtraDamage.ContainsKey(enEnr))
+                            ? node.Sim.SimExtraDamage[enEnr] : 0;
+                        if (enEnr.CurrentHp + Math.Max(0, enEnr.Block) - extraEnr <= 0) continue;
+                        int ea = Act2EliteTactics5_204.GetEnemyEnrageAmount(enEnr);
+                        if (ea > 0)
+                        {
+                            aliveEnrageAmt += ea;
+                            if (enEnr.Monster != null && enEnr.Monster.NextMove != null && enEnr.Monster.NextMove.Intents != null)
+                            {
+                                for (int ii = 0; ii < enEnr.Monster.NextMove.Intents.Count; ii++)
+                                {
+                                    MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent ai =
+                                        enEnr.Monster.NextMove.Intents[ii] as MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent;
+                                    if (ai != null)
+                                    {
+                                        enrageAttackingHits += Math.Max(1, ai.Repeats);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    int livingPlayersEnr = 0;
+                    for (int piEnr = 0; piEnr < cs.Players.Count; piEnr++)
+                    {
+                        Player pEnr = cs.Players[piEnr];
+                        if (pEnr != null && pEnr.Creature != null && pEnr.Creature.IsAlive && pEnr.Creature.CurrentHp > 0)
+                        {
+                            livingPlayersEnr++;
+                        }
+                    }
+                    bool savesLethalEnr = (totalBlk > baseBlk && remainingIncoming >= effectiveHp && netHpLoss < effectiveHp);
+                    enrage4PPenalty = CrossTurnBossPredictor5_325.ComputeEnrage4PTerminalPenaltyPure(
+                        cs.Players.Count,
+                        false,
+                        node.Sim.SimEnrageSkillsPlayedThisTurn,
+                        aliveEnrageAmt,
+                        livingPlayersEnr,
+                        enrageAttackingHits,
+                        crossTurnIsBossOrElite5325,
+                        savesLethalEnr,
+                        aliveEnrageAmt <= 0);
+                }
+            }
+            node.LastEvalCrossTurnAdj = crossTurnTtkAdj5325;
+            node.LastEvalNetHpLoss = netHpLoss;
+            node.LastEvalIsBossOrElite = crossTurnIsBossOrElite5325;
             double finalScore5193 = simDamage * simDamageWeight
                 - hiveDazedPenalty5254
                 - pureOverblockPenalty5276
+                - enrage4PPenalty
                 + (TurnCoordinator.HoldKillEnabled ? 0.0 : (killCount * 85.0))
                 - holdKillPenalty5216
                 + stunCount * 55.0
@@ -5676,7 +5818,9 @@ namespace AiTeammate
                 + act2BossAdj5200
                 + act2EliteAdj5204
                 + coopSynergyAdj5205
+                + coopBlackboardAdj5320
                 + scalingHorizonAdj5205
+                + crossTurnTtkAdj5325
                 + shivTermBonus
                 - collateralTerm
                 + investTerm
@@ -6517,6 +6661,15 @@ namespace AiTeammate
                     h = Fnv1aMixInt(h, sim.SimLostLuteProccd ? 1 : 0);
                     h = Fnv1aMixInt(h, sim.SimJoyInHand);
                     h = Fnv1aMixInt(h, sim.SimSorrowInHand);
+                    var rcHash5325 = LearnedValueStore.GetActiveBeamRootCache(cs);
+                    if (rcHash5325 != null && rcHash5325.CrossTurnSnap != null && rcHash5325.CrossTurnSnap.IsActive)
+                    {
+                        int ttkCrossCount5325;
+                        int crossMitMask5325;
+                        CrossTurnBossPredictor5_325.ComputeBeamHashBuckets(rcHash5325.CrossTurnSnap, sim, out ttkCrossCount5325, out crossMitMask5325);
+                        h = Fnv1aMixInt(h, ttkCrossCount5325);
+                        h = Fnv1aMixInt(h, crossMitMask5325);
+                    }
                 }
 
                 // Order-independent commutative hash of remaining hand cards (sum + xor)
@@ -7729,8 +7882,9 @@ namespace AiTeammate
                 string powersSig = BuildActorPowersSignature(p2);
                 int execSteps = 0;
                 ExecutedStepsThisTurnByPlayer.TryGetValue(actorTag, out execSteps);
+                string bbSig5320 = CoopIntentBlackboard5_320.GetTeammateIntentVersionSignature(cs, p2.NetId);
                 string exactSig = curEnergy + "|" + curStars + "|" + string.Join(";", handCardKeys) + "|" + enemiesSig + "|" + powersSig
-                    + "|S:" + execSteps + BuildLiveExtraStateSignature(p2);
+                    + "|S:" + execSteps + "|BB:" + bbSig5320 + BuildLiveExtraStateSignature(p2);
 
                 CachedTurnPlan cached;
                 if (TestPlayableOverride == null && _cachedPlansByActor.TryGetValue(actorTag, out cached)
@@ -7823,6 +7977,17 @@ namespace AiTeammate
                         LearnedValueStore.CountPlayedShivsFromHistory(p2, out shivThisTurn, out shivThisCombat);
                         rootSim.SimShivsPlayedThisTurn = shivThisTurn;
                         rootSim.SimShivsPlayedThisCombat = shivThisCombat;
+                        if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+                        {
+                            int rootCardsTurn, rootAttacksTurn, rootSkillsTurn;
+                            LearnedValueStore.CountPlayedCardsByTypeFromHistory(cs, p2, out rootCardsTurn, out rootAttacksTurn, out rootSkillsTurn);
+                            rootSim.SimCardsPlayedThisTurn = rootCardsTurn;
+                            rootSim.SimRootCardsPlayedThisTurn = rootCardsTurn;
+                            rootSim.SimAttacksPlayedThisTurn = rootAttacksTurn;
+                            rootSim.SimRootAttacksPlayedThisTurn = rootAttacksTurn;
+                            rootSim.SimSkillsPlayedThisTurn = rootSkillsTurn;
+                            rootSim.SimRootSkillsPlayedThisTurn = rootSkillsTurn;
+                        }
                         rootSim.SimBurstRemaining = LearnedValueStore.GetPowerAmount(p2.Creature, "BURST");
                         rootSim.SimBurstActive = rootSim.SimBurstRemaining > 0;
                         rootSim.SimSeekingEdge = LearnedValueStore.HasPowerExact(p2.Creature, "SEEKING_EDGE_POWER", "SeekingEdgePower");
@@ -8407,6 +8572,24 @@ namespace AiTeammate
                 {
                     bestComplete.Steps[i].Action.Ord = i;
                     result.Add(bestComplete.Steps[i]);
+                }
+
+                if (!isReadOnlyPreview && !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2)
+                {
+                    if (bestComplete != null && Math.Abs(bestComplete.LastEvalCrossTurnAdj) > 1e-6)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][CrossTurn] turn={0} actor={1} crossTurnAdj={2:F2} netHpLoss={3:F1} isBossOrElite={4}",
+                            cs.RoundNumber,
+                            actorTag,
+                            bestComplete.LastEvalCrossTurnAdj,
+                            bestComplete.LastEvalNetHpLoss,
+                            bestComplete.LastEvalIsBossOrElite ? 1 : 0));
+                    }
+                    CoopIntentBlackboard5_320.PublishPlanIntent(
+                        cs, p2,
+                        bestComplete != null ? bestComplete.Sim : null,
+                        bestComplete != null ? bestComplete.Steps : null);
                 }
 
                 PerfDiagTracker.RecordBeamSearch(sw.Elapsed.TotalMilliseconds, nodesEvaluated);

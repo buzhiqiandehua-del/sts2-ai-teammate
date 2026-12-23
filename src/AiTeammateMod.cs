@@ -1848,7 +1848,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.4.1 — 2026-12-21 CoopVision 2.0.0 Byte-254 Filter, RitsuLib v0.6.24+ NetChecksums Compat, Mobile Touch Drag & Init Hardening");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.5.0 — 2026-12-22 Cross-Turn Boss Predictor & Tiered Redline, Coop Intent Blackboard, Manual Bot Potion UI & Undo-EndTurn, Mobile Phase 1 Slimming");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -3057,6 +3057,32 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             }
 
+            // v1.5.0 P0: Guard CardPileCmd.CreateCardNodeAndUpdateVisuals against null/disposed NCombatRoom/Ui/CreatureNode/IntentContainer
+            try
+            {
+                MethodInfo createCardNodeMethod = AccessTools.Method(
+                    typeof(CardPileCmd),
+                    "CreateCardNodeAndUpdateVisuals",
+                    new Type[] { typeof(CardModel), typeof(PileType?), typeof(PileType), typeof(bool) }
+                );
+                if (createCardNodeMethod != null)
+                {
+                    harmony.Patch(
+                        createCardNodeMethod,
+                        new HarmonyMethod(typeof(CoordinatorPatches), "CreateCardNodeAndUpdateVisualsPrefix"),
+                        null);
+                    BattleTraceRecorder.SafePrint("[AiTeammate][Coord] Hooked CardPileCmd.CreateCardNodeAndUpdateVisuals (Headless/Teardown NRE Guard).");
+                }
+                else
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate] INIT-FAIL: CardPileCmd.CreateCardNodeAndUpdateVisuals not found");
+                }
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate] INIT-FAIL: CardPileCmd.CreateCardNodeAndUpdateVisuals: " + ex.Message);
+            }
+
 
 
             HookedTurnCoordinator = true;
@@ -4080,7 +4106,13 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         TransformFindOnTableMethod = AccessTools.Method(typeof(NCard), "FindOnTable", new Type[] { typeof(CardModel), typeof(PileType?) });
                     }
                     bool nodeMissing;
-                    if (TransformFindOnTableMethod == null)
+                    if (card.Pile != null && card.Pile.Type == PileType.Deck)
+                    {
+                        // Deck transforms (e.g. DARV + PANDORAS_BOX) have no hand node; CardCmd.Transform
+                        // safely skips VFX and awaits Task.WhenAll on the remote branch.
+                        nodeMissing = true;
+                    }
+                    else if (TransformFindOnTableMethod == null)
                     {
                         nodeMissing = true;
                     }
@@ -4378,10 +4410,112 @@ private static void PatchFlowCoordinator(Harmony harmony)
             return __exception;
         }
 
+        private static long _lastCardVisualGuardLogTicks = 0;
+        private static long _lastTweenFinalizerLogTicks = 0;
+        private static long _lastTweenPrefixErrTicks = 0;
+
+        private static bool IsCardPileVisualGuardExempt()
+        {
+            return ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent();
+        }
+
+        private static bool IsCardPileManagedContext()
+        {
+            return HeadlessClimbRuntime.IsHeadlessActive
+                || TurnCoordinator.IsFixedP1CombatControlActive()
+                || LocalDuoHost.IsActive;
+        }
+
+        public static bool CanCreateCardVisualNode(
+            bool isExempt,
+            bool isManagedContext,
+            bool roomValidAndInTree,
+            bool uiValid,
+            bool owningPlayerIsLocal,
+            bool hasOwnerCreature,
+            bool creatureNodeValid,
+            bool intentContainerValid)
+        {
+            if (isExempt || !isManagedContext) return true;
+            if (!roomValidAndInTree || !uiValid) return false;
+            if (!owningPlayerIsLocal && (!hasOwnerCreature || !creatureNodeValid || !intentContainerValid))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        public static bool ShouldSwallowCardPileTweenException(bool isExempt, bool isManagedContext, Exception ex)
+        {
+            if (isExempt || !isManagedContext || ex == null) return false;
+            return (ex is NullReferenceException) || (ex is ObjectDisposedException);
+        }
+
+        public static bool CreateCardNodeAndUpdateVisualsPrefix(
+            CardModel card,
+            PileType? oldPileType,
+            PileType targetPileType,
+            bool owningPlayerIsLocal,
+            ref MegaCrit.Sts2.Core.Nodes.Cards.NCard __result)
+        {
+            bool isExempt = IsCardPileVisualGuardExempt();
+            if (isExempt) return true;
+            bool isManaged = IsCardPileManagedContext();
+            if (!isManaged) return true;
+
+            try
+            {
+                NCombatRoom room = NCombatRoom.Instance;
+                bool roomValidAndInTree = room != null && GodotObject.IsInstanceValid(room) && room.IsInsideTree();
+                bool uiValid = roomValidAndInTree && room.Ui != null && GodotObject.IsInstanceValid(room.Ui);
+                bool hasOwnerCreature = card != null && card.Owner != null && card.Owner.Creature != null;
+                bool creatureNodeValid = false;
+                bool intentContainerValid = false;
+                if (!owningPlayerIsLocal && roomValidAndInTree && hasOwnerCreature)
+                {
+                    NCreature cn = room.GetCreatureNode(card.Owner.Creature);
+                    creatureNodeValid = cn != null && GodotObject.IsInstanceValid(cn);
+                    intentContainerValid = creatureNodeValid && cn.IntentContainer != null && GodotObject.IsInstanceValid(cn.IntentContainer);
+                }
+
+                if (!CanCreateCardVisualNode(
+                    isExempt, isManaged, roomValidAndInTree, uiValid,
+                    owningPlayerIsLocal, hasOwnerCreature, creatureNodeValid, intentContainerValid))
+                {
+                    __result = null;
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    if (nowTicks - _lastCardVisualGuardLogTicks >= TimeSpan.TicksPerSecond * 2)
+                    {
+                        _lastCardVisualGuardLogTicks = nowTicks;
+                        BattleTraceRecorder.SafePrintErr(string.Format(
+                            "[AiTeammate][Coord] skipped CardPileCmd.CreateCardNodeAndUpdateVisuals: roomInTree={0} uiValid={1} isLocal={2} hasCreature={3} creatureNodeValid={4} intentValid={5} card={6}",
+                            roomValidAndInTree, uiValid, owningPlayerIsLocal, hasOwnerCreature, creatureNodeValid, intentContainerValid,
+                            (card != null && card.Id != null) ? card.Id.ToString() : "null"));
+                    }
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (nowTicks - _lastCardVisualGuardLogTicks >= TimeSpan.TicksPerSecond * 2)
+                {
+                    _lastCardVisualGuardLogTicks = nowTicks;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] CreateCardNodeAndUpdateVisualsPrefix error: " + ex.Message);
+                }
+                if (ShouldSwallowCardPileTweenException(isExempt, isManaged, ex))
+                {
+                    __result = null;
+                    return false;
+                }
+            }
+            return true;
+        }
+
         public static void GetTweenForCardsChangingPilesPrefix(object results, out ulong? __state)
         {
             __state = null;
-            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+            if (IsCardPileVisualGuardExempt()) return;  // #5.184 P0 zero-intrusion
             try
             {
                 if (!TurnCoordinator.IsInCombat()) return;
@@ -4403,10 +4537,18 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (nowTicks - _lastTweenPrefixErrTicks >= TimeSpan.TicksPerSecond * 2)
+                {
+                    _lastTweenPrefixErrTicks = nowTicks;
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] GetTweenForCardsChangingPilesPrefix error: " + ex.Message);
+                }
+            }
         }
 
-        public static void GetTweenForCardsChangingPilesFinalizer(object results, ulong? __state)
+        public static Exception GetTweenForCardsChangingPilesFinalizer(object results, ulong? __state, Exception __exception)
         {
             try
             {
@@ -4415,7 +4557,27 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = __state.Value; }
                 }
             }
-            catch { }
+            catch (Exception restoreEx)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] GetTweenForCardsChangingPilesFinalizer restore error: " + restoreEx.Message);
+            }
+
+            if (__exception != null)
+            {
+                bool isExempt = IsCardPileVisualGuardExempt();
+                bool isManaged = IsCardPileManagedContext();
+                if (ShouldSwallowCardPileTweenException(isExempt, isManaged, __exception))
+                {
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    if (nowTicks - _lastTweenFinalizerLogTicks >= TimeSpan.TicksPerSecond * 2)
+                    {
+                        _lastTweenFinalizerLogTicks = nowTicks;
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] GetTweenForCardsChangingPilesFinalizer swallowed " + __exception.GetType().Name + ": " + __exception.Message);
+                    }
+                    return null;
+                }
+            }
+            return __exception;
         }
 
 

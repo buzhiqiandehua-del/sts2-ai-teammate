@@ -464,12 +464,11 @@ namespace AiTeammate
             for (int i = 0; i < SpecificRelicIds.Count; i++)
             {
                 string rid = SpecificRelicIds[i];
-                double val = c.RelicId != null && string.Equals(c.RelicId, rid, StringComparison.OrdinalIgnoreCase)
-                    ? c.RelicScore
-                    : 0.0;
+                bool matchesCtx = c.RelicId != null && string.Equals(c.RelicId, rid, StringComparison.OrdinalIgnoreCase);
+                double val = matchesCtx ? c.RelicScore : 0.0;
                 RelicProfile prof = RelicSemanticRegistry.Get(rid);
-                if (prof != null && val == 0.0) val = prof.BaseMacroTier * 6.0;
-                if (val == 0.0) val = 20.0;
+                if (prof != null && val == 0.0 && !(matchesCtx && c.RelicHarmful)) val = prof.BaseMacroTier * 6.0;
+                if (val == 0.0 && !(matchesCtx && c.RelicHarmful)) val = 20.0;
                 val -= HarmfulRelicPenalty(rid);
                 score += val;
             }

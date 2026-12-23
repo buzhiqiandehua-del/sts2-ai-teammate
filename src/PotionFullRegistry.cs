@@ -352,11 +352,13 @@ namespace AiTeammate
     {
         public bool IsAttack;
         public bool IsPower;
+        public bool IsBlock;
         public bool IsPlayable = true;
         public bool MultiHit;
         public bool Finisher;
         public int Cost;
         public int Damage;
+        public int Block;
         public int StarCost;
     }
 
@@ -381,6 +383,12 @@ namespace AiTeammate
         public bool IsMerchantRoom;
         public bool AllyLowHp;
         public bool EndOfTurn;
+        public bool AllowFruitJuiceInCombat;
+        public bool IsMpCoopActive;
+        public int PartySize = 1;
+        public double TeamIncoming;
+        public int TeamIncomingHits;
+        public bool IsBossRoom;
         public int Turn = 1;
         public int ProjectedHpLoss;
         public readonly List<PotionHandCard> Hand = new List<PotionHandCard>();
@@ -448,6 +456,19 @@ namespace AiTeammate
             return false;
         }
 
+        private static bool HasPlayableBlockCard(PotionContext c, out int playableBlockCount)
+        {
+            playableBlockCount = 0;
+            for (int i = 0; i < c.Hand.Count; i++)
+            {
+                PotionHandCard h = c.Hand[i];
+                if (h == null || !h.IsBlock || !h.IsPlayable) continue;
+                if (h.Cost > c.Energy || h.StarCost > c.Stars) continue;
+                playableBlockCount++;
+            }
+            return playableBlockCount > 0;
+        }
+
         private static bool BrickedHand(PotionContext c)
         {
             int playable = 0;
@@ -498,10 +519,16 @@ namespace AiTeammate
 
             bool conserve = !c.IsBossOrElite && c.ProjectedHpLoss <= 5;
             bool earlyBossTurn = c.IsBossOrElite && c.Turn <= 2;
+            bool coopTeamGate = c.IsMpCoopActive && c.PartySize >= 2;
 
             // Never drink the revive / permanent-slot potions in ordinary combat.
             if (id == "FAIRY_IN_A_BOTTLE") return PotionDecision.Deny(-1000.0, "FAIRY: never spend");
-            if (id == "FRUIT_JUICE") return PotionDecision.Deny(-1000.0, "FRUIT_JUICE: drink between rooms to free the slot");
+            if (id == "FRUIT_JUICE")
+            {
+                if (c.AllowFruitJuiceInCombat && c.ProjectedHpLoss < c.Hp)
+                    return PotionDecision.Accept(c.IsBossRoom || c.IsBossOrElite ? 120.0 : 95.0, "FRUIT_JUICE: +5 MaxHP in safe 2P+ combat");
+                return PotionDecision.Deny(-1000.0, "FRUIT_JUICE: drink between rooms to free the slot");
+            }
             if (id == "GHOST_IN_A_JAR" && !conserve) score += c.Incoming >= c.ActorBlock + c.Hp ? 140.0 : 60.0;
             if (id == "AMBERGRIS")
             {
@@ -576,17 +603,62 @@ namespace AiTeammate
             }
             if (id == "SHACKLING_POTION")
             {
-                if (c.Incoming <= 0.0 || c.IncomingHits <= 0)
-                    return PotionDecision.Deny(-1000.0, "SHACKLING: no enemy attack incoming this turn");
-                if (c.IncomingHits >= 3) score += 135.0;
-                else if (c.IncomingHits <= 1 && conserve) return PotionDecision.Deny(-1000.0, "SHACKLING: save against multi-hit Elite/Boss");
-                else score += 40.0;
+                if (!coopTeamGate)
+                {
+                    if (c.Incoming <= 0.0 || c.IncomingHits <= 0)
+                        return PotionDecision.Deny(-1000.0, "SHACKLING: no enemy attack incoming this turn");
+                    if (c.IncomingHits >= 3) score += 135.0;
+                    else if (c.IncomingHits <= 1 && conserve) return PotionDecision.Deny(-1000.0, "SHACKLING: save against multi-hit Elite/Boss");
+                    else score += 40.0;
+                }
+                else
+                {
+                    double effIncoming = Math.Max(c.Incoming, c.TeamIncoming);
+                    int effHits = Math.Max(c.IncomingHits, c.TeamIncomingHits);
+                    if (effIncoming <= 0.0 || effHits <= 0)
+                        return PotionDecision.Deny(-1000.0, "SHACKLING: no enemy attack incoming on team this turn");
+                    if (effHits >= 3) score += 135.0;
+                    else if (effHits <= 1 && conserve && effIncoming < 20.0)
+                        return PotionDecision.Deny(-1000.0, "SHACKLING: save against multi-hit Elite/Boss");
+                    else score += 40.0 + Math.Min(65.0, effIncoming * 0.9);
+                }
             }
-            if (id == "BEETLE_JUICE" || id == "WEAK_POTION" || id == "GHOST_IN_A_JAR"
-                || id == "BLOCK_POTION" || id == "SHIP_IN_A_BOTTLE" || id == "SPEED_POTION" || id == "POTION_OF_BINDING")
+            if (id == "BEETLE_JUICE" || id == "WEAK_POTION" || id == "POTION_OF_BINDING")
+            {
+                if (!coopTeamGate)
+                {
+                    if (c.Incoming <= 0.0)
+                        return PotionDecision.Deny(-1000.0, id + ": enemy not attacking this turn");
+                }
+                else
+                {
+                    double effIncoming = Math.Max(c.Incoming, c.TeamIncoming);
+                    if (effIncoming <= 0.0)
+                        return PotionDecision.Deny(-1000.0, id + ": no enemy attacking team this turn");
+                    if (c.Incoming <= 0.0 && c.TeamIncoming > 0.0)
+                        score += Math.Min(60.0, c.TeamIncoming * 0.8);
+                }
+            }
+            if (id == "GHOST_IN_A_JAR" || id == "BLOCK_POTION" || id == "SHIP_IN_A_BOTTLE")
             {
                 if (c.Incoming <= 0.0)
                     return PotionDecision.Deny(-1000.0, id + ": enemy not attacking this turn");
+            }
+            bool speedBossBoosted = false;
+            if (id == "SPEED_POTION")
+            {
+                if (c.Incoming <= 0.0)
+                    return PotionDecision.Deny(-1000.0, id + ": enemy not attacking this turn");
+                if (coopTeamGate && (c.IsBossRoom || c.IsBossOrElite))
+                {
+                    int playableBlockCount;
+                    bool hasBlk = HasPlayableBlockCard(c, out playableBlockCount);
+                    if (hasBlk || c.ProjectedHpLoss >= c.Hp || c.ProjectedHpLoss >= 12)
+                    {
+                        score += 45.0 + Math.Min(45.0, playableBlockCount * 20.0);
+                        speedBossBoosted = true;
+                    }
+                }
             }
             if (id == "POTION_OF_DOOM")
             {
@@ -619,7 +691,7 @@ namespace AiTeammate
                 else if (c.IsBossOrElite && c.EnemyHp >= 45) score += 35.0;
                 else if (conserve) score -= 65.0;
             }
-            if (e.SaveForBossOrElite && conserve && score < 90.0) score -= 25.0;
+            if (e.SaveForBossOrElite && conserve && score < 90.0 && !speedBossBoosted) score -= 25.0;
 
             // Direct damage / block still get the simple positional bonus.
             if (e.Category == PotionCategory.InstantDamage && c.EnemyHp + c.EnemyBlock <= 20) score += 30.0;
