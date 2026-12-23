@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-v1.5.1 PR-1 verification suite: AlphaDefectSessionManager SessionLease ref-counting
-and lock-free deferred Dispose (Phase 2.1: P2-01..P2-05, P2-10).
+v1.5.1 PR-1 + PR-2 verification suite: AlphaDefectSessionManager SessionLease ref-counting,
+lock-free deferred Dispose, and AlphaDefectMacroEngine async offload / generation guard /
+in-flight dedup / treasure relic conflict resolution (Phase 2: P2-01..P2-10).
 
-Subsequent PR-2 will append P2-06..P2-09.
-Runs completely offline using SetTestSessionHooks (no game launch, no ONNX weight loads).
+Runs completely offline using SetTestSessionHooks and pure helpers (no game launch, no ONNX weight loads).
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+using AiTeammate;
 using AiTeammate.AlphaDefect;
 
 class MockSession
@@ -551,6 +552,177 @@ class TestV151Phase2AsyncRunner
         }
     }
 
+    static void TestP2_06_AsyncOffloadDisabledInHeadless()
+    {
+        Check(!AlphaDefectMacroEngine.EvaluateShouldOffloadOnnxAsync(true, false, true, false),
+            "P2-06: headless=true disables async offload even on mobile smooth tier");
+        Check(!AlphaDefectMacroEngine.EvaluateShouldOffloadOnnxAsync(false, true, true, false),
+            "P2-06: dualAiTestEnv=true disables async offload");
+        Check(!AlphaDefectMacroEngine.EvaluateShouldOffloadOnnxAsync(false, false, false, false),
+            "P2-06: mobile=false (desktop) disables async offload");
+        Check(!AlphaDefectMacroEngine.EvaluateShouldOffloadOnnxAsync(false, false, true, true),
+            "P2-06: mobile=true with highPerf=true disables async offload");
+        Check(AlphaDefectMacroEngine.EvaluateShouldOffloadOnnxAsync(false, false, true, false),
+            "P2-06: mobile=true & highPerf=false & !headless & !dualAi enables async offload");
+
+        int mismatchCount = 0;
+        for (int mask = 0; mask < 16; mask++)
+        {
+            bool h = (mask & 1) != 0;
+            bool d = (mask & 2) != 0;
+            bool m = (mask & 4) != 0;
+            bool hp = (mask & 8) != 0;
+            bool actual = AlphaDefectMacroEngine.EvaluateShouldOffloadOnnxAsync(h, d, m, hp);
+            bool expected = !h && !d && m && !hp;
+            if (actual != expected) mismatchCount++;
+        }
+        Check(mismatchCount == 0,
+            "P2-06: exhaustive 16-state truth table matches (!headless && !dualAi && mobile && !highPerf)");
+    }
+
+    static void TestP2_07_StaleRunGenRoomGenDropsAsyncResult()
+    {
+        ulong testNetId = 99000207UL;
+        int curRunGen = 10;
+        int curRoomGen = 20;
+
+        MacroDecisionResult freshRes = new MacroDecisionResult();
+        freshRes.Success = true;
+        freshRes.ChosenIndex = 1;
+        freshRes.ChosenLogit = 2.25;
+        freshRes.StateValue = 0.65;
+        freshRes.ChosenLabel = "FRESH_CARD";
+
+        MacroDecisionResult committed = AlphaDefectMacroEngine.CommitAsyncDecisionIfFresh(
+            testNetId,
+            freshRes,
+            10,
+            20,
+            delegate(int g) { return g == curRunGen; },
+            delegate(int g) { return g == curRoomGen; });
+        MacroDecisionResult attrAfterFresh = AlphaDefectMacroEngine.GetLastAttributionByNetId(testNetId);
+        Check(committed != null && committed.Success && committed.ChosenLabel == "FRESH_CARD",
+            "P2-07: fresh RunGen/RoomGen commits async result");
+        Check(object.ReferenceEquals(attrAfterFresh, freshRes),
+            "P2-07: fresh commit updates _lastAttrByPlayer");
+
+        // Case A: RunGen incremented while async eval was in flight
+        curRunGen = 11;
+        MacroDecisionResult staleRunRes = new MacroDecisionResult();
+        staleRunRes.Success = true;
+        staleRunRes.ChosenIndex = 2;
+        staleRunRes.ChosenLogit = 9.99;
+        staleRunRes.ChosenLabel = "STALE_RUN";
+        MacroDecisionResult droppedRun = AlphaDefectMacroEngine.CommitAsyncDecisionIfFresh(
+            testNetId,
+            staleRunRes,
+            10,
+            20,
+            delegate(int g) { return g == curRunGen; },
+            delegate(int g) { return g == curRoomGen; });
+        MacroDecisionResult attrAfterStaleRun = AlphaDefectMacroEngine.GetLastAttributionByNetId(testNetId);
+        Check(droppedRun != null && !droppedRun.Success && droppedRun.FallbackReason == "stale-generation",
+            "P2-07: incremented RunGen drops result with stale-generation");
+        Check(object.ReferenceEquals(attrAfterStaleRun, freshRes),
+            "P2-07: stale RunGen does not overwrite _lastAttrByPlayer");
+
+        // Case B: RoomGen incremented while async eval was in flight
+        curRunGen = 10;
+        curRoomGen = 21;
+        MacroDecisionResult staleRoomRes = new MacroDecisionResult();
+        staleRoomRes.Success = true;
+        staleRoomRes.ChosenIndex = 0;
+        staleRoomRes.ChosenLogit = 8.88;
+        staleRoomRes.ChosenLabel = "STALE_ROOM";
+        MacroDecisionResult droppedRoom = AlphaDefectMacroEngine.CommitAsyncDecisionIfFresh(
+            testNetId,
+            staleRoomRes,
+            10,
+            20,
+            delegate(int g) { return g == curRunGen; },
+            delegate(int g) { return g == curRoomGen; });
+        MacroDecisionResult attrAfterStaleRoom = AlphaDefectMacroEngine.GetLastAttributionByNetId(testNetId);
+        Check(droppedRoom != null && !droppedRoom.Success && droppedRoom.FallbackReason == "stale-generation",
+            "P2-07: incremented RoomGen drops result with stale-generation");
+        Check(object.ReferenceEquals(attrAfterStaleRoom, freshRes),
+            "P2-07: stale RoomGen does not overwrite _lastAttrByPlayer");
+    }
+
+    static void TestP2_08_CardRewardSyncInFlightDedup()
+    {
+        InFlightDedupGate<string> gate = new InFlightDedupGate<string>();
+        int seqEntered = 0;
+        for (int i = 0; i < 5; i++)
+        {
+            if (gate.TryEnter("card-reward-key-1")) seqEntered++;
+        }
+        Check(seqEntered == 1 && gate.Count == 1,
+            "P2-08: 5 sequential TryEnter calls allow exactly 1 entry (entered=" + seqEntered + ", count=" + gate.Count + ")");
+        Check(gate.Exit("card-reward-key-1") && gate.Count == 0,
+            "P2-08: Exit releases key cleanly");
+        Check(gate.TryEnter("card-reward-key-1"),
+            "P2-08: key can re-enter after Exit");
+        gate.Exit("card-reward-key-1");
+
+        // Concurrent 5-thread verification
+        const int numThreads = 5;
+        int concEntered = 0;
+        ManualResetEventSlim startGate = new ManualResetEventSlim(false);
+        Thread[] threads = new Thread[numThreads];
+        for (int t = 0; t < numThreads; t++)
+        {
+            threads[t] = new Thread(delegate()
+            {
+                startGate.Wait();
+                if (gate.TryEnter("card-reward-concurrent"))
+                {
+                    Interlocked.Increment(ref concEntered);
+                }
+            });
+            threads[t].IsBackground = true;
+            threads[t].Start();
+        }
+        startGate.Set();
+        bool allJoined = true;
+        for (int t = 0; t < numThreads; t++)
+        {
+            if (!threads[t].Join(5000)) allJoined = false;
+        }
+        Check(allJoined && concEntered == 1 && gate.Count == 1,
+            "P2-08: 5 concurrent threads allow exactly 1 entry (entered=" + concEntered + ", count=" + gate.Count + ")");
+        gate.Exit("card-reward-concurrent");
+        Check(gate.TryEnter("card-reward-concurrent"),
+            "P2-08: concurrent key can re-enter after Exit");
+        gate.Clear();
+        Check(gate.Count == 0, "P2-08: Clear empties gate");
+    }
+
+    static void TestP2_09_TreasureRelicTakenIndexConflictAfterAsync()
+    {
+        float[] allLogits = new float[] { 0.2f, 2.5f, 1.8f, -0.5f };
+        HashSet<int> taken = new HashSet<int>();
+
+        int initialPick = AlphaDefectMacroEngine.SelectBestAvailableRelicIndex(allLogits, 4, taken);
+        Check(initialPick == 1,
+            "P2-09: picks top-1 index 1 when none taken (got " + initialPick + ")");
+
+        taken.Add(1);
+        int conflictPick = AlphaDefectMacroEngine.SelectBestAvailableRelicIndex(allLogits, 4, taken);
+        Check(conflictPick == 2,
+            "P2-09: switches to runner-up index 2 when top-1 index 1 is taken (got " + conflictPick + ")");
+
+        taken.Add(0);
+        taken.Add(2);
+        taken.Add(3);
+        int exhaustedPick = AlphaDefectMacroEngine.SelectBestAvailableRelicIndex(allLogits, 4, taken);
+        Check(exhaustedPick == -1,
+            "P2-09: returns -1 when all relic indices are taken (got " + exhaustedPick + ")");
+
+        Check(AlphaDefectMacroEngine.SelectBestAvailableRelicIndex(null, 4, taken) == -1
+            && AlphaDefectMacroEngine.SelectBestAvailableRelicIndex(allLogits, 0, null) == -1,
+            "P2-09: returns -1 on null logits or non-positive relicCount");
+    }
+
     static int RunAllTests()
     {
         TestP2_01_LeasePreventsDisposeOnLruEviction();
@@ -558,6 +730,10 @@ class TestV151Phase2AsyncRunner
         TestP2_03_ClearCacheDefersActiveLease();
         TestP2_04_ConcurrentAcquireEvictReleaseStress();
         TestP2_05_DisposeRunsOutsideSyncLock();
+        TestP2_06_AsyncOffloadDisabledInHeadless();
+        TestP2_07_StaleRunGenRoomGenDropsAsyncResult();
+        TestP2_08_CardRewardSyncInFlightDedup();
+        TestP2_09_TreasureRelicTakenIndexConflictAfterAsync();
         TestP2_10_PendingDisposeCapFailOpenToNeural();
 
         Console.WriteLine("C# Summary: pass=" + _pass + " fail=" + _fail);

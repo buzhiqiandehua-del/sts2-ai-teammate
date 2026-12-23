@@ -6498,6 +6498,127 @@ namespace AiTeammate
 			EvaluateCardReward(p2, options, out chosenId, out chosenCard, out source, out chosenIndex, out coreError, out scoresStr);
 		}
 
+		public sealed class CardRewardEvalSnapshot
+		{
+			public string ChosenId;
+			public CardModel ChosenCard;
+			public string Source;
+			public int ChosenIndex;
+			public string Error;
+			public string Scores;
+		}
+
+		private static void ApplyAlphaDefectCardRewardResult(
+			Player p2,
+			IReadOnlyList<CardCreationResult> options,
+			MacroDecisionResult adCard,
+			out string chosenId,
+			out CardModel chosenCard,
+			out string source,
+			out int chosenIndex,
+			out string scoresStr)
+		{
+			List<string> scoreParts = new List<string>();
+			for (int i = 0; i < options.Count; i++)
+			{
+				if (options[i].Card != null)
+				{
+					double lg = (adCard.AllLogits != null && i < adCard.AllLogits.Length) ? adCard.AllLogits[i] : 0.0;
+					scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", options[i].Card.Id.Entry, lg));
+				}
+			}
+			if (adCard.AllLogits != null && adCard.AllLogits.Length > options.Count)
+			{
+				scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "SKIP:{0:F3}", adCard.AllLogits[options.Count]));
+			}
+			scoresStr = string.Join(",", scoreParts.ToArray());
+			source = "alphadefect_onnx";
+			if (adCard.IsSkip)
+			{
+				chosenCard = null;
+				chosenId = "SKIP";
+				chosenIndex = -1;
+				BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-skip owner=P{0} logit={1:F4} val={2:F4} oov={3}", p2.NetId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
+			}
+			else
+			{
+				chosenIndex = (adCard.ChosenIndex >= 0 && adCard.ChosenIndex < options.Count) ? adCard.ChosenIndex : 0;
+				chosenCard = options[chosenIndex].Card;
+				chosenId = chosenCard != null ? chosenCard.Id.ToString() : ("fallback-" + chosenIndex);
+				BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-pick owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, chosenId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
+			}
+		}
+
+		public static async Task<CardRewardEvalSnapshot> EvaluateCardRewardAsync(
+			Player p2,
+			IReadOnlyList<CardCreationResult> options,
+			int capturedRunGen,
+			int capturedRoomGen)
+		{
+			CardRewardEvalSnapshot snap = new CardRewardEvalSnapshot();
+			snap.ChosenId = "none";
+			snap.ChosenCard = null;
+			snap.Source = "fallback";
+			snap.ChosenIndex = 0;
+			snap.Error = null;
+			snap.Scores = "none";
+			if (options == null || options.Count == 0)
+			{
+				return snap;
+			}
+
+			if (AlphaDefectMacroEngine.ShouldOffloadOnnxAsync() && AlphaDefectMacroEngine.IsActiveForPlayer(p2))
+			{
+				List<string> fpList = new List<string>();
+				for (int i = 0; i < options.Count; i++)
+				{
+					if (options[i].Card != null)
+					{
+						fpList.Add(options[i].Card.Id.ToString());
+					}
+				}
+				string fingerprint = string.Join(",", fpList.ToArray());
+				if (AutopilotFuse.IsOpen("card-reward", fingerprint) || ActiveCardRewardCircuitOpen)
+				{
+					snap.Source = "circuit-open";
+					return snap;
+				}
+
+				RunState runState = GetRunState() as RunState;
+				try
+				{
+					MacroDecisionResult adCard = await AlphaDefectMacroEngine.EvaluateCardRewardOptionsAsync(
+						p2, runState, options, true, capturedRunGen, capturedRoomGen);
+					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+						|| !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+					{
+						snap.Source = "stale-generation";
+						snap.Error = "stale-generation";
+						return snap;
+					}
+					if (adCard != null && adCard.Success)
+					{
+						ApplyAlphaDefectCardRewardResult(
+							p2, options, adCard,
+							out snap.ChosenId, out snap.ChosenCard, out snap.Source, out snap.ChosenIndex, out snap.Scores);
+						return snap;
+					}
+					BattleTraceRecorder.SafePrint("[AiTeammate][AlphaDefect] card-reward async evaluate returned unsuccessful; falling back to sync heuristic");
+				}
+				catch (Exception exAdCardAsync)
+				{
+					string msg = "[AiTeammate][AlphaDefect] card-reward async evaluate fallback: " + exAdCardAsync.GetType().Name + ": " + exAdCardAsync.Message;
+					HeadlessClimbRuntime.Log(msg);
+					BattleTraceRecorder.SafePrintErr(msg);
+				}
+			}
+
+			EvaluateCardReward(
+				p2, options,
+				out snap.ChosenId, out snap.ChosenCard, out snap.Source, out snap.ChosenIndex, out snap.Error, out snap.Scores);
+			return snap;
+		}
+
 		public static void EvaluateCardReward(Player p2, IReadOnlyList<CardCreationResult> options, out string chosenId, out CardModel chosenCard, out string source, out int chosenIndex)
 		{
 			string coreError;
@@ -6602,35 +6723,9 @@ namespace AiTeammate
 					MacroDecisionResult adCard = AlphaDefectMacroEngine.EvaluateCardRewardOptions(p2, runState, options, true);
 					if (adCard.Success)
 					{
-						List<string> scoreParts = new List<string>();
-						for (int i = 0; i < options.Count; i++)
-						{
-							if (options[i].Card != null)
-							{
-								double lg = (adCard.AllLogits != null && i < adCard.AllLogits.Length) ? adCard.AllLogits[i] : 0.0;
-								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", options[i].Card.Id.Entry, lg));
-							}
-						}
-						if (adCard.AllLogits != null && adCard.AllLogits.Length > options.Count)
-						{
-							scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "SKIP:{0:F3}", adCard.AllLogits[options.Count]));
-						}
-						scoresStr = string.Join(",", scoreParts.ToArray());
-						source = "alphadefect_onnx";
-						if (adCard.IsSkip)
-						{
-							chosenCard = null;
-							chosenId = "SKIP";
-							chosenIndex = -1;
-							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-skip owner=P{0} logit={1:F4} val={2:F4} oov={3}", p2.NetId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
-						}
-						else
-						{
-							chosenIndex = (adCard.ChosenIndex >= 0 && adCard.ChosenIndex < options.Count) ? adCard.ChosenIndex : 0;
-							chosenCard = options[chosenIndex].Card;
-							chosenId = chosenCard != null ? chosenCard.Id.ToString() : ("fallback-" + chosenIndex);
-							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] card-reward-pick owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", p2.NetId, chosenId, adCard.ChosenLogit, adCard.StateValue, adCard.FrameOovCount));
-						}
+						ApplyAlphaDefectCardRewardResult(
+							p2, options, adCard,
+							out chosenId, out chosenCard, out source, out chosenIndex, out scoresStr);
 						return;
 					}
 					else
@@ -7721,7 +7816,20 @@ namespace AiTeammate
 							return num > 0;
 						}
 						List<AlphaDefectMacroObs.ShopOfferItem> adOffers = AlphaDefectMacroEngine.CollectShopOffersFromInventory(merchantInventory, p2);
-						MacroDecisionResult adShop = AlphaDefectMacroEngine.EvaluateShop(p2, runState, adOffers);
+						MacroDecisionResult adShop;
+						if (AlphaDefectMacroEngine.ShouldOffloadOnnxAsync())
+						{
+							adShop = await AlphaDefectMacroEngine.EvaluateShopAsync(p2, runState, adOffers, capturedRunGen, capturedRoomGen);
+							if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+							{
+								BattleTraceRecorder.SafePrint("[AiTeammate][Shop] Aborting AlphaDefect async shop eval after RunGen/RoomGen change.");
+								return num > 0;
+							}
+						}
+						else
+						{
+							adShop = AlphaDefectMacroEngine.EvaluateShop(p2, runState, adOffers);
+						}
 						if (!adShop.Success)
 						{
 							HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p2-shop fallback reason=" + adShop.FallbackReason);
@@ -7738,6 +7846,14 @@ namespace AiTeammate
 						AlphaDefectMacroObs.ShopOfferItem picked = adOffers[adShop.ChosenIndex];
 						if (picked == null || picked.EntryObject == null)
 						{
+							adCompletedLoop = true;
+							break;
+						}
+						if (picked.Cost > p2.Gold)
+						{
+							BattleTraceRecorder.SafePrint(string.Format(
+								"[AiTeammate][Shop] Skipping AlphaDefect shop pick due to insufficient gold after eval item={0} cost={1} gold={2}",
+								picked.Label ?? "unknown", picked.Cost, p2.Gold));
 							adCompletedLoop = true;
 							break;
 						}
@@ -13128,6 +13244,15 @@ namespace AiTeammate
 							return true;
 						}
 						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=A owner=P{0} count={1} relics={2}", (player3 != null) ? player3.NetId : 2, num2, text));
+						if (AlphaDefectMacroEngine.ShouldOffloadOnnxAsync()
+							&& AlphaDefectMacroEngine.IsActiveForPlayer(player3)
+							&& !HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player3))
+						{
+							int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
+							int capturedRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+							__result = EvaluateAndPickRelicAsync(player3, relics, capturedRunGen, capturedRoomGen, fingerprint);
+							return false;
+						}
 						string pickId;
 						string source;
 						int chosenIndex;
@@ -13162,6 +13287,82 @@ namespace AiTeammate
 					GD.PrintErr("[AiTeammate][Flow] RelicSelectFromScreenPatch exception: " + ex);
 				}
 				return true;
+			}
+
+			private static async Task<RelicModel> EvaluateAndPickRelicAsync(
+				Player player3,
+				IReadOnlyList<RelicModel> relics,
+				int capturedRunGen,
+				int capturedRoomGen,
+				string fingerprint)
+			{
+				try
+				{
+					RunState adRsRel = FlowCoordinator.GetRunState() as RunState;
+					MacroDecisionResult adRel = await AlphaDefectMacroEngine.EvaluateRelicChoiceAsync(
+						player3, adRsRel, relics, null, false, capturedRunGen, capturedRoomGen);
+					if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen)
+						|| !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+					{
+						AutopilotFuse.MarkResolved("relic", fingerprint);
+						BattleTraceRecorder.SafePrint("[AiTeammate][Flow] relic path=A async eval dropped due to stale RunGen/RoomGen");
+						return null;
+					}
+					if (adRel != null && adRel.Success && relics != null && adRel.ChosenIndex >= 0 && adRel.ChosenIndex < relics.Count && relics[adRel.ChosenIndex] != null)
+					{
+						RelicModel chosen = relics[adRel.ChosenIndex];
+						int chosenIndex = adRel.ChosenIndex;
+						string pickId = chosen.Id != null ? chosen.Id.ToString() : "unknown";
+						string scoresStr = "none";
+						List<string> scoreParts = new List<string>();
+						List<string> traceCands = new List<string>();
+						for (int ri = 0; ri < relics.Count; ri++)
+						{
+							if (relics[ri] != null && relics[ri].Id != null)
+							{
+								traceCands.Add("relic:" + relics[ri].Id.Entry);
+								double lg = (adRel.AllLogits != null && ri < adRel.AllLogits.Length) ? adRel.AllLogits[ri] : 0.0;
+								scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", relics[ri].Id.Entry, lg));
+							}
+						}
+						if (scoreParts.Count > 0) scoresStr = string.Join(",", scoreParts.ToArray());
+						Player p1Check = FlowCoordinator.GetPlayer1();
+						if (player3 != null && (p1Check == null || !object.ReferenceEquals(player3, p1Check)))
+						{
+							string textEntry = chosen.Id != null ? chosen.Id.Entry : pickId;
+							string adAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(adRel, player3);
+							MacroTraceRecorder.RecordDecision("P" + player3.NetId, "relic_choice", traceCands, "relic:" + textEntry, "alphadefect_onnx", adAttr);
+							BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] relic-choice owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", player3.NetId, textEntry, adRel.ChosenLogit, adRel.StateValue, adRel.FrameOovCount));
+						}
+						AutopilotFuse.MarkResolved("relic", fingerprint);
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason=alphadefect_onnx scores={1} relic={2}", chosenIndex, scoresStr, pickId));
+						return chosen;
+					}
+				}
+				catch (Exception exAsyncRel)
+				{
+					string msg = "[AiTeammate][AlphaDefect] relic path=A async evaluate fallback: " + exAsyncRel.GetType().Name + ": " + exAsyncRel.Message;
+					HeadlessClimbRuntime.Log(msg);
+					BattleTraceRecorder.SafePrintErr(msg);
+				}
+
+				string fbPickId;
+				string fbSource;
+				int fbChosenIndex;
+				string fbCoreError;
+				string fbScoresStr;
+				RelicModel fbResult = FlowCoordinator.EvaluateRelicSelection(player3, relics, out fbPickId, out fbSource, out fbChosenIndex, out fbCoreError, out fbScoresStr);
+				AutopilotFuse.MarkResolved("relic", fingerprint);
+				if (fbSource == "core" || fbSource == "alphadefect_onnx")
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason={1} scores={2} relic={3}", fbChosenIndex, fbSource, fbScoresStr ?? "none", fbPickId));
+				}
+				else
+				{
+					string arg = "core-error:" + (fbCoreError ?? "unknown") + " fallback=relic-score-highest";
+					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=relic path=A pick={0} reason={1} scores=none relic={2}", fbChosenIndex, arg, fbPickId));
+				}
+				return fbResult;
 			}
 		}
 
@@ -13317,10 +13518,20 @@ namespace AiTeammate
 
 			private static readonly HashSet<ulong> _pickedBotsThisRoom = new HashSet<ulong>();
 
+			private static readonly Dictionary<string, Task<MacroDecisionResult>> _pendingTreasureRelicEval =
+				new Dictionary<string, Task<MacroDecisionResult>>(StringComparer.Ordinal);
+
+			private static int _lastTreasureEvalRunGen = -1;
+
+			private static int _lastTreasureEvalRoomGen = -1;
+
 			public static void Reset()
 			{
 				_lastHandledTreasureFloor = -1;
 				_pickedBotsThisRoom.Clear();
+				_pendingTreasureRelicEval.Clear();
+				_lastTreasureEvalRunGen = -1;
+				_lastTreasureEvalRoomGen = -1;
 			}
 
 			public static void CheckAndPickP2TreasureRelic(object __instance, Player triggerPlayer)
@@ -13482,6 +13693,13 @@ namespace AiTeammate
 					}
 					catch { }
 					int roomGen = ReloadGenerationWatchdog5_262.RoomGen;
+					int capturedRunGen = ReloadGenerationWatchdog5_262.RunGen;
+					if (_lastTreasureEvalRunGen != capturedRunGen || _lastTreasureEvalRoomGen != roomGen)
+					{
+						_pendingTreasureRelicEval.Clear();
+						_lastTreasureEvalRunGen = capturedRunGen;
+						_lastTreasureEvalRoomGen = roomGen;
+					}
 					double nowSec = Time.GetTicksMsec() / 1000.0;
 					bool emittedVoteThisTick = false;
 					for (int j = 0; j < managedBotPlayers.Count; j++)
@@ -13516,6 +13734,43 @@ namespace AiTeammate
 							{
 								continue;
 							}
+							MacroDecisionResult completedAsyncAdRel = null;
+							bool usedAsyncAdPath = false;
+							if (AlphaDefectMacroEngine.ShouldOffloadOnnxAsync() && AlphaDefectMacroEngine.IsActiveForPlayer(player2))
+							{
+								usedAsyncAdPath = true;
+								string evalKey = "f" + num + ":rd" + roundIndex + ":g" + roomGen + ":p" + player2.NetId;
+								Task<MacroDecisionResult> pendingTask;
+								if (!_pendingTreasureRelicEval.TryGetValue(evalKey, out pendingTask) || pendingTask == null)
+								{
+									RunState adRsRel = runState as RunState;
+									_pendingTreasureRelicEval[evalKey] = AlphaDefectMacroEngine.EvaluateRelicChoiceAsync(
+										player2,
+										adRsRel,
+										readOnlyList,
+										new HashSet<int>(takenIndices),
+										false,
+										capturedRunGen,
+										roomGen);
+									continue;
+								}
+								if (!pendingTask.IsCompleted)
+								{
+									continue;
+								}
+								_pendingTreasureRelicEval.Remove(evalKey);
+								if (pendingTask.IsFaulted)
+								{
+									Exception taskEx = pendingTask.Exception != null ? (Exception)pendingTask.Exception.GetBaseException() : new InvalidOperationException("treasure async eval faulted");
+									string errMsg = "[AiTeammate][AlphaDefect] treasure path=B async eval faulted: " + taskEx.GetType().Name + ": " + taskEx.Message;
+									HeadlessClimbRuntime.Log(errMsg);
+									BattleTraceRecorder.SafePrintErr(errMsg);
+								}
+								else if (!pendingTask.IsCanceled)
+								{
+									completedAsyncAdRel = pendingTask.Result;
+								}
+							}
 							int attemptNumber;
 							if (!TreasureVoteRetryPolicy5_237.ShouldAttemptVote(player2.NetId, num, roundIndex, false, nowSec, out attemptNumber))
 							{
@@ -13530,12 +13785,49 @@ namespace AiTeammate
 							}
 							GD.Print(string.Format("[AiTeammate][Flow] probe: TreasureRoomRelicSynchronizer votes={0} player={1} round={2} attempt={3} taken={4}", readOnlyList.Count, player2.NetId, roundIndex, attemptNumber, takenIndices.Count));
 							GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=relic path=B owner=P{0} count={1} relics={2}", player2.NetId, readOnlyList.Count, text));
-							string pickId;
-							string source;
-							int chosenIndex;
-							string coreError;
-							string scoresStr;
-							RelicModel relicModel = FlowCoordinator.EvaluateRelicSelection(player2, readOnlyList, takenIndices, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+							string pickId = "none";
+							string source = "fallback";
+							int chosenIndex = 0;
+							string coreError = null;
+							string scoresStr = "none";
+							bool resolvedFromAsyncAd = false;
+							if (usedAsyncAdPath && completedAsyncAdRel != null && completedAsyncAdRel.Success && completedAsyncAdRel.AllLogits != null)
+							{
+								int resolvedIdx = AlphaDefectMacroEngine.SelectBestAvailableRelicIndex(
+									completedAsyncAdRel.AllLogits, readOnlyList.Count, takenIndices);
+								if (resolvedIdx >= 0 && resolvedIdx < readOnlyList.Count && readOnlyList[resolvedIdx] != null)
+								{
+									RelicModel asyncRelic = readOnlyList[resolvedIdx];
+									chosenIndex = resolvedIdx;
+									pickId = asyncRelic.Id != null ? asyncRelic.Id.ToString() : "unknown";
+									source = "alphadefect_onnx";
+									List<string> scoreParts = new List<string>();
+									List<string> traceCands = new List<string>();
+									for (int ri = 0; ri < readOnlyList.Count; ri++)
+									{
+										if (readOnlyList[ri] != null && readOnlyList[ri].Id != null)
+										{
+											traceCands.Add("relic:" + readOnlyList[ri].Id.Entry);
+											double lg = (ri < completedAsyncAdRel.AllLogits.Length) ? completedAsyncAdRel.AllLogits[ri] : 0.0;
+											scoreParts.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", readOnlyList[ri].Id.Entry, lg));
+										}
+									}
+									if (scoreParts.Count > 0) scoresStr = string.Join(",", scoreParts.ToArray());
+									Player p1Check = FlowCoordinator.GetPlayer1();
+									if (p1Check == null || !object.ReferenceEquals(player2, p1Check))
+									{
+										string textEntry = asyncRelic.Id != null ? asyncRelic.Id.Entry : pickId;
+										string adAttr = AlphaDefectMacroEngine.BuildAttributionFieldsJson(completedAsyncAdRel, player2);
+										MacroTraceRecorder.RecordDecision("P" + player2.NetId, "relic_choice", traceCands, "relic:" + textEntry, "alphadefect_onnx", adAttr);
+										BattleTraceRecorder.SafePrint(string.Format(CultureInfo.InvariantCulture, "[AiTeammate][AlphaDefect] relic-choice owner=P{0} pick={1} logit={2:F4} val={3:F4} oov={4}", player2.NetId, textEntry, completedAsyncAdRel.AllLogits[resolvedIdx], completedAsyncAdRel.StateValue, completedAsyncAdRel.FrameOovCount));
+									}
+									resolvedFromAsyncAd = true;
+								}
+							}
+							if (!resolvedFromAsyncAd)
+							{
+								FlowCoordinator.EvaluateRelicSelection(player2, readOnlyList, takenIndices, out pickId, out source, out chosenIndex, out coreError, out scoresStr);
+							}
 							int num2 = chosenIndex;
 							takenIndices.Add(num2);
 							if (attemptNumber <= 1)
