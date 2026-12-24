@@ -215,6 +215,8 @@ namespace AiTeammate
 
 		private Button _btnUnknownModEventFallback;
 
+		private Button _btnDeferTreasureRelicToHumans;
+
 		private Button _btnReleaseAiTurn;
 
 		private Button _btnManualPotion;
@@ -680,6 +682,13 @@ namespace AiTeammate
 						_instance._btnUnknownModEventFallback.TooltipText = "未知第三方 Mod 普通事件兜底：开启后优先安全离开/无代价选项并避开诅咒、最大生命减少、每回合扣血等惩罚";
 						_instance._btnUnknownModEventFallback.Pressed += OnUnknownModEventFallbackPressed;
 						_instance._vbox.AddChild(_instance._btnUnknownModEventFallback, false, InternalMode.Disabled);
+						_instance._btnDeferTreasureRelicToHumans = new Button();
+						_instance._btnDeferTreasureRelicToHumans.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnDeferTreasureRelicToHumans.AddThemeFontSizeOverride("font_size", btnFont);
+						_instance._btnDeferTreasureRelicToHumans.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnDeferTreasureRelicToHumans.TooltipText = "宝箱房先等真人玩家选完遗物，再由 AI 从剩余遗物中挑选（联机房默认等待；无头模式自动跳过）";
+						_instance._btnDeferTreasureRelicToHumans.Pressed += OnDeferTreasureRelicToHumansPressed;
+						_instance._vbox.AddChild(_instance._btnDeferTreasureRelicToHumans, false, InternalMode.Disabled);
 						_instance._btnReleaseAiTurn = new Button();
 						_instance._btnReleaseAiTurn.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnReleaseAiTurn.AddThemeFontSizeOverride("font_size", btnFont);
@@ -1114,6 +1123,10 @@ namespace AiTeammate
 			if (_btnUnknownModEventFallback != null)
 			{
 				_btnUnknownModEventFallback.Visible = !_isCollapsed;
+			}
+			if (_btnDeferTreasureRelicToHumans != null)
+			{
+				_btnDeferTreasureRelicToHumans.Visible = !_isCollapsed;
 			}
 			if (_btnReleaseAiTurn != null)
 			{
@@ -1722,6 +1735,12 @@ namespace AiTeammate
 				_instance._btnUnknownModEventFallback.Text = (fallbackOn ? "Mod事件兜底: 开" : "Mod事件兜底: 关");
 				_instance._btnUnknownModEventFallback.AddThemeColorOverride("font_color", fallbackOn ? new Color(0.45f, 0.92f, 0.72f) : new Color(0.88f, 0.92f, 0.98f, 0.95f));
 			}
+			if (_instance._btnDeferTreasureRelicToHumans != null)
+			{
+				bool deferOn = FlowCoordinator.DeferTreasureRelicToHumans;
+				_instance._btnDeferTreasureRelicToHumans.Text = (deferOn ? "宝箱让选: 开" : "宝箱让选: 关");
+				_instance._btnDeferTreasureRelicToHumans.AddThemeColorOverride("font_color", deferOn ? new Color(0.45f, 0.92f, 0.72f) : new Color(0.88f, 0.92f, 0.98f, 0.95f));
+			}
 			if (_instance._btnReleaseAiTurn != null)
 			{
 				bool waitingP1 = HumanFirstTurnGate.IsWaitingForP1;
@@ -1820,6 +1839,19 @@ namespace AiTeammate
 		private static void OnUnknownModEventFallbackPressed()
 		{
 			ToggleUnknownModEventSafeFallback("click-mod-event-fallback-btn");
+		}
+
+		public static void ToggleDeferTreasureRelicToHumans(string source)
+		{
+			FlowCoordinator.DeferTreasureRelicToHumans = !FlowCoordinator.DeferTreasureRelicToHumans;
+			FlowCoordinator.SaveSettings(source);
+			BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] defer-treasure-relic={0} source={1}", FlowCoordinator.DeferTreasureRelicToHumans ? "on" : "off", source ?? "unknown"));
+			UpdateButtons();
+		}
+
+		private static void OnDeferTreasureRelicToHumansPressed()
+		{
+			ToggleDeferTreasureRelicToHumans("click-defer-treasure-relic-btn");
 		}
 
 		public static void ReleaseHumanFirstAiTurn(string source)

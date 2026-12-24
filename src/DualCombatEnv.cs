@@ -2251,7 +2251,7 @@ namespace AiTeammate
                 if (e == null || !e.IsAlive || e.Hp <= 0) continue;
                 if (!HasPowerInList(e.Powers, "CRAB_RAGE")) continue;
                 e.Block += 99;
-                AddOrIncrementPowerInList(e.Powers, "POWER.STRENGTH_POWER", 5);
+                AddOrIncrementPowerInList(e.Powers, "POWER.STRENGTH_POWER", 6);
                 triggered++;
             }
             return triggered;

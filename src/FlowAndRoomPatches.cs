@@ -306,6 +306,26 @@ namespace AiTeammate
 
 		public static volatile bool UnknownModEventSafeFallback = true;
 
+		public static volatile bool DeferTreasureRelicToHumans = true;
+
+		public static bool IsDeferTreasureRelicToHumansEffective()
+		{
+			return IsDeferTreasureRelicToHumansEffectivePure(
+				HeadlessClimbRuntime.IsHeadlessActive || LocalDuoHost.IsAutoClimbP1Active,
+				HybridRoomRoster.HasHybridRealMultiplayerBots(),
+				DeferTreasureRelicToHumans);
+		}
+
+		public static bool IsDeferTreasureRelicToHumansEffectivePure(
+			bool isHeadlessOrAutoClimb,
+			bool hasHybridRealMultiplayerBots,
+			bool userDeferSetting)
+		{
+			if (isHeadlessOrAutoClimb) return false;
+			if (hasHybridRealMultiplayerBots) return true;
+			return userDeferSetting;
+		}
+
 		private static readonly long HighPerfEnvCacheTtlTicks = Math.Max(1L, (long)(System.Diagnostics.Stopwatch.Frequency * 1.0));
 		private static long _highPerfEnvCacheTicks = 0L;
 		private static volatile int _highPerfEnvCachedState = -1; // -1 unset, 0 none, 1 force false, 2 force true
@@ -2435,7 +2455,7 @@ namespace AiTeammate
 						path = candidates[0];
 					}
 				}
-				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"sequentialBotTurn\": {23},\n  \"autoAdvanceUnknownModModal\": {24},\n  \"enableModAdaptiveLearning\": {25},\n  \"decisionXrayLog\": {26},\n  \"mobilePerfMigrated\": {27},\n  \"mobileSequentialTurnMigrated\": {28},\n  \"observerOnlyMode\": {29},\n  \"autoObserverInRemoteMultiplayer\": {30},\n  \"unknownModEventSafeFallback\": {31}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", SequentialBotTurn ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false", MobilePerfMigrated ? "true" : "false", MobileSequentialTurnMigrated ? "true" : "false", ObserverMode.ObserverOnlyModeRaw ? "true" : "false", ObserverMode.AutoObserverInRemoteMultiplayer ? "true" : "false", UnknownModEventSafeFallback ? "true" : "false");
+				string contents = string.Format("{{\n  \"coordinationEnabled\": {0},\n  \"waitEnabled\": {1},\n  \"holdEnabled\": {2},\n  \"midturnEnabled\": {3},\n  \"autoRouteFollowEnabled\": {4},\n  \"autoCardRewardEnabled\": {5},\n  \"autoEventEnabled\": {6},\n  \"autoRestSiteEnabled\": {7},\n  \"autoNeowEnabled\": {8},\n  \"autoShopEnabled\": {9},\n  \"shopCardRemovalEnabled\": {10},\n  \"floatingEndTurnEnabled\": {11},\n  \"fixedP1CombatControl\": {12},\n  \"showCombatSolverUi\": {13},\n  \"showLocalMultiControlUi\": {14},\n  \"simWorkerEnabled\": {15},\n  \"simWorkerPort\": {16},\n  \"useNativeCombatEngine\": {17},\n  \"showSearchTreeUi\": {18},\n  \"combatReviewPauseEnabled\": {19},\n  \"combatReviewMode\": {20},\n  \"highPerformanceCombatAi\": {21},\n  \"waitForHumanFirst\": {22},\n  \"sequentialBotTurn\": {23},\n  \"autoAdvanceUnknownModModal\": {24},\n  \"enableModAdaptiveLearning\": {25},\n  \"decisionXrayLog\": {26},\n  \"mobilePerfMigrated\": {27},\n  \"mobileSequentialTurnMigrated\": {28},\n  \"observerOnlyMode\": {29},\n  \"autoObserverInRemoteMultiplayer\": {30},\n  \"unknownModEventSafeFallback\": {31},\n  \"deferTreasureRelicToHumans\": {32}\n}}", TurnCoordinator.RawCoordinationEnabled ? "true" : "false", TurnCoordinator.RawWaitEnabled ? "true" : "false", TurnCoordinator.RawHoldEnabled ? "true" : "false", TurnCoordinator.RawMidturnEnabled ? "true" : "false", AutoRouteFollowEnabled ? "true" : "false", AutoCardRewardEnabled ? "true" : "false", AutoEventEnabled ? "true" : "false", AutoRestSiteEnabled ? "true" : "false", AutoNeowEnabled ? "true" : "false", AutoShopEnabled ? "true" : "false", ShopCardRemovalEnabled ? "true" : "false", FloatingEndTurnEnabled ? "true" : "false", TurnCoordinator.FixedP1CombatControl ? "true" : "false", ShowCombatSolverUi ? "true" : "false", ShowLocalMultiControlUi ? "true" : "false", SimWorkerServer.Enabled ? "true" : "false", SimWorkerServer.Port, TurnCoordinator.UseNativeCombatEngine ? "true" : "false", ShowSearchTreeUi ? "true" : "false", CombatReviewPauseEnabled ? "true" : "false", (int)CurrentReviewMode, HighPerformanceCombatAi ? "true" : "false", WaitForHumanFirst ? "true" : "false", SequentialBotTurn ? "true" : "false", AutoAdvanceUnknownModModal ? "true" : "false", ModAdaptiveLedger.Enabled ? "true" : "false", DecisionXrayLog ? "true" : "false", MobilePerfMigrated ? "true" : "false", MobileSequentialTurnMigrated ? "true" : "false", ObserverMode.ObserverOnlyModeRaw ? "true" : "false", ObserverMode.AutoObserverInRemoteMultiplayer ? "true" : "false", UnknownModEventSafeFallback ? "true" : "false", DeferTreasureRelicToHumans ? "true" : "false");
 				File.WriteAllText(path, contents);
 				BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] ui-visibility-changed solverUi={0} lmcUi={1} source={2}", ShowCombatSolverUi, ShowLocalMultiControlUi, source ?? "unknown"));
 			}
@@ -13613,8 +13633,8 @@ namespace AiTeammate
 						return;
 					}
 					MethodInfo methodInfo = AccessTools.Method(__instance.GetType(), "GetPlayerVote", new Type[1] { typeof(Player) });
-					// Multi-human hybrid Treasure gate: wait for ALL living human players to pick their relic first!
-					if (HybridRoomRoster.HasHybridRealMultiplayerBots() && methodInfo != null && runState != null)
+					// Multi-human / local defer Treasure gate: wait for ALL living human players to pick their relic first!
+					if (FlowCoordinator.IsDeferTreasureRelicToHumansEffective() && methodInfo != null && runState != null)
 					{
 						List<Player> humans = LocalSquadManager5_209.GetHumanPlayers(runState);
 						for (int hi = 0; hi < humans.Count; hi++)
@@ -13631,7 +13651,10 @@ namespace AiTeammate
 									hVoted = fRecH != null && (bool)fRecH.GetValue(hv);
 								}
 							}
-							catch { }
+							catch (Exception exHumanVote)
+							{
+								BattleTraceRecorder.SafePrintErr("[AiTeammate][Treasure] human GetPlayerVote failed for P" + h.NetId + ": " + exHumanVote.Message);
+							}
 							if (!hVoted)
 							{
 								LocalDuoHost.RecordTreasureVoteDiag("wait-humans", null);
@@ -17164,11 +17187,65 @@ namespace AiTeammate
 					bool triggeredByP1 = IsCrossPlayerTriggeredByP1(context, player);
 					CardModel cardModel = null;
 					double num = double.MinValue;
+					string choiceSource = "card_scores";
+					string choiceReason = "card-score-highest";
+					bool hasKdCurseOption = false;
+					if (!flag)
+					{
+						for (int ki = 0; ki < list.Count; ki++)
+						{
+							CardModel kc = list[ki];
+							if (kc != null && kc.Id != null && Act2BossTactics5_200.IsKnowledgeDemonCurseToken(SilentCardClassifier.NormalizeCardIdToken(kc.Id.Entry)))
+							{
+								hasKdCurseOption = true;
+								break;
+							}
+						}
+					}
+					CombatState liveCsChoice = null;
+					if (!flag)
+					{
+						try
+						{
+							CombatManager cmChoice = CombatManager.Instance;
+							liveCsChoice = (cmChoice != null) ? cmChoice.DebugOnlyGetState() : null;
+						}
+						catch (Exception exCsChoice)
+						{
+							BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] choose-card CombatState read failed: " + exCsChoice.Message);
+						}
+					}
+					int remEnergyChoice = 0;
+					try
+					{
+						if (player.PlayerCombatState != null) remEnergyChoice = player.PlayerCombatState.Energy;
+					}
+					catch (Exception exEnChoice)
+					{
+						BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] choose-card Energy read failed: " + exEnChoice.Message);
+					}
 					foreach (CardModel item in list)
 					{
 						if (item != null)
 						{
-							double num2 = DeckSynergyEvaluator.ScoreCardDraft(item, player, FlowCoordinator.GetRunState() as RunState);
+							double num2;
+							if (!flag && hasKdCurseOption)
+							{
+								double kdScore = Act2BossTactics5_200.ScoreKnowledgeDemonCurseChoice(liveCsChoice, player, item);
+								num2 = (Math.Abs(kdScore) > 1e-6) ? kdScore : LearnedValueStore.ScoreKnowledgeCurseChoice(player, item);
+								choiceSource = "knowledge_demon_curse";
+								choiceReason = "knowledge-demon-curse";
+							}
+							else if (!flag && liveCsChoice != null)
+							{
+								num2 = LearnedValueStore.ScoreInCombatCardChoice(liveCsChoice, player, item, "add_to_hand", remEnergyChoice);
+								choiceSource = "in_combat_choice";
+								choiceReason = "in-combat-score-highest";
+							}
+							else
+							{
+								num2 = DeckSynergyEvaluator.ScoreCardDraft(item, player, FlowCoordinator.GetRunState() as RunState);
+							}
 							if (num2 > num)
 							{
 								num = num2;
@@ -17280,7 +17357,7 @@ namespace AiTeammate
 					{
 						GD.Print(string.Format("[AiTeammate][Coord] cross-player-potion-choice-resolved target=P{0} card={1} (ActivePotionResolvedCard untouched)", player.NetId, text));
 					}
-					GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=choose-card pick={0} reason=card-score-highest source=card_scores", text));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=choose-card pick={0} reason={1} source={2}", text, choiceReason, choiceSource));
 					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen", text))
 					{
 						return true;

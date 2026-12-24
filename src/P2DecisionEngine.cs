@@ -5819,11 +5819,13 @@ namespace AiTeammate
                     hasConv5199, boardCleared, savedLethal5199, bossOrElite5199);
             }
 
-            double act2BossAdj5200 = Act2BossTactics5_200.EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, node.Sim);
+            bool hasKd5236 = false;
+            bool addedVulnKd5236 = false;
+            double pwrInvKd = 0.0;
+            double blkGainKd = 0.0;
+            bool savedLethalKd = false;
             if (!boardCleared && cs != null && cs.Enemies != null)
             {
-                bool hasKd5236 = false;
-                bool addedVulnKd5236 = false;
                 if (rcTerm != null && rcTerm.HasKnowledgeDemonChecked)
                 {
                     Creature kdeCached = rcTerm.KnowledgeDemonCreature;
@@ -5849,16 +5851,15 @@ namespace AiTeammate
                 }
                 if (hasKd5236)
                 {
-                    int disintKd = (actor != null && actor.Creature != null)
-                        ? LearnedValueStore.GetDisintegrationAmount(actor.Creature)
-                        : 0;
-                    double pwrInvKd = (node.Sim != null) ? node.Sim.SimPowerInvestmentValue : 0.0;
-                    double blkGainKd = Math.Max(0, totalBlk - baseBlk);
-                    bool savedLethalKd = blkGainKd > 0.0 && remainingIncoming >= effectiveHp && netHpLoss < effectiveHp;
-                    act2BossAdj5200 += DualCombatEnv.EvaluateKnowledgeDemonLookaheadPure(
-                        cs.RoundNumber, false, 0.0, pwrInvKd, addedVulnKd5236, disintKd, blkGainKd, savedLethalKd);
+                    pwrInvKd = (node.Sim != null) ? node.Sim.SimPowerInvestmentValue : 0.0;
+                    blkGainKd = Math.Max(0, totalBlk - baseBlk);
+                    savedLethalKd = blkGainKd > 0.0 && remainingIncoming >= effectiveHp && netHpLoss < effectiveHp;
                 }
             }
+            // v1.6.0 PR-A2: Single authoritative EvaluateKnowledgeDemonLookaheadPure call inside Act2BossTactics5_200
+            double act2BossAdj5200 = Act2BossTactics5_200.EvaluateLiveTerminalAdjustment(
+                cs, actor, simDamage, killCount, boardCleared, node.Sim,
+                pwrInvKd, addedVulnKd5236, blkGainKd, savedLethalKd);
             double act2EliteAdj5204 = Act2EliteTactics5_204.EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, node.Sim);
             double coopSynergyAdj5205 = CoopTurnSynergy5_205.EvaluateLiveTerminalAdjustment(cs, actor, node.Sim, simDamage, boardCleared);
             double scalingHorizonAdj5205 = ScalingHorizonPolicy5_205.EvaluateLiveTerminalAdjustment(cs, actor, node.Sim, remainingIncoming, boardCleared);
@@ -6080,11 +6081,11 @@ namespace AiTeammate
                     var pot = actor.PotionSlots[i];
                     if (pot == null || pot.Id == null) continue;
                     string pid = pot.Id.ToString().ToUpperInvariant();
-                    // #5.169: only potions that GUARANTEE survival count as an escape hatch. A Block
-                    // / Regen potion is mitigation that the beam must still price and order, so it no
-                    // longer suppresses Last Stand on its own.
-                    if (pid.Contains("FAIRY") || pid.Contains("GHOST") || pid.Contains("SMOKE")
-                        || pid.Contains("INTANGIBLE") || pid.Contains("REVIVE")) return true;
+                    // v1.6.0 PR-A1: only PASSIVE auto-revive potions (e.g. FAIRY_IN_A_BOTTLE / Automatic)
+                    // guarantee survival without consuming a beam branch. Active potions like
+                    // GHOST_IN_A_JAR / SMOKE must be planned explicitly and must NOT suppress
+                    // #5.169 Potion survival exemption or Last Stand.
+                    if (PotionClassifier.Classify(pot).Automatic || pid.Contains("FAIRY")) return true;
                 }
             }
             return false;
@@ -8507,7 +8508,17 @@ namespace AiTeammate
                     }
                 }
 
-                if (!DoesBeamNodeSurvive(cs, p2, bestNoPotion))
+                bool selfNoPotionDies = !DoesBeamNodeSurvive(cs, p2, bestNoPotion);
+                bool anyAllyLethal5226 = false;
+                double baseTeamHpRatio5226 = 1.0;
+                double baseTeamUnblocked5226 = 0.0;
+                if (cs != null && cs.Players != null && cs.Players.Count >= 2 && !ObserverMode.IsObserverOnlyActive())
+                {
+                    LearnedValueStore.ComputeTeamVitalityForPotion(
+                        cs, p2, bestNoPotion.Sim, out anyAllyLethal5226, out baseTeamHpRatio5226, out baseTeamUnblocked5226);
+                }
+
+                if (selfNoPotionDies)
                 {
                     BeamNode potionSave = null;
                     double potionSaveScore = double.MinValue;
@@ -8538,7 +8549,71 @@ namespace AiTeammate
                                 potionSave.Sim != null ? potionSave.Sim.SimPotionsUsedCount : 0,
                                 potionSaveScore));
                         }
-                        catch { }
+                        catch (Exception exLog)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][PotionSave] log failed: " + exLog.Message);
+                        }
+                    }
+                }
+                else if (anyAllyLethal5226)
+                {
+                    BeamNode allySave = null;
+                    double allySaveScore = bestNoPotionScore;
+                    for (int ci = 0; ci < allCandidateNodes.Count; ci++)
+                    {
+                        var cand1 = allCandidateNodes[ci];
+                        if (cand1 == null || cand1.Sim == null || cand1.Sim.SimPotionsUsedCount <= 0) continue;
+                        if (!DoesBeamNodeSurvive(cs, p2, cand1)) continue;
+                        bool helpsAlly = false;
+                        bool candAllyLethal;
+                        double candTeamHpRatio;
+                        double candTeamUnblocked;
+                        LearnedValueStore.ComputeTeamVitalityForPotion(
+                            cs, p2, cand1.Sim, out candAllyLethal, out candTeamHpRatio, out candTeamUnblocked);
+                        if (!candAllyLethal || candTeamUnblocked + 4.0 <= baseTeamUnblocked5226)
+                        {
+                            helpsAlly = true;
+                        }
+                        if (!helpsAlly && cand1.Steps != null)
+                        {
+                            for (int si = 0; si < cand1.Steps.Count; si++)
+                            {
+                                var st = cand1.Steps[si];
+                                if (st != null && st.Action != null && st.Action.Kind == "use_potion"
+                                    && st.TargetCreature != null && st.TargetCreature != p2.Creature
+                                    && st.TargetCreature.Side == CombatSide.Player)
+                                {
+                                    helpsAlly = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!helpsAlly) continue;
+                        double s1 = GetCachedTerminalBeamScore(cs, p2, startEnergy, cand1) + cand1.Sim.SimPotionOpportunityCost;
+                        if (s1 > allySaveScore)
+                        {
+                            allySaveScore = s1;
+                            allySave = cand1;
+                        }
+                    }
+                    if (allySave != null)
+                    {
+                        bestComplete = allySave;
+                        bestCompleteTerminal = allySaveScore;
+                        potionSaveUsed5226 = true;
+                        try
+                        {
+                            BattleTraceRecorder.SafePrint(string.Format(
+                                "[AiTeammate][PotionSave] turn={0} actor={1} potions={2} score={3:F1} reason=ally-lethal-rescue",
+                                cs != null ? cs.RoundNumber : 0,
+                                ResolveActorTag(cs, p2),
+                                allySave.Sim != null ? allySave.Sim.SimPotionsUsedCount : 0,
+                                allySaveScore));
+                        }
+                        catch (Exception exLog)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][PotionSave] log failed: " + exLog.Message);
+                        }
                     }
                 }
             }

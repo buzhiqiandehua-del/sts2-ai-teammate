@@ -63,6 +63,9 @@ namespace AiTeammate
             try
             {
                 if (LearnedValueStore.HasPowerExact(enemy, "REBIRTH_POWER", "RebirthPower")) return true;
+                if (LearnedValueStore.HasPowerExact(enemy, "REATTACH_POWER", "ReattachPower")) return true;
+                if (LearnedValueStore.HasPowerExact(enemy, "ILLUSION_POWER", "IllusionPower")) return true;
+                if (LearnedValueStore.HasPowerExact(enemy, "ADAPTABLE_POWER", "AdaptablePower")) return true;
                 if (LearnedValueStore.HasPowerExact(enemy, "HALF_DEAD_POWER", "HalfDeadPower")) return true;
                 if (LearnedValueStore.HasPowerExact(enemy, "SPLIT_POWER", "SplitPower")) return true;
                 if (LearnedValueStore.HasPowerExact(enemy, "INVINCIBLE_POWER", "InvinciblePower")) return true;
@@ -70,6 +73,9 @@ namespace AiTeammate
                 if (LearnedValueStore.HasPowerExact(enemy, "UNAWAKENED_POWER", "UnawakenedPower")) return true;
                 if (LearnedValueStore.HasPowerExact(enemy, "MINION_LEADER_POWER", "MinionLeaderPower")) return true;
                 if (LearnedValueStore.GetPowerAmount(enemy, "REBIRTH") > 0) return true;
+                if (LearnedValueStore.GetPowerAmount(enemy, "REATTACH") > 0) return true;
+                if (LearnedValueStore.GetPowerAmount(enemy, "ILLUSION") > 0) return true;
+                if (LearnedValueStore.GetPowerAmount(enemy, "ADAPTABLE") > 0) return true;
                 if (LearnedValueStore.GetPowerAmount(enemy, "HALF_DEAD") > 0) return true;
                 if (LearnedValueStore.GetPowerAmount(enemy, "SPLIT") > 0) return true;
                 if (LearnedValueStore.GetPowerAmount(enemy, "INVINCIBLE") > 0) return true;
