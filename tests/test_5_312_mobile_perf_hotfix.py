@@ -346,8 +346,8 @@ def main() -> int:
           "Static #4: TickP2NativeCombat reuses cached plan when only end_turn remains")
     check("hitExact && !HeadlessClimbRuntime.IsHeadlessActive && !isReadOnlyPreview && !FlowCoordinator.ShowSearchTreeUi" in p2_src,
           "Static #4: DecideLiveDetailedCore safely reuses hitExact cache in non-headless non-UI mode")
-    check("if (FlowCoordinator.ShowSearchTreeUi || HeadlessClimbRuntime.IsHeadlessActive)" in p2_src,
-          "Static #5: CaptureSearchTreeSnapshot skipped when ShowSearchTreeUi & headless are both off")
+    check("if (FlowCoordinator.ShowSearchTreeUi)" in p2_src,
+          "Static #5: CaptureSearchTreeSnapshot gated solely on ShowSearchTreeUi (skipped when UI off including headless)")
     check("ConcurrentDictionary<Type, PropertyInfo>" in nnue_src and "ReadActFromRunState" in nnue_src,
           "Static #5: CombatNnueEvaluator5_193 caches Act/Room/Encounter PropertyInfo lookups")
     check("IsMobileSmoothCombatAiActive()" in p2_src and "isMobileSmooth && depth == 0" in p2_src,
@@ -360,9 +360,11 @@ def main() -> int:
           "Static #6: BattleTraceCardPlayPatch early-returns & caches _card FieldInfo")
 
     idx_phase = duo_src.find("bool inPhaseOne = cm.EndingPlayerTurnPhaseOne")
-    idx_humans = duo_src.find("var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);", idx_phase - 600 if idx_phase > 600 else 0)
+    idx_humans = duo_src.find("var livingHumans = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf);", idx_phase - 600 if idx_phase > 600 else 0)
+    if idx_humans < 0:
+        idx_humans = duo_src.find("var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);", idx_phase - 600 if idx_phase > 600 else 0)
     check(0 < idx_phase < idx_humans,
-          "Static #6: CheckEndTurnPhaseOneWatchdog evaluates inPhaseOne before GetLivingHumanPlayers")
+          "Static #6: CheckEndTurnPhaseOneWatchdog evaluates inPhaseOne before FillLivingHumanPlayers/GetLivingHumanPlayers")
 
     # 3. Compile & run C# Test5312Runner against an isolated temp copy of AiTeammate.dll
     with tempfile.TemporaryDirectory(prefix="test5312_") as tmp_str:

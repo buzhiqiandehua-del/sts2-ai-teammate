@@ -888,6 +888,25 @@ namespace AiTeammate
             public double LastEvalCrossTurnAdj;
             public double LastEvalNetHpLoss;
             public bool LastEvalIsBossOrElite;
+            internal bool HasCachedTerminalScore;
+            internal double CachedTerminalScore;
+            internal int CachedTerminalStartEnergy;
+        }
+
+        internal static double GetCachedTerminalBeamScore(CombatState cs, Player actor, int startEnergy, BeamNode node)
+        {
+            if (node != null && node.HasCachedTerminalScore && node.CachedTerminalStartEnergy == startEnergy)
+            {
+                return node.CachedTerminalScore;
+            }
+            double score = EvaluateTerminalBeamScore(cs, actor, startEnergy, node);
+            if (node != null)
+            {
+                node.CachedTerminalScore = score;
+                node.CachedTerminalStartEnergy = startEnergy;
+                node.HasCachedTerminalScore = true;
+            }
+            return score;
         }
 
         /// <summary>
@@ -4576,6 +4595,7 @@ namespace AiTeammate
         public static double EvaluateTerminalBeamScore(CombatState cs, Player actor, int startEnergy, BeamNode node)
         {
             if (node == null) return -9999.0;
+            var rcTerm = LearnedValueStore.GetActiveBeamRootCache(cs);
 
             double simDamage = 0.0;
             int killCount = 0;
@@ -4612,6 +4632,21 @@ namespace AiTeammate
             double heistBonus = 0.0;
             bool infestedAliveOrSpawned = false;
 
+            int livingPlayerCount178 = 0;
+            if (rcTerm != null && rcTerm.LivingPlayerCount > 0)
+            {
+                livingPlayerCount178 = rcTerm.LivingPlayerCount;
+            }
+            else
+            {
+                if (cs != null && cs.Players != null)
+                {
+                    for (int lp = 0; lp < cs.Players.Count; lp++)
+                        if (cs.Players[lp] != null && cs.Players[lp].Creature != null && cs.Players[lp].Creature.IsAlive) livingPlayerCount178++;
+                }
+                if (livingPlayerCount178 <= 0) livingPlayerCount178 = 1;
+            }
+
             if (cs != null && cs.Enemies != null)
             {
                 for (int i = 0; i < cs.Enemies.Count; i++)
@@ -4637,13 +4672,6 @@ namespace AiTeammate
                     // #5.178: damage removed by Strength loss must be credited as real mitigation,
                     // on every hit and for every living player (co-op teammate included).
                     double strengthPreventedHere = 0.0;
-                    int livingPlayerCount178 = 0;
-                    if (cs != null && cs.Players != null)
-                    {
-                        for (int lp = 0; lp < cs.Players.Count; lp++)
-                            if (cs.Players[lp] != null && cs.Players[lp].Creature != null && cs.Players[lp].Creature.IsAlive) livingPlayerCount178++;
-                    }
-                    if (livingPlayerCount178 <= 0) livingPlayerCount178 = 1;
                     bool existingWeak = LearnedValueStore.HasPowerEntry(e, "WEAK");
                     bool simWeak = node.Sim != null && node.Sim.SimAddedWeak.Contains(e) && !existingWeak;
                     int simStrGain = (node.Sim != null && node.Sim.SimEnemyStrengthDelta.ContainsKey(e)) ? node.Sim.SimEnemyStrengthDelta[e] : 0;
@@ -4788,9 +4816,17 @@ namespace AiTeammate
                     int cumWithout = Math.Max(0, basePoison) * (Math.Max(0, basePoison) + 1) / 2;
                     int marginalCum = Math.Max(0, Math.Min(remainingHp, cumWith) - Math.Min(remainingHp, cumWithout));
                     int dmgWith = LearnedValueStore.EstimatePoisonDamageNextTurn(pe, node.Sim);
-                    var noPoisonSim = node.Sim.Clone();
-                    noPoisonSim.SimPoisonAdded[pe] = 0;
-                    int dmgWithout = LearnedValueStore.EstimatePoisonDamageNextTurn(pe, noPoisonSim);
+                    int savedPoisonAdded = added;
+                    node.Sim.SimPoisonAdded[pe] = 0;
+                    int dmgWithout;
+                    try
+                    {
+                        dmgWithout = LearnedValueStore.EstimatePoisonDamageNextTurn(pe, node.Sim);
+                    }
+                    finally
+                    {
+                        node.Sim.SimPoisonAdded[pe] = savedPoisonAdded;
+                    }
                     int marginalNext = Math.Max(0, Math.Min(remainingHp, dmgWith) - Math.Min(remainingHp, dmgWithout));
                     poisonTerminalValue += marginalCum * 0.70 + marginalNext * 0.85;
                 }
@@ -5223,33 +5259,50 @@ namespace AiTeammate
             double dummyRushBonus179 = 0.0;
             if (cs != null && cs.Enemies != null && !boardCleared)
             {
-                int hitsOnBoard179 = Math.Max(1, LearnedValueStore.CountIncomingPoweredAttackHits(cs));
-                for (int pe179 = 0; pe179 < cs.Enemies.Count; pe179++)
+                bool useStaticEnemyCache179 = (rcTerm != null && rcTerm.HasEnemyStaticFlags);
+                if (!useStaticEnemyCache179 || rcTerm.HasAnyPaperCutsOrStabsOrDummy)
                 {
-                    Creature pe = cs.Enemies[pe179];
-                    if (pe == null || !pe.IsAlive || pe.CurrentHp <= 0) continue;
-                    int peExtra = (node.Sim != null && node.Sim.SimExtraDamage.ContainsKey(pe)) ? node.Sim.SimExtraDamage[pe] : 0;
-                    int peHp = pe.CurrentHp + Math.Max(0, pe.Block) - peExtra;
-                    int dummy179 = LearnedValueStore.GetPowerAmountExact(pe, "BATTLEWORN_DUMMY_TIME_LIMIT_POWER", "BattlewornDummyTimeLimitPower");
-                    if (dummy179 > 0 && dummy179 <= 2)
+                    int hitsOnBoard179 = Math.Max(1, (rcTerm != null && rcTerm.HasIncomingPoweredAttackHits)
+                        ? rcTerm.IncomingPoweredAttackHits
+                        : LearnedValueStore.CountIncomingPoweredAttackHits(cs));
+                    for (int pe179 = 0; pe179 < cs.Enemies.Count; pe179++)
                     {
-                        // #5.179 Task 2.2(12): the timed dummy ESCAPES and the reward is lost, so any
-                        // damage that can still land this turn is worth far more than usual.
-                        dummyRushBonus179 += 40.0 + (3 - dummy179) * 18.0;
-                    }
-                    bool attacking = LearnedValueStore.IsEnemyAttacking(pe);
-                    if (!attacking) continue;
-                    int paperAmt = LearnedValueStore.GetPowerAmountExact(pe, "PAPER_CUTS_POWER", "PaperCutsPower");
-                    int stabsAmt = LearnedValueStore.GetPowerAmountExact(pe, "PAINFUL_STABS_POWER", "PainfulStabsPower");
-                    if (paperAmt > 0 && netHpLoss > 0.0)
-                    {
-                        int segs = Math.Max(1, Math.Min(hitsOnBoard179, (int)Math.Ceiling(unblockedPowered + unblockedUnpowered)));
-                        paperCutsPenalty179 += 45.0 * segs + paperAmt * 6.0;
-                    }
-                    if (stabsAmt > 0 && netHpLoss > 0.0)
-                    {
-                        int segs = Math.Max(1, Math.Min(hitsOnBoard179, (int)Math.Ceiling(unblockedPowered + unblockedUnpowered)));
-                        painfulStabsPenalty179 += 14.0 * segs + stabsAmt * 2.0;
+                        Creature pe = cs.Enemies[pe179];
+                        if (pe == null || !pe.IsAlive || pe.CurrentHp <= 0) continue;
+                        int dummy179 = 0;
+                        int paperAmt = 0;
+                        int stabsAmt = 0;
+                        if (useStaticEnemyCache179)
+                        {
+                            if (rcTerm.EnemyDummyTimeLimitMap != null) rcTerm.EnemyDummyTimeLimitMap.TryGetValue(pe, out dummy179);
+                            if (rcTerm.EnemyPaperCutsMap != null) rcTerm.EnemyPaperCutsMap.TryGetValue(pe, out paperAmt);
+                            if (rcTerm.EnemyPainfulStabsMap != null) rcTerm.EnemyPainfulStabsMap.TryGetValue(pe, out stabsAmt);
+                        }
+                        else
+                        {
+                            dummy179 = LearnedValueStore.GetPowerAmountExact(pe, "BATTLEWORN_DUMMY_TIME_LIMIT_POWER", "BattlewornDummyTimeLimitPower");
+                            if (LearnedValueStore.IsEnemyAttacking(pe))
+                            {
+                                paperAmt = LearnedValueStore.GetPowerAmountExact(pe, "PAPER_CUTS_POWER", "PaperCutsPower");
+                                stabsAmt = LearnedValueStore.GetPowerAmountExact(pe, "PAINFUL_STABS_POWER", "PainfulStabsPower");
+                            }
+                        }
+                        if (dummy179 > 0 && dummy179 <= 2)
+                        {
+                            // #5.179 Task 2.2(12): the timed dummy ESCAPES and the reward is lost, so any
+                            // damage that can still land this turn is worth far more than usual.
+                            dummyRushBonus179 += 40.0 + (3 - dummy179) * 18.0;
+                        }
+                        if (paperAmt > 0 && netHpLoss > 0.0)
+                        {
+                            int segs = Math.Max(1, Math.Min(hitsOnBoard179, (int)Math.Ceiling(unblockedPowered + unblockedUnpowered)));
+                            paperCutsPenalty179 += 45.0 * segs + paperAmt * 6.0;
+                        }
+                        if (stabsAmt > 0 && netHpLoss > 0.0)
+                        {
+                            int segs = Math.Max(1, Math.Min(hitsOnBoard179, (int)Math.Ceiling(unblockedPowered + unblockedUnpowered)));
+                            painfulStabsPenalty179 += 14.0 * segs + stabsAmt * 2.0;
+                        }
                     }
                 }
             }
@@ -5406,7 +5459,6 @@ namespace AiTeammate
             {
                 foreach (var abKv in node.Sim.SimAllyAddedBlock) simSingleAllyBlkTotal += Math.Max(0, abKv.Value);
             }
-            var rcTerm = LearnedValueStore.GetActiveBeamRootCache(cs);
             if (node.Sim != null && (node.Sim.SimTeamBlockGained > 0 || simSingleAllyBlkTotal > 0))
             {
                 allySupportTerm += (node.Sim.SimTeamBlockGained + simSingleAllyBlkTotal) * 1.45;
@@ -5519,13 +5571,26 @@ namespace AiTeammate
             {
                 if (actor != null)
                 {
-                    if (LearnedValueStore.HasRelicExact(actor, "BLACK_BLOOD", "BlackBlood")) sustainBudget178 += 12.0;
-                    else if (LearnedValueStore.HasRelicExact(actor, "BURNING_BLOOD", "BurningBlood")) sustainBudget178 += 6.0;
-                    if (LearnedValueStore.HasRelicExact(actor, "BLOOD_VIAL", "BloodVial")) sustainBudget178 += 2.0;
-                    if (LearnedValueStore.HasRelicExact(actor, "BATH_TOWEL", "BathTowel")) sustainBudget178 += 8.0;
+                    if (rcTerm != null && rcTerm.HasActorRelicFlags && object.ReferenceEquals(rcTerm.ActorRef, actor))
+                    {
+                        if (rcTerm.ActorHasBlackBlood) sustainBudget178 += 12.0;
+                        else if (rcTerm.ActorHasBurningBlood) sustainBudget178 += 6.0;
+                        if (rcTerm.ActorHasBloodVial) sustainBudget178 += 2.0;
+                        if (rcTerm.ActorHasBathTowel) sustainBudget178 += 8.0;
+                    }
+                    else
+                    {
+                        if (LearnedValueStore.HasRelicExact(actor, "BLACK_BLOOD", "BlackBlood")) sustainBudget178 += 12.0;
+                        else if (LearnedValueStore.HasRelicExact(actor, "BURNING_BLOOD", "BurningBlood")) sustainBudget178 += 6.0;
+                        if (LearnedValueStore.HasRelicExact(actor, "BLOOD_VIAL", "BloodVial")) sustainBudget178 += 2.0;
+                        if (LearnedValueStore.HasRelicExact(actor, "BATH_TOWEL", "BathTowel")) sustainBudget178 += 8.0;
+                    }
                 }
             }
-            catch { }
+            catch (Exception exSus1)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Terminal] sustainBudget178 probe failed: " + exSus1.Message);
+            }
             double excessHpLossPenalty178 = 0.0;
             bool corePowerOpened178 = node.Sim != null && node.Sim.SimPowerInvestmentValue >= 60.0;
             if (netHpLoss > sustainBudget178 && netHpLoss >= 10.0
@@ -5614,15 +5679,30 @@ namespace AiTeammate
                     {
                         if (actor != null)
                         {
-                            if (LearnedValueStore.HasRelicExact(actor, "BLACK_BLOOD", "BlackBlood")) sustainBudget += 12.0;
-                            else if (LearnedValueStore.HasRelicExact(actor, "BURNING_BLOOD", "BurningBlood")) sustainBudget += 6.0;
-                            if (LearnedValueStore.HasRelicExact(actor, "BLOOD_VIAL", "BloodVial")) sustainBudget += 2.0;
-                            if (LearnedValueStore.HasRelicExact(actor, "BATH_TOWEL", "BathTowel")) sustainBudget += 8.0;
-                            if (hpAfterRatio <= 0.50 && LearnedValueStore.HasRelicExact(actor, "MEAT_ON_THE_BONE", "MeatOnTheBone"))
-                                sustainBudget += 12.0;
+                            if (rcTerm != null && rcTerm.HasActorRelicFlags && object.ReferenceEquals(rcTerm.ActorRef, actor))
+                            {
+                                if (rcTerm.ActorHasBlackBlood) sustainBudget += 12.0;
+                                else if (rcTerm.ActorHasBurningBlood) sustainBudget += 6.0;
+                                if (rcTerm.ActorHasBloodVial) sustainBudget += 2.0;
+                                if (rcTerm.ActorHasBathTowel) sustainBudget += 8.0;
+                                if (hpAfterRatio <= 0.50 && rcTerm.ActorHasMeatOnTheBone)
+                                    sustainBudget += 12.0;
+                            }
+                            else
+                            {
+                                if (LearnedValueStore.HasRelicExact(actor, "BLACK_BLOOD", "BlackBlood")) sustainBudget += 12.0;
+                                else if (LearnedValueStore.HasRelicExact(actor, "BURNING_BLOOD", "BurningBlood")) sustainBudget += 6.0;
+                                if (LearnedValueStore.HasRelicExact(actor, "BLOOD_VIAL", "BloodVial")) sustainBudget += 2.0;
+                                if (LearnedValueStore.HasRelicExact(actor, "BATH_TOWEL", "BathTowel")) sustainBudget += 8.0;
+                                if (hpAfterRatio <= 0.50 && LearnedValueStore.HasRelicExact(actor, "MEAT_ON_THE_BONE", "MeatOnTheBone"))
+                                    sustainBudget += 12.0;
+                            }
                         }
                     }
-                    catch { }
+                    catch (Exception exSus2)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Terminal] sustainBudget probe failed: " + exSus2.Message);
+                    }
                     double sustainRelief = 0.0;
                     if (sustainBudget > 0.0 && netTrade > 0.0)
                     {
@@ -5722,7 +5802,11 @@ namespace AiTeammate
                 bool hasConv5199 = FoolDraftPolicy5_199.ActorHasSadnessConverter(actor);
                 bool savedLethal5199 = totalBlk > 0.0 && remainingIncoming >= actorHp && netHpLoss < actorHp;
                 bool bossOrElite5199 = false;
-                if (cs != null && cs.Enemies != null)
+                if (rcTerm != null && rcTerm.HasEnemyStaticFlags)
+                {
+                    bossOrElite5199 = rcTerm.BossOrElite5199;
+                }
+                else if (cs != null && cs.Enemies != null)
                 {
                     for (int ei5199 = 0; ei5199 < cs.Enemies.Count; ei5199++)
                     {
@@ -5740,15 +5824,27 @@ namespace AiTeammate
             {
                 bool hasKd5236 = false;
                 bool addedVulnKd5236 = false;
-                for (int kdi = 0; kdi < cs.Enemies.Count; kdi++)
+                if (rcTerm != null && rcTerm.HasKnowledgeDemonChecked)
                 {
-                    Creature kde = cs.Enemies[kdi];
-                    if (kde == null || !kde.IsAlive || kde.CurrentHp <= 0) continue;
-                    if (Act2BossTactics5_200.IsKnowledgeDemon(kde))
+                    Creature kdeCached = rcTerm.KnowledgeDemonCreature;
+                    if (kdeCached != null)
                     {
                         hasKd5236 = true;
-                        if (node.Sim != null && node.Sim.SimAddedVulnerable.Contains(kde)) addedVulnKd5236 = true;
-                        break;
+                        if (node.Sim != null && node.Sim.SimAddedVulnerable.Contains(kdeCached)) addedVulnKd5236 = true;
+                    }
+                }
+                else
+                {
+                    for (int kdi = 0; kdi < cs.Enemies.Count; kdi++)
+                    {
+                        Creature kde = cs.Enemies[kdi];
+                        if (kde == null || !kde.IsAlive || kde.CurrentHp <= 0) continue;
+                        if (Act2BossTactics5_200.IsKnowledgeDemon(kde))
+                        {
+                            hasKd5236 = true;
+                            if (node.Sim != null && node.Sim.SimAddedVulnerable.Contains(kde)) addedVulnKd5236 = true;
+                            break;
+                        }
                     }
                 }
                 if (hasKd5236)
@@ -6453,7 +6549,9 @@ namespace AiTeammate
         public static string ResolveBotActorTag(bool isHeadlessActive, ulong netId)
         {
             if (netId == 1UL) return "P1";
-            if (isHeadlessActive && netId >= 2UL)
+            // Directive #5.332 (B-1): Isolate every managed AI by netId in both rendered and headless modes.
+            // 2P (netId == 2UL) still maps to "P2" for backward compatibility.
+            if (netId >= 2UL)
             {
                 return string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", netId);
             }
@@ -7521,7 +7619,7 @@ namespace AiTeammate
             for (int i = 0; i < pool.Count; i++)
             {
                 var node = pool[i];
-                double sc = EvaluateTerminalBeamScore(cs, p2, startEnergy, node);
+                double sc = GetCachedTerminalBeamScore(cs, p2, startEnergy, node);
                 string key = BuildCanonicalRerankStateKey(cs, p2, node);
                 KeyValuePair<BeamNode, double> existing;
                 if (!dedup.TryGetValue(key, out existing) || sc > existing.Value)
@@ -8052,7 +8150,7 @@ namespace AiTeammate
             BeamNode bestComplete = beam[0];
             // #5.169: the bare "play nothing" node, kept for the potion survival exemption.
             BeamNode rootNode = beam[0];
-            double bestCompleteTerminal = EvaluateTerminalBeamScore(cs, p2, startEnergy, bestComplete);
+            double bestCompleteTerminal = GetCachedTerminalBeamScore(cs, p2, startEnergy, bestComplete);
             var allCandidateNodes = new List<BeamNode>();
             var visitedStates = new Dictionary<long, double>();
             visitedStates[BuildBeamStateHash(cs, p2, beam[0])] = bestCompleteTerminal;
@@ -8113,7 +8211,7 @@ namespace AiTeammate
             var cands = ExpandCandidates(cs, p2, node.Sim, node.Used, node.UsedPotionSlots, node.Steps.Count);
             if (cands.Count == 0)
             {
-                double termNode = EvaluateTerminalBeamScore(cs, p2, state.StartEnergy, node);
+                double termNode = GetCachedTerminalBeamScore(cs, p2, state.StartEnergy, node);
                 if (termNode > state.BestCompleteTerminal)
                 {
                     state.BestCompleteTerminal = termNode;
@@ -8317,7 +8415,7 @@ namespace AiTeammate
                     Sim = nextSim
                 };
                 state.NodesEvaluated++;
-                double termChild = EvaluateTerminalBeamScore(cs, p2, state.StartEnergy, child);
+                double termChild = GetCachedTerminalBeamScore(cs, p2, state.StartEnergy, child);
                 long stateKey = BuildBeamStateHash(cs, p2, child);
                 double prevBest;
                 // #5.169: a potion's payoff is DEFERRED — its own step terminal is negative
@@ -8357,8 +8455,8 @@ namespace AiTeammate
             int startEnergy = state.StartEnergy;
             state.NextBeam.Sort(delegate(BeamNode a, BeamNode b)
             {
-                return EvaluateTerminalBeamScore(cs, p2, startEnergy, b)
-                    .CompareTo(EvaluateTerminalBeamScore(cs, p2, startEnergy, a));
+                return GetCachedTerminalBeamScore(cs, p2, startEnergy, b)
+                    .CompareTo(GetCachedTerminalBeamScore(cs, p2, startEnergy, a));
             });
             if (state.NextBeam.Count > state.MaxBeamWidth)
             {
@@ -8395,13 +8493,13 @@ namespace AiTeammate
             if (!ActorHasEmergencySurvival(cs, p2))
             {
                 BeamNode bestNoPotion = rootNode;
-                double bestNoPotionScore = EvaluateTerminalBeamScore(cs, p2, startEnergy, rootNode);
+                double bestNoPotionScore = GetCachedTerminalBeamScore(cs, p2, startEnergy, rootNode);
                 for (int ci = 0; ci < allCandidateNodes.Count; ci++)
                 {
                     var cand0 = allCandidateNodes[ci];
                     if (cand0 == null) continue;
                     if (cand0.Sim != null && cand0.Sim.SimPotionsUsedCount > 0) continue;
-                    double s0 = EvaluateTerminalBeamScore(cs, p2, startEnergy, cand0);
+                    double s0 = GetCachedTerminalBeamScore(cs, p2, startEnergy, cand0);
                     if (s0 > bestNoPotionScore)
                     {
                         bestNoPotionScore = s0;
@@ -8419,7 +8517,7 @@ namespace AiTeammate
                         if (cand1 == null || cand1.Sim == null || cand1.Sim.SimPotionsUsedCount <= 0) continue;
                         if (!DoesBeamNodeSurvive(cs, p2, cand1)) continue;
                         // Waive the conservation cost: this line is the one that lives.
-                        double s1 = EvaluateTerminalBeamScore(cs, p2, startEnergy, cand1) + cand1.Sim.SimPotionOpportunityCost;
+                        double s1 = GetCachedTerminalBeamScore(cs, p2, startEnergy, cand1) + cand1.Sim.SimPotionOpportunityCost;
                         if (s1 > potionSaveScore)
                         {
                             potionSaveScore = s1;
@@ -8664,7 +8762,7 @@ namespace AiTeammate
             PerfDiagTracker.RecordBeamSearch(elapsedMs, state.NodesEvaluated);
             // #5.152 Capture SearchTreeDebugSnapshot for live Godot inspector UI
             SearchTreeDebugSnapshot capturedSnap = null;
-            if (FlowCoordinator.ShowSearchTreeUi || HeadlessClimbRuntime.IsHeadlessActive)
+            if (FlowCoordinator.ShowSearchTreeUi)
             {
                 try
                 {
@@ -9777,7 +9875,7 @@ namespace AiTeammate
                 PostSimCandidateFeatures5_313.PostSimCandidateSummary psSummary;
                 PostSimCandidateFeatures5_313.ExtractCandidateFeatures(cs, actor, cand, candFeat, out psSummary);
 
-                double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : EvaluateTerminalBeamScore(cs, actor, startEnergy, cand);
+                double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : GetCachedTerminalBeamScore(cs, actor, startEnergy, cand);
                 double nnueRaw = 0.0;
                 double nnueW = 0.0;
                 if (nnueOn)
@@ -9932,7 +10030,7 @@ namespace AiTeammate
                 double hpPen = candNet * hpLossWeight;
                 double ovBlkPen = ComputePureOverblockPenalty(candInc, baseBlk, candBlk, hasSynergy, false, 1);
                 double remEnPen = (cand.Steps != null && cand.Steps.Count > 0) ? Math.Max(0, cand.Energy) * 6.0 : 0.0;
-                double baseScore = (displayScores != null && i < displayScores.Count) ? displayScores[i] : EvaluateTerminalBeamScore(cs, actor, startEnergy, cand);
+                double baseScore = (displayScores != null && i < displayScores.Count) ? displayScores[i] : GetCachedTerminalBeamScore(cs, actor, startEnergy, cand);
 
                 double nnueRaw = 0.0;
                 double nnueW = 0.0;
@@ -10050,7 +10148,7 @@ namespace AiTeammate
             }
             pool.Sort(delegate(BeamNode a, BeamNode b)
             {
-                return EvaluateTerminalBeamScore(cs, actor, startEnergy, b).CompareTo(EvaluateTerminalBeamScore(cs, actor, startEnergy, a));
+                return GetCachedTerminalBeamScore(cs, actor, startEnergy, b).CompareTo(GetCachedTerminalBeamScore(cs, actor, startEnergy, a));
             });
 
             int baseActorBlock = (actor != null && actor.Creature != null) ? actor.Creature.Block : 0;
@@ -10090,7 +10188,7 @@ namespace AiTeammate
                 int finalBlk = baseActorBlock + (node.Sim != null ? node.Sim.SimActorBlock : 0) + orbBlk;
                 int blkGain = Math.Max(0, finalBlk - baseActorBlock);
                 double netHpLoss = Math.Max(0.0, totalEnemyIncomingRoot - finalBlk);
-                double termSc = EvaluateTerminalBeamScore(cs, actor, startEnergy, node);
+                double termSc = GetCachedTerminalBeamScore(cs, actor, startEnergy, node);
                 int lineRemE = (node.Sim != null) ? Math.Max(0, node.Sim.SimEnergy) : startEnergy;
                 int lineSpentE = Math.Max(0, startEnergy - lineRemE);
                 snap.TopLines.Add(new SearchTreeCandidateLine
