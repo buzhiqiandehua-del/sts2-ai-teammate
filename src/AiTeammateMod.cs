@@ -1848,7 +1848,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.5.1 — 2026-12-22 Mobile Smoothness Phase 2 & 3 (SessionLease Refcount + Lock-Free Dispose, Async ONNX Offload for Shop/Card/Relic, 6-8ms Cross-Frame Beam Search Time-Slicing)");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.5.2 — 2026-12-24 Multi-AI & Hybrid End-Turn Hotfix (Broadcast Buffer Isolation, PhaseOneFlush Watchdog, B-1/B-2/C-1..C-6 Isolation, 2.8x Zero-Drift Beam Caching & Viewport Tree Guard)");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -3130,6 +3130,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     // Directive #5.48 Priority 1 & #5.57: Pass __instance so gate excludes it from in-flight check
                     if (!HeadlessClimbRuntime.IsHeadlessActive && botEnd != null && !TurnCoordinator.CheckP2EndTurnGate(botEnd, "EndPlayerTurnAction.ExecuteAction", __instance))
                     {
+                        // Directive #5.332 (C-1): Roll back this bot's end-turn ledger so it can retry cleanly.
+                        TurnCoordinator.ClearPerBotEndTurnStateForBot(botEnd.NetId, "endturn-exec-gate-rejected");
                         __result = Task.CompletedTask;
                         return false;
                     }
@@ -3155,6 +3157,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
 
                 if (!HeadlessClimbRuntime.IsHeadlessActive &&
+                    !TurnCoordinator.ShouldUseMultiBotSerialEngine() &&
                     __instance != null && __instance.OwnerId == TurnCoordinator.GetPlayer2NetId() &&
                     !TurnCoordinator.P2ZeroActionProtectionFinalizedThisTurn && TurnCoordinator.P2PlayedCardsThisTurn == 0)
                 {
@@ -3196,8 +3199,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
 
                 // Directive #4.0: Hold switch gate - if Hold is disabled, pass through directly (直通)
-
-                if (!TurnCoordinator.HoldEnabled) return true;
+                // Directive #5.332 (C-3): Legacy single-bot Hold gate does not apply to multi-bot serial engine.
+                if (!TurnCoordinator.HoldEnabled || TurnCoordinator.ShouldUseMultiBotSerialEngine()) return true;
 
                 if (!TurnCoordinator.IsInCombat()) return true;
 
@@ -5718,6 +5721,8 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
                     // Directive #5.48 Priority 1: Pass action to gate
                     if (botTarget != null && !TurnCoordinator.CheckP2EndTurnGate(botTarget, "ActionQueueSynchronizer.RequestEnqueue", action))
                     {
+                        // Directive #5.332 (C-1): Roll back this bot's end-turn ledger so it never sticks at already-enqueued.
+                        TurnCoordinator.ClearPerBotEndTurnStateForBot(actionOwner, "request-enqueue-gate-rejected");
                         return false;
                     }
                 }
@@ -5740,7 +5745,14 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
                             return false;
                         }
                         bool queued = HybridVirtualPeerPump.EnqueueBotActionToHost(resolvedBotId, action, "ActionQueueOwnerPatch");
-                        if (!queued) TryCancelAction(action);
+                        if (!queued)
+                        {
+                            if (action is MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction)
+                            {
+                                TurnCoordinator.ClearPerBotEndTurnStateForBot(resolvedBotId, "hybrid-enqueue-failed");
+                            }
+                            TryCancelAction(action);
+                        }
                         return false;
                     }
 
@@ -9114,7 +9126,22 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
             {
                 TurnCoordinator.MarkP1RestoreAfterP2Scope("on-ended-turn-p" + endedOwner);
                 GD.Print(string.Format("[AiTeammate][Coord] OnEndedTurnLocallyPostfix owner=P{0} restore-deferred scopeDepth={1}", endedOwner, TurnCoordinator.P2ActionSenderScopeDepth));
-                if (TurnCoordinator.P2ActionSenderScopeDepth > 0 && !TurnCoordinator.IsPlayer2ActionInFlight(false))
+                bool allLivingAiEnded = true;
+                CombatManager cmBotEnd = CombatManager.Instance;
+                CombatState stBotEnd = cmBotEnd != null ? cmBotEnd.DebugOnlyGetState() : null;
+                if (cmBotEnd != null && stBotEnd != null && stBotEnd.Players != null)
+                {
+                    for (int bi = 0; bi < stBotEnd.Players.Count; bi++)
+                    {
+                        Player bp = stBotEnd.Players[bi];
+                        if (bp != null && LocalSquadManager5_209.IsAiBot(bp) && bp.Creature != null && bp.Creature.IsAlive && !cmBotEnd.IsPlayerReadyToEndTurn(bp))
+                        {
+                            allLivingAiEnded = false;
+                            break;
+                        }
+                    }
+                }
+                if (allLivingAiEnded && TurnCoordinator.P2ActionSenderScopeDepth > 0 && !TurnCoordinator.IsPlayer2ActionInFlight(false))
                 {
                     TurnCoordinator.ResetState("OnEndedTurnLocally:P" + endedOwner + "End");
                 }
@@ -9165,8 +9192,20 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
             {
                 var cmP1End = CombatManager.Instance;
                 var stP1End = cmP1End != null ? cmP1End.DebugOnlyGetState() : null;
-                Player p2NowEnd = (stP1End != null && stP1End.Players != null && stP1End.Players.Count > 1) ? stP1End.Players[stP1End.Players.Count - 1] : null;
-                if (p2NowEnd != null && cmP1End != null && !cmP1End.IsPlayerReadyToEndTurn(p2NowEnd))
+                bool anyLivingBotUnready = false;
+                if (cmP1End != null && stP1End != null && stP1End.Players != null)
+                {
+                    for (int bi = 0; bi < stP1End.Players.Count; bi++)
+                    {
+                        Player bp = stP1End.Players[bi];
+                        if (bp != null && LocalSquadManager5_209.IsAiBot(bp) && bp.Creature != null && bp.Creature.IsAlive && !cmP1End.IsPlayerReadyToEndTurn(bp))
+                        {
+                            anyLivingBotUnready = true;
+                            break;
+                        }
+                    }
+                }
+                if (anyLivingBotUnready)
                 {
                     GD.Print("[AiTeammate][Coord] on-ended-turn-locally p1-ended-mid-round: preserving P2 turn state turn=" + TurnCoordinator.TurnNumber);
                     RestorePlayer1ControlIfActive("wakuu-p1-restore-after-p1-end", true);

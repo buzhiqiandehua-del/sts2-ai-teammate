@@ -360,9 +360,11 @@ def main() -> int:
           "Static #6: BattleTraceCardPlayPatch early-returns & caches _card FieldInfo")
 
     idx_phase = duo_src.find("bool inPhaseOne = cm.EndingPlayerTurnPhaseOne")
-    idx_humans = duo_src.find("var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);", idx_phase - 600 if idx_phase > 600 else 0)
+    idx_humans = duo_src.find("var livingHumans = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf);", idx_phase - 600 if idx_phase > 600 else 0)
+    if idx_humans < 0:
+        idx_humans = duo_src.find("var livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);", idx_phase - 600 if idx_phase > 600 else 0)
     check(0 < idx_phase < idx_humans,
-          "Static #6: CheckEndTurnPhaseOneWatchdog evaluates inPhaseOne before GetLivingHumanPlayers")
+          "Static #6: CheckEndTurnPhaseOneWatchdog evaluates inPhaseOne before FillLivingHumanPlayers/GetLivingHumanPlayers")
 
     # 3. Compile & run C# Test5312Runner against an isolated temp copy of AiTeammate.dll
     with tempfile.TemporaryDirectory(prefix="test5312_") as tmp_str:

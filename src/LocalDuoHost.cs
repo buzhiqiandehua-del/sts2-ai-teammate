@@ -499,23 +499,34 @@ namespace AiTeammate
 
         private void DispatchMessageFromBot(NetMessageBus bus, ulong senderNetId, INetMessage msg)
         {
-            MethodInfo genericSerialize = typeof(LocalLoopbackTestNetHost).GetMethod("SerializeTyped", BindingFlags.Instance | BindingFlags.NonPublic);
-            MethodInfo concrete = genericSerialize.MakeGenericMethod(msg.GetType());
-            byte[] packet = (byte[])concrete.Invoke(this, new object[] { bus, senderNetId, msg });
+            byte[] packet = SerializeBotPacket(senderNetId, msg);
             if (packet == null || packet.Length == 0) return;
 
             _service.OnPacketReceived(senderNetId, packet, msg.Mode, 0);
         }
 
+        private byte[] SerializeBotPacket(ulong senderNetId, INetMessage msg)
+        {
+            if (msg == null || senderNetId == 0UL) return null;
+            lock (_queueLock)
+            {
+                _botWriter.Reset();
+                int msgId = MessageTypes.ToId(msg);
+                _botWriter.WriteByte((byte)msgId, 8);
+                _botWriter.WriteULong(senderNetId, 64);
+                msg.Serialize(_botWriter);
+                int len = _botWriter.BytePosition;
+                if (len <= 0 || _botWriter.Buffer == null || _botWriter.Buffer.Length < len) return null;
+                byte[] slice = new byte[len];
+                Buffer.BlockCopy(_botWriter.Buffer, 0, slice, 0, len);
+                return slice;
+            }
+        }
+
         private byte[] SerializeTyped<T>(NetMessageBus bus, ulong senderNetId, T msg) where T : INetMessage
         {
-            _botWriter.Reset();
-            int len = 0;
-            byte[] buf = bus.SerializeMessage<T>(senderNetId, msg, out len);
-            if (buf == null || len <= 0) return null;
-            byte[] slice = new byte[len];
-            Buffer.BlockCopy(buf, 0, slice, 0, len);
-            return slice;
+            // Directive #5.332 (Issue #6): Always use isolated _botWriter, never host bus.SerializeMessage<T>.
+            return SerializeBotPacket(senderNetId, msg);
         }
 
         public override void SetHostIsClosed(bool isClosed)
@@ -525,19 +536,23 @@ namespace AiTeammate
 
         public override void SendMessageToClient(ulong peerId, byte[] bytes, int length, NetTransferMode mode, int channel)
         {
-            if (!_botNetIds.Contains(peerId) || bytes == null || length <= 0) return;
-            HandleHostBytesToBot(peerId, bytes, length);
+            if (!_botNetIds.Contains(peerId) || bytes == null || length <= 0 || bytes.Length < length) return;
+            byte[] packetCopy = new byte[length];
+            Buffer.BlockCopy(bytes, 0, packetCopy, 0, length);
+            HandleHostBytesToBot(peerId, packetCopy, length);
         }
 
         public override void SendMessageToAll(byte[] bytes, int length, NetTransferMode mode, int channel)
         {
-            if (bytes == null || length <= 0) return;
+            if (bytes == null || length <= 0 || bytes.Length < length) return;
+            byte[] packetCopy = new byte[length];
+            Buffer.BlockCopy(bytes, 0, packetCopy, 0, length);
             for (int i = 0; i < _botNetIds.Count; i++)
             {
                 ulong botId = _botNetIds[i];
                 if (_peerIds.Contains(botId))
                 {
-                    HandleHostBytesToBot(botId, bytes, length);
+                    HandleHostBytesToBot(botId, packetCopy, length);
                 }
             }
         }
@@ -793,6 +808,23 @@ namespace AiTeammate
                 });
                 LocalDuoHost.LogInfo(string.Format("[AiTeammate][LocalDuo] Watchdog resent RequestEnqueueActionMessage(NetReadyToBeginEnemyTurnAction) bot={0} loc={1} key={2}", botId, _lastEnemyTurnReadyLoc, dedupKey));
             }
+            return true;
+        }
+
+        public bool TryForceSendEnemyTurnReadyForBot(ulong botId, string reason)
+        {
+            if (!_isConnected || botId == 0UL || !_botNetIds.Contains(botId)) return false;
+            RunLocation loc = _hasLastEnemyTurnReadyLoc ? _lastEnemyTurnReadyLoc : GetCurrentActionLocation();
+            string dedupKey = botId + ":" + BuildEnemyTurnReadyKey(loc);
+            _repliedReadyEnemyTurnKeys.Add(dedupKey);
+            EnqueueBotMessage(botId, new RequestEnqueueActionMessage
+            {
+                action = new NetReadyToBeginEnemyTurnAction(),
+                location = loc
+            });
+            BattleTraceRecorder.SafePrint(string.Format(
+                "[AiTeammate][LocalDuo] Watchdog force-sent RequestEnqueueActionMessage(NetReadyToBeginEnemyTurnAction) bot={0} reason={1} loc={2} key={3}",
+                botId, reason ?? "flush-watchdog", loc, dedupKey));
             return true;
         }
 
@@ -1120,10 +1152,47 @@ namespace AiTeammate
 
         private static long _endTurnPhaseOneWaitStartTicks;
         private static long _endTurnPhaseOneLastResendTicks;
+        private static long _endTurnPhaseOneFlushWaitStartTicks;
+        private static int _endTurnPhaseOneFlushTrackedRound = -1;
+        private static readonly Dictionary<ulong, long> _endTurnPhaseOneFlushLastResendByBot = new Dictionary<ulong, long>();
+        private static readonly Dictionary<ulong, int> _endTurnPhaseOneFlushResendCountByBot = new Dictionary<ulong, int>();
+        private static readonly List<Player> _reusableFlushMissingBotsBuf = new List<Player>(4);
+        private static readonly FieldInfo _fieldCmTurnState = typeof(CombatManager).GetField("_turnState", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly PropertyInfo _propTsPlayersReadyToBeginEnemyTurn =
+            typeof(CombatManager).Assembly.GetType("MegaCrit.Sts2.Core.Combat.CombatTurnState") != null
+                ? typeof(CombatManager).Assembly.GetType("MegaCrit.Sts2.Core.Combat.CombatTurnState").GetProperty("PlayersReadyToBeginEnemyTurn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                : null;
+        private const long EndTurnPhaseOneFlushThresholdMs = 3500L;
+        private const int EndTurnPhaseOneFlushMaxRetriesPerBotPerRound = 2;
+
+        private static void ResetEndTurnPhaseOneFlushWatchdogState()
+        {
+            _endTurnPhaseOneFlushWaitStartTicks = 0;
+            _endTurnPhaseOneFlushTrackedRound = -1;
+            _endTurnPhaseOneFlushLastResendByBot.Clear();
+            _endTurnPhaseOneFlushResendCountByBot.Clear();
+        }
+
+        private static HashSet<Player> TryGetPlayersReadyToBeginEnemyTurn(CombatManager cm)
+        {
+            if (cm == null || _fieldCmTurnState == null || _propTsPlayersReadyToBeginEnemyTurn == null) return null;
+            try
+            {
+                object turnState = _fieldCmTurnState.GetValue(cm);
+                if (turnState == null) return null;
+                return _propTsPlayersReadyToBeginEnemyTurn.GetValue(turnState, null) as HashSet<Player>;
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Watchdog] TryGetPlayersReadyToBeginEnemyTurn failed: " + ex.Message);
+                return null;
+            }
+        }
 
         public static void NotifyPlayerTurnStarted()
         {
             _endTurnPhaseOneWaitStartTicks = 0;
+            ResetEndTurnPhaseOneFlushWatchdogState();
             ResetAllP2EndTurnBackoffForNewRound();
             if (_activeHost != null)
             {
@@ -1135,6 +1204,11 @@ namespace AiTeammate
         public static bool ShouldTriggerEndTurnPhaseOneWatchdog(bool inPhaseOne, bool allHumansReady, bool anyBotUnready, int livingHumanCount)
         {
             return inPhaseOne && allHumansReady && (anyBotUnready || livingHumanCount == 0);
+        }
+
+        public static bool ShouldTriggerEndTurnPhaseOneFlushWatchdog(bool inPhaseOneFlush, bool allHumansReadyForEnemyTurn, bool anyBotMissingEnemyTurnReady, int livingHumanCount)
+        {
+            return inPhaseOneFlush && allHumansReadyForEnemyTurn && (anyBotMissingEnemyTurnReady || livingHumanCount == 0);
         }
 
         public static bool ResolveHoldKillNow(bool holdKillEnabled, int livingHumanCount)
@@ -1154,22 +1228,38 @@ namespace AiTeammate
                 if (cm == null || !cm.IsInProgress || cm.IsOverOrEnding)
                 {
                     _endTurnPhaseOneWaitStartTicks = 0;
+                    _endTurnPhaseOneFlushWaitStartTicks = 0;
                     return;
                 }
                 CombatState cs = cm.DebugOnlyGetState();
                 if (cs == null || cs.CurrentSide != CombatSide.Player || cs.Players == null || cs.Players.Count < 2)
                 {
                     _endTurnPhaseOneWaitStartTicks = 0;
+                    _endTurnPhaseOneFlushWaitStartTicks = 0;
                     return;
                 }
+                MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState syncState =
+                    (RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null)
+                        ? RunManager.Instance.ActionQueueSynchronizer.CombatState
+                        : MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.NotInCombat;
                 bool inPhaseOne = cm.EndingPlayerTurnPhaseOne ||
-                    (RunManager.Instance != null && RunManager.Instance.ActionQueueSynchronizer != null &&
-                     RunManager.Instance.ActionQueueSynchronizer.CombatState == MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.EndTurnPhaseOne);
-                if (!inPhaseOne)
+                    syncState == MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.EndTurnPhaseOne;
+                bool inPhaseOneFlush =
+                    syncState == MegaCrit.Sts2.Core.Entities.Multiplayer.ActionSynchronizerCombatState.EndTurnPhaseOneFlush;
+                if (!inPhaseOne && !inPhaseOneFlush)
                 {
                     _endTurnPhaseOneWaitStartTicks = 0;
+                    _endTurnPhaseOneFlushWaitStartTicks = 0;
                     return;
                 }
+
+                if (_endTurnPhaseOneFlushTrackedRound != cs.RoundNumber)
+                {
+                    _endTurnPhaseOneFlushTrackedRound = cs.RoundNumber;
+                    _endTurnPhaseOneFlushLastResendByBot.Clear();
+                    _endTurnPhaseOneFlushResendCountByBot.Clear();
+                }
+
                 var livingHumans = LocalSquadManager5_209.FillLivingHumanPlayers(cs, _reusableLivingHumansBuf);
                 bool allHumansReady = true;
                 for (int hi = 0; hi < livingHumans.Count; hi++)
@@ -1180,6 +1270,82 @@ namespace AiTeammate
                         break;
                     }
                 }
+
+                if (inPhaseOneFlush)
+                {
+                    _endTurnPhaseOneWaitStartTicks = 0;
+                    HashSet<Player> readyForEnemyTurn = TryGetPlayersReadyToBeginEnemyTurn(cm);
+                    bool allHumansReadyForEnemyTurn = allHumansReady;
+                    if (allHumansReadyForEnemyTurn && readyForEnemyTurn != null)
+                    {
+                        for (int hi = 0; hi < livingHumans.Count; hi++)
+                        {
+                            if (!readyForEnemyTurn.Contains(livingHumans[hi]))
+                            {
+                                allHumansReadyForEnemyTurn = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    _reusableFlushMissingBotsBuf.Clear();
+                    for (int bi = 0; bi < cs.Players.Count; bi++)
+                    {
+                        Player bp = cs.Players[bi];
+                        if (bp == null || !LocalSquadManager5_209.IsAiBot(bp) || bp.Creature == null || !bp.Creature.IsAlive) continue;
+                        bool hasEnemyTurnVote = readyForEnemyTurn != null
+                            ? readyForEnemyTurn.Contains(bp)
+                            : cm.IsPlayerReadyToEndTurn(bp);
+                        if (!hasEnemyTurnVote)
+                        {
+                            _reusableFlushMissingBotsBuf.Add(bp);
+                        }
+                    }
+
+                    if (ShouldTriggerEndTurnPhaseOneFlushWatchdog(inPhaseOneFlush, allHumansReadyForEnemyTurn, _reusableFlushMissingBotsBuf.Count > 0, livingHumans.Count))
+                    {
+                        long nowTicks = (long)Time.GetTicksMsec();
+                        if (_endTurnPhaseOneFlushWaitStartTicks == 0)
+                        {
+                            _endTurnPhaseOneFlushWaitStartTicks = nowTicks;
+                        }
+                        else if (nowTicks - _endTurnPhaseOneFlushWaitStartTicks >= EndTurnPhaseOneFlushThresholdMs)
+                        {
+                            for (int mi = 0; mi < _reusableFlushMissingBotsBuf.Count; mi++)
+                            {
+                                Player missingBot = _reusableFlushMissingBotsBuf[mi];
+                                ulong botId = missingBot.NetId;
+                                int sentCount = 0;
+                                _endTurnPhaseOneFlushResendCountByBot.TryGetValue(botId, out sentCount);
+                                if (sentCount >= EndTurnPhaseOneFlushMaxRetriesPerBotPerRound) continue;
+                                long lastSent = 0L;
+                                _endTurnPhaseOneFlushLastResendByBot.TryGetValue(botId, out lastSent);
+                                if (lastSent > 0L && nowTicks - lastSent < EndTurnPhaseOneFlushThresholdMs) continue;
+
+                                _endTurnPhaseOneFlushLastResendByBot[botId] = nowTicks;
+                                _endTurnPhaseOneFlushResendCountByBot[botId] = sentCount + 1;
+                                BattleTraceRecorder.SafePrint(string.Format(
+                                    "[AiTeammate][Watchdog] endturn-phase1-flush-rescue round={0} bot={1} waitMs={2} attempt={3}",
+                                    cs.RoundNumber, botId, nowTicks - _endTurnPhaseOneFlushWaitStartTicks, sentCount + 1));
+                                if (_activeHost != null && _activeHost.IsConnected)
+                                {
+                                    _activeHost.TryForceSendEnemyTurnReadyForBot(botId, "endturn-phase1-flush-watchdog");
+                                }
+                                else if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+                                {
+                                    HybridMultiplayerHostBridge.TryForceSendEnemyTurnReadyForBot(botId, "endturn-phase1-flush-watchdog");
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _endTurnPhaseOneFlushWaitStartTicks = 0;
+                    }
+                    return;
+                }
+
+                _endTurnPhaseOneFlushWaitStartTicks = 0;
                 bool anyBotUnready = false;
                 for (int bi = 0; bi < cs.Players.Count; bi++)
                 {
@@ -1212,7 +1378,10 @@ namespace AiTeammate
                     _endTurnPhaseOneWaitStartTicks = 0;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][Watchdog] CheckEndTurnPhaseOneWatchdog error: " + ex.Message);
+            }
         }
 
         private static double _lastRenderedTreasurePollAt = 0.0;
@@ -2392,9 +2561,7 @@ namespace AiTeammate
                     _autoClimbWasInCombat = false;
                     _p1CurrentRoundNumber = -1;
                     _p1LastPlayedCardInstance = null;
-                    _p2YieldedRound = -1;
-                    _p2YieldStartTicks = 0;
-                    _p2YieldLoggedRound = -1;
+                    ClearAllP2PerBotCooldowns();
                     _lastTeamLethalLoggedRound = -1;
                     _autoTestNextActionAt = now + ActionDelay(1.5);
                     TurnCoordinator.ResetState("AutoClimbReset");
@@ -2871,17 +3038,71 @@ namespace AiTeammate
         private static long _p1LastUndoTurnTicks = 0;
         private static int _p1LastUndoRound = -1;
         private static double _p2NativeNextActionAt = 0.0;
-        private static CardModel _p2LastPlayedCardInstance = null;
-        private static int _p2LastPlayedCardRound = -1;
-        private static long _p2LastPlayedCardTicks = 0;
+        // Directive #5.332 (C-5): Per-bot last-played card and yield cooldown tracking to prevent cross-AI interference.
+        private static readonly Dictionary<ulong, CardModel> _p2LastPlayedCardInstanceByBot = new Dictionary<ulong, CardModel>();
+        private static readonly Dictionary<ulong, int> _p2LastPlayedCardRoundByBot = new Dictionary<ulong, int>();
+        private static readonly Dictionary<ulong, long> _p2LastPlayedCardTicksByBot = new Dictionary<ulong, long>();
         private static int _p1LastPotionRound = -1;
         private static long _p1LastPotionTicks = 0;
         private static int _p2LastPotionRound = -1;
         private static long _p2LastPotionTicks = 0;
-        private static int _p2YieldedRound = -1;
-        private static long _p2YieldStartTicks = 0;
-        private static int _p2YieldLoggedRound = -1;
+        private static readonly Dictionary<ulong, int> _p2YieldedRoundByBot = new Dictionary<ulong, int>();
+        private static readonly Dictionary<ulong, long> _p2YieldStartTicksByBot = new Dictionary<ulong, long>();
+        private static readonly Dictionary<ulong, int> _p2YieldLoggedRoundByBot = new Dictionary<ulong, int>();
         private static int _lastTeamLethalLoggedRound = -1;
+
+        private static void ClearAllP2PerBotCooldowns()
+        {
+            _p2LastPlayedCardInstanceByBot.Clear();
+            _p2LastPlayedCardRoundByBot.Clear();
+            _p2LastPlayedCardTicksByBot.Clear();
+            _p2YieldedRoundByBot.Clear();
+            _p2YieldStartTicksByBot.Clear();
+            _p2YieldLoggedRoundByBot.Clear();
+        }
+
+        private static void RecordP2LastPlayedCard(ulong botNetId, CardModel card, int round, long ticks)
+        {
+            if (botNetId == 0UL) return;
+            _p2LastPlayedCardInstanceByBot[botNetId] = card;
+            _p2LastPlayedCardRoundByBot[botNetId] = round;
+            _p2LastPlayedCardTicksByBot[botNetId] = ticks;
+        }
+
+        private static void GetP2LastPlayedCard(ulong botNetId, out CardModel card, out int round, out long ticks)
+        {
+            card = null;
+            round = -1;
+            ticks = 0L;
+            if (botNetId == 0UL) return;
+            _p2LastPlayedCardInstanceByBot.TryGetValue(botNetId, out card);
+            if (!_p2LastPlayedCardRoundByBot.TryGetValue(botNetId, out round)) round = -1;
+            _p2LastPlayedCardTicksByBot.TryGetValue(botNetId, out ticks);
+        }
+
+        private static bool IsBotLastPlayedCardInCooldown(ulong botNetId, CardModel card, int round, long nowTicks)
+        {
+            if (botNetId == 0UL || card == null) return false;
+            CardModel lastCard;
+            int lastRound;
+            long lastTicks;
+            GetP2LastPlayedCard(botNetId, out lastCard, out lastRound, out lastTicks);
+            return object.ReferenceEquals(card, lastCard) && lastRound == round && (nowTicks - lastTicks) < 1200;
+        }
+
+        private static bool HasAnyBotYieldedInRound(int round)
+        {
+            foreach (KeyValuePair<ulong, int> kv in _p2YieldedRoundByBot)
+            {
+                if (kv.Value == round) return true;
+            }
+            return false;
+        }
+
+        public static bool IsBotInEndTurnBackoff(ulong botNetId, double nowSec)
+        {
+            return botNetId != 0UL && nowSec < GetP2EndTurnBackoffUntil(botNetId);
+        }
         // Directive #5.170 Task 1.4: retry backoff. The old loop re-enqueued the SAME cancelled card
         // every 0.55s forever (30.9 MB of log spam on Turn 9). A card that fails to leave the hand
         // three times in one round is treated as blocked for that round; the engine then either picks
@@ -3827,7 +4048,7 @@ namespace AiTeammate
                 ShouldWaitForP2BeforeP1(
                 p2AliveAndActing,
                 TurnCoordinator.HasCompletedDeploymentThisTurn,
-                _p2YieldedRound == cs.RoundNumber,
+                HasAnyBotYieldedInRound(cs.RoundNumber),
                 p1HasOpener,
                 p2HasOpener,
                 nowTicks - _p1PlayPhaseEnteredTicks,
@@ -5741,9 +5962,7 @@ namespace AiTeammate
                 if (!TurnCoordinator.CheckIsPlayable(step.CardModel) || !TurnCoordinator.IsAffordable(step.CardModel, p2)) continue;
                 if (IsP2CardBlockedForBot(p2.NetId, step.CardModel, cs.RoundNumber)) continue;
                 if (!skipWallCooldowns
-                    && object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance)
-                    && _p2LastPlayedCardRound == cs.RoundNumber
-                    && (nowTicks - _p2LastPlayedCardTicks) < 1200)
+                    && IsBotLastPlayedCardInCooldown(p2.NetId, step.CardModel, cs.RoundNumber, nowTicks))
                 {
                     continue;
                 }
@@ -5953,9 +6172,7 @@ namespace AiTeammate
                     }
                     var action = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(nextPlay.CardModel, nextPlay.TargetCreature);
                     RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(action);
-                    string stepActorTag = (HeadlessClimbRuntime.IsHeadlessActive && p2 != null && p2.NetId >= 2UL)
-                        ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", p2.NetId)
-                        : "P2";
+                    string stepActorTag = NativeTacticalRlEngine.ResolveActorTag(cs, p2);
                     NativeTacticalRlEngine.MarkStepExecuted(stepActorTag);
                 }
                 catch (Exception exPlay)
@@ -5975,9 +6192,7 @@ namespace AiTeammate
                     }
                 }
                 CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(p2.NetId, nextPlay.CardModel, cs.RoundNumber, combatGen, beforeFp);
-                _p2LastPlayedCardInstance = nextPlay.CardModel;
-                _p2LastPlayedCardRound = cs.RoundNumber;
-                _p2LastPlayedCardTicks = nowTicks;
+                RecordP2LastPlayedCard(p2.NetId, nextPlay.CardModel, cs.RoundNumber, nowTicks);
                 _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.55 : 0.18);
                 LocalSquadManager5_209.RecordCombatBotActed(p2.NetId);
                 var botCardPhase = CoopPhaseScheduler5_232.ClassifyCardPhase(nextPlay.CardModel, p2, CoopPhaseScheduler5_232.AllAliveEnemiesVulnerable(cs));
@@ -6622,7 +6837,12 @@ namespace AiTeammate
             }
 
             string dedupReason;
-            if (TurnCoordinator.TryRegisterP2EndTurnForRound(idleBot.NetId, cs.RoundNumber, "SoloSurvivorIdleRecovery", out dedupReason))
+            // Directive #5.332 (C-1): Clear stale ledger and pass isRetry=true when bot is still unready and queue is empty.
+            if (!cm.IsPlayerReadyToEndTurn(idleBot) && RunManager.Instance != null && RunManager.Instance.ActionQueueSet != null && RunManager.Instance.ActionQueueSet.IsEmpty)
+            {
+                TurnCoordinator.ClearPerBotEndTurnStateForBot(idleBot.NetId, "SoloSurvivorIdleRecovery");
+            }
+            if (TurnCoordinator.TryRegisterP2EndTurnForRound(idleBot.NetId, cs.RoundNumber, "SoloSurvivorIdleRecovery", out dedupReason, true))
             {
                 int endTurnNumber = ResolvePlayerTurnNumber(idleBot, cs);
                 bool allowIdleEndCtxSwap = CanSwapLocalContextForBot(idleBot);
@@ -6957,13 +7177,13 @@ namespace AiTeammate
             if (TrySoloSurvivorIdleRecovery(now, cm, cs)) return true;
 
             Player p2 = LocalSquadManager5_209.PickNextActiveCombatBot(cs, cm);
-            if (p2 != null && ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(p2.NetId))
+            if (p2 != null && (ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(p2.NetId) || IsBotInEndTurnBackoff(p2.NetId, now)))
             {
-                p2 = PickNextNonBusyCombatBotFallback(cs, cm);
+                p2 = PickNextNonBusyCombatBotFallback(cs, cm, now);
             }
             if (p2 == null || p2.Creature == null || !p2.Creature.IsAlive || cm.IsPlayerReadyToEndTurn(p2)) return false;
             // #5.188 T4.5 + #5.213: honor the stale-turn backoff of THIS bot only.
-            if (now < GetP2EndTurnBackoffUntil(p2.NetId)) return false;
+            if (IsBotInEndTurnBackoff(p2.NetId, now)) return false;
 
             // Directive #5.170 Task 1.4 & #5.263 Module 2.3: update expanded per-bot card failure blacklist.
             UpdateP2BlockedCardTracking(cs, p2);
@@ -6997,8 +7217,13 @@ namespace AiTeammate
                 CoopPhaseScheduler5_232.ClearDeferState(p2.NetId);
 
                 string wdDedup;
+                // Directive #5.332 (C-1): Clear stale ledger and pass isRetry=true for StallWatchdog8s recovery.
+                if (!cm.IsPlayerReadyToEndTurn(p2))
+                {
+                    TurnCoordinator.ClearPerBotEndTurnStateForBot(p2.NetId, "StallWatchdog8s");
+                }
                 if (ReloadGenerationWatchdog5_262.IsCombatGenCurrent(curCombatGen)
-                    && TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, "StallWatchdog8s", out wdDedup))
+                    && TurnCoordinator.TryRegisterP2EndTurnForRound(p2.NetId, cs.RoundNumber, "StallWatchdog8s", out wdDedup, true))
                 {
                     int wdTurn = ResolvePlayerTurnNumber(p2, cs);
                     bool allowWdCtxSwap = CanSwapLocalContextForBot(p2);
@@ -7124,7 +7349,7 @@ namespace AiTeammate
                 }
                 if (step.Action.Kind != "play_card" || step.CardModel == null) continue;
                 if (IsP2CardBlockedForBot(p2.NetId, step.CardModel, cs.RoundNumber)) continue;
-                if (!skipWallCooldowns529 && object.ReferenceEquals(step.CardModel, _p2LastPlayedCardInstance) && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200)
+                if (!skipWallCooldowns529 && IsBotLastPlayedCardInCooldown(p2.NetId, step.CardModel, cs.RoundNumber, nowTicks))
                 {
                     continue;
                 }
@@ -7249,17 +7474,25 @@ namespace AiTeammate
                     }
                     if ((p2WantsEndTurn && (isHumanP1Rendered || p1AiHasSetupOrCycle)) || (p2NextIsPureAttack && shouldYieldForOpener))
                     {
-                        if (_p2YieldedRound != cs.RoundNumber)
+                        int botYieldedRound = -1;
+                        _p2YieldedRoundByBot.TryGetValue(p2.NetId, out botYieldedRound);
+                        long botYieldStartTicks = 0L;
+                        _p2YieldStartTicksByBot.TryGetValue(p2.NetId, out botYieldStartTicks);
+                        if (botYieldedRound != cs.RoundNumber)
                         {
-                            _p2YieldedRound = cs.RoundNumber;
-                            _p2YieldStartTicks = nowTicks;
+                            _p2YieldedRoundByBot[p2.NetId] = cs.RoundNumber;
+                            _p2YieldStartTicksByBot[p2.NetId] = nowTicks;
+                            botYieldStartTicks = nowTicks;
                         }
-                        if ((nowTicks - _p2YieldStartTicks) < yieldCapMs)
+                        if ((nowTicks - botYieldStartTicks) < yieldCapMs)
                         {
-                            if (_p2YieldLoggedRound != cs.RoundNumber)
+                            int botYieldLoggedRound = -1;
+                            _p2YieldLoggedRoundByBot.TryGetValue(p2.NetId, out botYieldLoggedRound);
+                            if (botYieldLoggedRound != cs.RoundNumber)
                             {
-                                _p2YieldLoggedRound = cs.RoundNumber;
-                                LogInfo(string.Format("[AiTeammate][Coop] p1-opener-first round={0} reason={1} capMs={2}",
+                                _p2YieldLoggedRoundByBot[p2.NetId] = cs.RoundNumber;
+                                LogInfo(string.Format("[AiTeammate][Coop] p1-opener-first owner=P{0} round={1} reason={2} capMs={3}",
+                                    p2.NetId,
                                     cs.RoundNumber,
                                     p2WantsEndTurn ? "wait_p1_before_end_turn" : (p1HasPlayableVuln ? "wait_p1_vulnerable" : (p1Phase == CoopPhaseScheduler5_232.CoopTurnPhase.CycleSetup ? "p1_cycle_setup" : "p1_has_opener_debuff")),
                                     yieldCapMs));
@@ -7286,10 +7519,14 @@ namespace AiTeammate
             }
             if (p2.PlayerCombatState != null && p2.PlayerCombatState.Energy >= 1)
             {
-                bool inCardCooldown = !HeadlessClimbRuntime.IsHeadlessActive && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200;
+                CardModel botLastCard;
+                int botLastRound;
+                long botLastTicks;
+                GetP2LastPlayedCard(p2.NetId, out botLastCard, out botLastRound, out botLastTicks);
+                bool inCardCooldown = !HeadlessClimbRuntime.IsHeadlessActive && botLastRound == cs.RoundNumber && (nowTicks - botLastTicks) < 1200;
                 CardModel unblockedPlayableCard;
                 CardModel cooldownOnlyPlayableCard;
-                if (!HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, _p2LastPlayedCardInstance, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard)
+                if (!HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, botLastCard, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard)
                     && cooldownOnlyPlayableCard != null)
                 {
                     _p2NativeNextActionAt = now + ActionDelay(0.25);
@@ -7310,10 +7547,14 @@ namespace AiTeammate
             bool bypassPerFrameQuota)
         {
             if (p2 == null || p2.PlayerCombatState == null || p2.PlayerCombatState.Energy < 1) return false;
-            bool inCardCooldown = !HeadlessClimbRuntime.IsHeadlessActive && _p2LastPlayedCardRound == cs.RoundNumber && (nowTicks - _p2LastPlayedCardTicks) < 1200;
+            CardModel botLastCard;
+            int botLastRound;
+            long botLastTicks;
+            GetP2LastPlayedCard(p2.NetId, out botLastCard, out botLastRound, out botLastTicks);
+            bool inCardCooldown = !HeadlessClimbRuntime.IsHeadlessActive && botLastRound == cs.RoundNumber && (nowTicks - botLastTicks) < 1200;
             CardModel unblockedPlayableCard;
             CardModel cooldownOnlyPlayableCard;
-            if (!HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, _p2LastPlayedCardInstance, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard))
+            if (!HasPlayableNonStatusNonCurseCard(p2, cs.RoundNumber, botLastCard, inCardCooldown, out unblockedPlayableCard, out cooldownOnlyPlayableCard))
             {
                 return false;
             }
@@ -7410,10 +7651,10 @@ namespace AiTeammate
                 return false;
             }
 
-            // #5.213: the RequestEnqueue layer may still defer this EndTurn (affordable cards,
-            // solver active). Never burn the bot's one-per-round ledger entry on a request that
-            // will be dropped - that was the second way Bot 2 got stuck at turn 1.
-            if (!TurnCoordinator.CheckP2EndTurnGate(p2, caller))
+            // #5.213 + #5.332 (C-1/C-3): Construct EndPlayerTurnAction first and pass it into CheckP2EndTurnGate
+            // so per-bot isolation applies (Bot A's in-flight cards never block Bot B) and never burn ledger on blocked requests.
+            var endAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(p2, endTurnNumber);
+            if (!TurnCoordinator.CheckP2EndTurnGate(p2, caller, endAct))
             {
                 _p2NativeNextActionAt = now + ActionDelay(0.9);
                 return false;
@@ -7444,8 +7685,13 @@ namespace AiTeammate
                     LocalContext.NetId = p2.NetId;
                     swappedEndCtx = true;
                 }
-                var endAct = new MegaCrit.Sts2.Core.GameActions.EndPlayerTurnAction(p2, endTurnNumber);
                 RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(endAct);
+            }
+            catch (Exception exEndEnq)
+            {
+                TurnCoordinator.ClearPerBotEndTurnStateForBot(p2.NetId, "bot-endturn-enqueue-exception");
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][NativeP2] RequestEnqueue(EndPlayerTurnAction) error: " + exEndEnq.Message);
+                return false;
             }
             finally
             {
@@ -7473,7 +7719,7 @@ namespace AiTeammate
         private static int _headlessLastSlotRound = -1;
         private static int _headlessLastSlotGen = -1;
 
-        private static Player PickNextNonBusyCombatBotFallback(CombatState cs, CombatManager cm)
+        private static Player PickNextNonBusyCombatBotFallback(CombatState cs, CombatManager cm, double nowSec)
         {
             if (cs == null || cm == null || cs.Players == null) return null;
             for (int i = 0; i < cs.Players.Count; i++)
@@ -7482,6 +7728,7 @@ namespace AiTeammate
                 if (cand == null || !LocalSquadManager5_209.IsAiBot(cand)) continue;
                 if (cand.Creature == null || !cand.Creature.IsAlive || cand.Creature.CurrentHp <= 0) continue;
                 if (ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(cand.NetId)) continue;
+                if (IsBotInEndTurnBackoff(cand.NetId, nowSec)) continue;
                 try
                 {
                     if (!cm.IsPlayerReadyToEndTurn(cand))
@@ -8020,9 +8267,7 @@ namespace AiTeammate
                 _lastDispatchedPotionBotId = 0UL;
                 _lastDispatchedPotion = null;
                 _lastDispatchedPotionRound = -1;
-                _p2LastPlayedCardInstance = null;
-                _p2LastPlayedCardRound = -1;
-                _p2LastPlayedCardTicks = 0;
+                ClearAllP2PerBotCooldowns();
                 _p2LastPotionRound = -1;
                 _p2LastPotionTicks = 0;
                 InvalidateBotCombatPlans("headless-slot-switch");
@@ -15867,10 +16112,10 @@ namespace AiTeammate
                     _cachedEnemyTurnAction = actionDuringEnemyTurn;
                     _cachedEnemyTurnRound = round;
                 }
-                else if (player.NetId == BotNetId && actionDuringEnemyTurn == null && _cachedEnemyTurnAction != null && _cachedEnemyTurnRound == round)
+                else if (LocalSquadManager5_209.IsAiBotNetId(player.NetId) && actionDuringEnemyTurn == null && _cachedEnemyTurnAction != null && _cachedEnemyTurnRound == round)
                 {
+                    // Directive #5.332 (C-6): Preserve _cachedEnemyTurnAction for all AI bots in this round (3P/4P).
                     actionDuringEnemyTurn = _cachedEnemyTurnAction;
-                    _cachedEnemyTurnAction = null;
                 }
             }
             catch { }

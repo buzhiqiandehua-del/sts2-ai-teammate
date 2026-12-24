@@ -1529,6 +1529,11 @@ namespace AiTeammate
                     BattleTraceRecorder.SafePrintErr(string.Format(
                         "[AiTeammate][ManualPotion] undo-throw-seq aborted bot=P{0} phase={1} reason={2}",
                         seq.BotNetId, seq.Phase, stepReason));
+                    // Directive #5.332 (C-4): If aborted/timed out while bot is still not ready to end turn, roll back ledger.
+                    if (bot != null && !botIsReadyToEndTurn)
+                    {
+                        TurnCoordinator.ClearPerBotEndTurnStateForBot(bot.NetId, "manual-bot-potion-abort:" + (stepReason ?? "timeout"));
+                    }
                     ClearPendingUndoThrowSequence(stepReason);
                     return;
                 }
@@ -1604,8 +1609,21 @@ namespace AiTeammate
                 if (stepAction == ManualPotionSequenceStepAction.EnqueueReEndTurn)
                 {
                     int endTurnNumber = LocalDuoHost.ResolvePlayerTurnNumber(bot, cs);
+                    EndPlayerTurnAction endAct = new EndPlayerTurnAction(bot, endTurnNumber);
+                    // Directive #5.332 (C-4): Check end-turn gate BEFORE registering ledger; if blocked, wait next frame under 3s timeout.
+                    if (!TurnCoordinator.CheckP2EndTurnGate(bot, "manual-bot-potion-reend", endAct))
+                    {
+                        return;
+                    }
+
                     string dedupReason;
-                    TurnCoordinator.TryRegisterP2EndTurnForRound(bot.NetId, cs.RoundNumber, "manual-bot-potion-reend", out dedupReason);
+                    if (!TurnCoordinator.TryRegisterP2EndTurnForRound(bot.NetId, cs.RoundNumber, "manual-bot-potion-reend", out dedupReason, true))
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][ManualPotion] undo-throw-seq step3=ReEndTurn skipped bot=P{0} reason={1}",
+                            bot.NetId, dedupReason ?? "dedup"));
+                        return;
+                    }
 
                     bool allowEndCtxSwap = LocalDuoHost.CanSwapLocalContextForManualBotAction(bot);
                     ulong? prevEndNetId = allowEndCtxSwap ? LocalContext.NetId : (ulong?)null;
@@ -1617,8 +1635,13 @@ namespace AiTeammate
                             LocalContext.NetId = bot.NetId;
                             swappedEndCtx = true;
                         }
-                        EndPlayerTurnAction endAct = new EndPlayerTurnAction(bot, endTurnNumber);
                         aqs.RequestEnqueue(endAct);
+                    }
+                    catch (Exception exReEnd)
+                    {
+                        TurnCoordinator.ClearPerBotEndTurnStateForBot(bot.NetId, "manual-bot-potion-reend-exception");
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][ManualPotion] step3 RequestEnqueue error: " + exReEnd.Message);
+                        return;
                     }
                     finally
                     {
