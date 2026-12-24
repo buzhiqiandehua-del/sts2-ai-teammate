@@ -6549,7 +6549,9 @@ namespace AiTeammate
         public static string ResolveBotActorTag(bool isHeadlessActive, ulong netId)
         {
             if (netId == 1UL) return "P1";
-            if (isHeadlessActive && netId >= 2UL)
+            // Directive #5.332 (B-1): Isolate every managed AI by netId in both rendered and headless modes.
+            // 2P (netId == 2UL) still maps to "P2" for backward compatibility.
+            if (netId >= 2UL)
             {
                 return string.Format(System.Globalization.CultureInfo.InvariantCulture, "P{0}", netId);
             }

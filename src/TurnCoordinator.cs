@@ -456,6 +456,7 @@ namespace AiTeammate
 		private static readonly object _potionFlightLock = new object();
 		private static readonly HashSet<MegaCrit.Sts2.Core.GameActions.UsePotionAction> _trackedInFlightPotions =
 			new HashSet<MegaCrit.Sts2.Core.GameActions.UsePotionAction>();
+		private static readonly System.Collections.Generic.Dictionary<ulong, int> _potionOpInFlightCountByBot = new System.Collections.Generic.Dictionary<ulong, int>();
 		private static long _potionInFlightSinceTicks = 0;
 
 		public static bool IsTrackedPotionOp(MegaCrit.Sts2.Core.GameActions.UsePotionAction action)
@@ -479,6 +480,13 @@ namespace AiTeammate
 						_potionInFlightSinceTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 					}
 					P2PotionOpInFlightCount++;
+					ulong ownerId = action.OwnerId;
+					if (ownerId != 0UL)
+					{
+						int curCnt = 0;
+						_potionOpInFlightCountByBot.TryGetValue(ownerId, out curCnt);
+						_potionOpInFlightCountByBot[ownerId] = curCnt + 1;
+					}
 					return true;
 				}
 				return false;
@@ -494,10 +502,57 @@ namespace AiTeammate
 				{
 					if (P2PotionOpInFlightCount > 0) P2PotionOpInFlightCount--;
 					if (P2PotionOpInFlightCount == 0) _potionInFlightSinceTicks = 0;
+					ulong ownerId = action.OwnerId;
+					if (ownerId != 0UL)
+					{
+						int curCnt = 0;
+						if (_potionOpInFlightCountByBot.TryGetValue(ownerId, out curCnt))
+						{
+							if (curCnt <= 1) _potionOpInFlightCountByBot.Remove(ownerId);
+							else _potionOpInFlightCountByBot[ownerId] = curCnt - 1;
+						}
+					}
 					return true;
 				}
 				return false;
 			}
+		}
+
+		public static bool HasPotionOpInFlightForBot(ulong botNetId)
+		{
+			lock (_potionFlightLock)
+			{
+				if (P2PotionOpInFlightCount <= 0) return false;
+				if (botNetId == 0UL)
+				{
+					return true;
+				}
+				int botCnt = 0;
+				if (_potionOpInFlightCountByBot.TryGetValue(botNetId, out botCnt) && botCnt > 0)
+				{
+					return true;
+				}
+				// If tracked ops exist for OTHER bots only, do not block this bot.
+				if (_trackedInFlightPotions.Count > 0)
+				{
+					return false;
+				}
+				return true;
+			}
+		}
+
+		public static bool HasPendingPotionContinuationForBot(ulong botNetId)
+		{
+			if (!PendingPotionContinuation) return false;
+			if (botNetId == 0UL)
+			{
+				return true;
+			}
+			if (_activePotionContinuationOwnerNetId != 0UL && _activePotionContinuationOwnerNetId != botNetId)
+			{
+				return false;
+			}
+			return true;
 		}
 
 		public static void ResetTrackedPotionOps(string reason)
@@ -505,6 +560,7 @@ namespace AiTeammate
 			lock (_potionFlightLock)
 			{
 				_trackedInFlightPotions.Clear();
+				_potionOpInFlightCountByBot.Clear();
 				P2PotionOpInFlightCount = 0;
 				_potionInFlightSinceTicks = 0;
 			}
@@ -539,6 +595,7 @@ namespace AiTeammate
 						"[AiTeammate][WARN] P2PotionOpInFlightCount stuck={0} for {1:F1}s with no live UsePotionAction -> force reset to 0",
 						P2PotionOpInFlightCount, elapsedSec));
 					_trackedInFlightPotions.Clear();
+					_potionOpInFlightCountByBot.Clear();
 					P2PotionOpInFlightCount = 0;
 					_potionInFlightSinceTicks = 0;
 				}
@@ -3216,6 +3273,16 @@ namespace AiTeammate
 			}
 		}
 
+		public static bool ShouldResetTurnStateRouteToSetupPlayerTurn(string source)
+		{
+			if (string.IsNullOrEmpty(source)) return false;
+			if (source == "SetupPlayerTurn" || source == "CombatStart" || source == "RoundStart") return true;
+			// Directive #5.332 (B-2): Exclude OnEndedTurnLocally and any "OnEndedTurnLocally:*" suffix
+			// so a single bot ending turn never wipes all bots' end-turn ledgers.
+			if (source.StartsWith("OnEndedTurnLocally", StringComparison.Ordinal)) return false;
+			return source.IndexOf("Turn", StringComparison.OrdinalIgnoreCase) >= 0;
+		}
+
 		public static void ResetTurnState(string source)
 		{
 			if (string.Equals(source, "SetupPlayerTurn", StringComparison.Ordinal) && AnyPlayerAlive() && IsTerminalCombatFinalized)
@@ -3287,7 +3354,7 @@ namespace AiTeammate
 			switch (source)
 			{
 			default:
-				if (source.IndexOf("Turn", StringComparison.OrdinalIgnoreCase) < 0 || !(source != "OnEndedTurnLocally"))
+				if (!ShouldResetTurnStateRouteToSetupPlayerTurn(source))
 				{
 					break;
 				}
@@ -9252,11 +9319,11 @@ namespace AiTeammate
 				{
 					text = "action-inflight";
 				}
-				else if (P2PotionOpInFlightCount > 0)
+				else if (HasPotionOpInFlightForBot(netId))
 				{
 					text = "potion-op-in-flight";
 				}
-				else if (PendingPotionContinuation)
+				else if (HasPendingPotionContinuationForBot(netId))
 				{
 					text = "potion-continuation-pending";
 				}
