@@ -3552,14 +3552,18 @@ namespace AiTeammate
                 bool isCoopRest = (restRs != null && restRs.Players != null && restRs.Players.Count >= 2);
                 int restMissingHp = -1;
                 int restFullHeal = -1;
-                if (restRs != null && restRs.Players != null && restRs.Players.Count >= 2)
+                if (restRs != null && restRs.Players != null && restRs.Players.Count >= 1)
                 {
-                    Player p2Rest = restRs.Players[1];
-                    if (p2Rest != null && p2Rest.Creature != null && p2Rest.Creature.MaxHp > 0)
+                    Player p1Rest = FlowCoordinator.GetPlayer1();
+                    if (p1Rest == null)
                     {
-                        restMissingHp = Math.Max(0, p2Rest.Creature.MaxHp - p2Rest.Creature.CurrentHp);
+                        p1Rest = restRs.Players[0];
+                    }
+                    if (p1Rest != null && p1Rest.Creature != null && p1Rest.Creature.MaxHp > 0)
+                    {
+                        restMissingHp = Math.Max(0, p1Rest.Creature.MaxHp - p1Rest.Creature.CurrentHp);
                         int hAct, hNom, hExt;
-                        AiTeammate.AlphaDefect.AlphaDefectMacroObs.ComputeRestHealInfo(p2Rest, out hAct, out hNom, out hExt);
+                        AiTeammate.AlphaDefect.AlphaDefectMacroObs.ComputeRestHealInfo(p1Rest, out hAct, out hNom, out hExt);
                         restFullHeal = Math.Max(1, hNom + hExt);
                     }
                 }

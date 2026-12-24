@@ -928,23 +928,24 @@ namespace AiTeammate
                         }
                     }
                     if (selfHpRatio <= 0.32 || (selfCurrentHp > 0 && selfCurrentHp <= 22)) s += 45.0;
-                    // #5.240 & #5.274 Task 1.2: Anti-overflow & co-op calibrated Heal suppression
-                    // when upgradable cards exist.
-                    bool blockOverflow = (selfHpRatio >= 0.75)
-                        || (missingHp >= 0 && fullHealAmount > 0 && missingHp < fullHealAmount * 0.50);
+                    // #5.240 & #5.274 Task 1.2 & v1.6.0-routeA-pr3: Anti-overflow & co-op calibrated Heal suppression
+                    // aligned with AlphaDefectMacroEngine.ShouldBlockRestHealForSmith.
+                    bool blockOverflow = isCoopParty
+                        ? (missingHp >= 0 && fullHealAmount > 0 && missingHp < fullHealAmount * 0.25)
+                        : ((selfHpRatio >= 0.75) || (missingHp >= 0 && fullHealAmount > 0 && missingHp < fullHealAmount * 0.50));
                     bool blockCoopCalibrated = false;
                     if (isCoopParty)
                     {
                         if (actIndex <= 0)
                         {
-                            if ((!isBeforeBoss && selfHpRatio >= 0.45) || (isBeforeBoss && selfHpRatio >= 0.58))
+                            if ((!isBeforeBoss && selfHpRatio >= 0.65) || (isBeforeBoss && selfHpRatio >= 0.75))
                             {
                                 blockCoopCalibrated = true;
                             }
                         }
                         else
                         {
-                            if ((!isBeforeBoss && selfHpRatio >= 0.50) || (isBeforeBoss && selfHpRatio >= 0.65))
+                            if ((!isBeforeBoss && selfHpRatio >= 0.70) || (isBeforeBoss && selfHpRatio >= 0.80))
                             {
                                 blockCoopCalibrated = true;
                             }

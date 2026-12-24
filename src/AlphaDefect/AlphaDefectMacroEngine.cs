@@ -316,44 +316,98 @@ namespace AiTeammate.AlphaDefect
             double draftStd = 0.0;
             double draftScale = 1.0;
             TeamMacroProfile teamProfile = null;
+            int draftDeckSize = 0;
+            int draftActIdx = 0;
+            double skipInflationBias = 0.0;
+            bool isFoolDraft = false;
+            bool foolHasConverter = false;
+            string draftCharId = ResolvePlayerCharUpper(player);
             if (isCoopDraft)
             {
                 draftStd = ComputeEffectiveLogitStd(player, raw.AllLogits, searchCount);
                 draftScale = ComputeLogitScaleFromStd(draftStd);
                 teamProfile = BuildTeamMacroProfile(runState);
+                draftDeckSize = (player != null && player.Deck != null && player.Deck.Cards != null)
+                    ? player.Deck.Cards.Count
+                    : 0;
+                draftActIdx = (runState != null) ? runState.CurrentActIndex : 0;
+                skipInflationBias = ComputeCoopSkipInflationBiasPure(draftDeckSize, draftActIdx, draftScale);
+                isFoolDraft = draftCharId.IndexOf("FOOL", StringComparison.OrdinalIgnoreCase) >= 0
+                    || FoolSemantics5_196.IsFoolCharacter(player);
+                foolHasConverter = isFoolDraft && PlayerHasSadnessConverterInDeck(player);
             }
-            string draftCharId = ResolvePlayerCharUpper(player);
             for (int i = 0; i < searchCount; i++)
             {
                 double lg = raw.AllLogits[i];
                 if (isCoopDraft && i < cardCandCount)
                 {
                     CardModel candCard = cards[candToOrigCard[i]];
+                    string candToken = (candCard != null && candCard.Id != null && !string.IsNullOrEmpty(candCard.Id.Entry))
+                        ? SilentCardClassifier.NormalizeCardIdToken(candCard.Id.Entry)
+                        : "";
                     int ownedCopies;
                     double baseCoopBonus = ComputeCoopDraftLogitBonus(player, runState, candCard, out ownedCopies);
                     double scaledCoopBonus = baseCoopBonus * draftScale;
                     double profileBonus = ComputeTeamProfileDraftBonus(teamProfile, runState, candCard, draftScale);
-                    if (scaledCoopBonus > 0.0 || profileBonus > 0.0)
+                    double totalCardBonus = scaledCoopBonus + profileBonus;
+                    double maxCardBonus = 1.60 * draftScale;
+                    if (totalCardBonus > maxCardBonus) totalCardBonus = maxCardBonus;
+                    if (skipInflationBias > 0.0 && totalCardBonus > 0.0 && !IsTeamScalingCard(candCard, candToken))
                     {
-                        double adjLg = lg + scaledCoopBonus + profileBonus;
+                        totalCardBonus *= 0.50;
+                    }
+                    double foolGuard = 0.0;
+                    if (isFoolDraft)
+                    {
+                        string foolTok = FoolSemantics5_196.NormalizeCardToken(
+                            candCard != null && candCard.Id != null ? candCard.Id.Entry : "");
+                        if (IsFoolCoopSupportToken(foolTok))
+                        {
+                            totalCardBonus = ComputeCoopFoolSupportBonusCapPure(totalCardBonus, draftScale, ownedCopies);
+                        }
+                        foolGuard = ComputeCoopFoolDraftGuardPure(foolTok, foolHasConverter, draftScale);
+                        totalCardBonus += foolGuard;
+                    }
+                    if (Math.Abs(totalCardBonus) > 1e-6)
+                    {
+                        double adjLg = lg + totalCardBonus;
                         BattleTraceRecorder.SafePrint(string.Format(
                             System.Globalization.CultureInfo.InvariantCulture,
-                            "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} char={1} card={2} owned={3} raw={4:F2} std={5:F2} scale={6:F2} bonus=+{7:F2} profile=+{8:F2} adj={9:F2}",
+                            "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} char={1} card={2} owned={3} raw={4:F2} std={5:F2} scale={6:F2} bonus={7:+0.00;-0.00;0.00} profile=+{8:F2} foolGuard={9:+0.00;-0.00;0.00} adj={10:F2}",
                             player != null ? player.NetId : 0UL,
                             draftCharId,
                             candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
-                            ownedCopies, lg, draftStd, draftScale, scaledCoopBonus, profileBonus, adjLg));
+                            ownedCopies, lg, draftStd, draftScale, totalCardBonus, profileBonus, foolGuard, adjLg));
                         if (profileBonus > 0.0)
                         {
                             BattleTraceRecorder.SafePrint(string.Format(
                                 System.Globalization.CultureInfo.InvariantCulture,
-                                "[AiTeammate][AlphaDefect] team-profile-draft P{0} char={1} card={2} aoe={3} vuln={4} weak={5} shield={6} profileBonus=+{7:F2}",
+                                "[AiTeammate][AlphaDefect] team-profile-draft P{0} char={1} card={2} aoe={3} vuln={4} weak={5} shield={6} scaling={7} profileBonus=+{8:F2}",
                                 player != null ? player.NetId : 0UL,
                                 draftCharId,
                                 candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
-                                teamProfile.AoeCount, teamProfile.VulnerableCount, teamProfile.WeakCount, teamProfile.TeamShieldCount, profileBonus));
+                                teamProfile.AoeCount, teamProfile.VulnerableCount, teamProfile.WeakCount, teamProfile.TeamShieldCount, teamProfile.ScalingCount, profileBonus));
                         }
                         lg = adjLg;
+                    }
+                }
+                else if (isCoopDraft && i >= cardCandCount && skipInflationBias > 0.0)
+                {
+                    string altLbl = (frame != null && frame.CandidateLabels != null && i < frame.CandidateLabels.Length)
+                        ? frame.CandidateLabels[i]
+                        : null;
+                    bool isSkipCand = string.Equals(altLbl, "SKIP", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(altLbl, "ALT:SKIP", StringComparison.OrdinalIgnoreCase)
+                        || (string.IsNullOrEmpty(altLbl) && i == cardCandCount);
+                    if (isSkipCand)
+                    {
+                        double adjSkip = lg + skipInflationBias;
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            "[AiTeammate][AlphaDefect] coop-draft-skip-bias P{0} char={1} deck={2} act={3} raw={4:F2} bias=+{5:F2} adj={6:F2}",
+                            player != null ? player.NetId : 0UL,
+                            draftCharId, draftDeckSize, draftActIdx, lg, skipInflationBias, adjSkip));
+                        lg = adjSkip;
                     }
                 }
                 if (lg > bestLogit)
@@ -937,7 +991,10 @@ namespace AiTeammate.AlphaDefect
 
                 bool lowSustainClass = IsLowSustainCharacter(player);
                 bool allowWuppyRestore = !hasWuppyHp || ShouldAllowWuppyRestore(wuppyCurHp, wuppyMaxHp, selfHpRatio, canSmith, isBeforeBoss);
-                bool blockHealForSmith = ShouldBlockRestHealForSmith(
+                bool forceCoopHeal = isCoopParty
+                    && (healActual > 0 || healExtra > 0)
+                    && ShouldForceCoopRestHealPure(selfHpRatio, actIndex, isBeforeBoss, lowSustainClass);
+                bool blockHealForSmith = !forceCoopHeal && ShouldBlockRestHealForSmith(
                     selfHpRatio, canSmith, healActual, healNominal, healExtra, missingHp, actIndex, isBeforeBoss, isCoopParty, lowSustainClass);
 
                 int bestOptIdx = -1;
@@ -947,6 +1004,7 @@ namespace AiTeammate.AlphaDefect
                 bool blockedRestoreInLoop = false;
                 bool blockedHealInLoop = false;
                 bool skippedUnadaptedInLoop = false;
+                bool appliedForceCoopHeal = false;
 
                 for (int c = 0; c < candToOptIdx.Count && c < raw.AllLogits.Length; c++)
                 {
@@ -964,6 +1022,11 @@ namespace AiTeammate.AlphaDefect
                     }
                     double lg = ApplyCoopRestLogitBias(
                         raw.AllLogits[c], ro is HealRestSiteOption, isCoopParty, effectiveMinAllyRatio, selfHpRatio);
+                    if (forceCoopHeal && ro is HealRestSiteOption)
+                    {
+                        lg = Math.Max(lg + 25.0, 50.0);
+                        appliedForceCoopHeal = true;
+                    }
                     if (lg > bestUnfilteredLogit)
                     {
                         bestUnfilteredLogit = lg;
@@ -984,6 +1047,14 @@ namespace AiTeammate.AlphaDefect
                         bestLogit = lg;
                         bestOptIdx = optIdx;
                     }
+                }
+                if (appliedForceCoopHeal && bestOptIdx >= 0 && options[bestOptIdx] is HealRestSiteOption)
+                {
+                    BattleTraceRecorder.SafePrint(string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "[AiTeammate][AlphaDefect] coop-rest-low-hp-force-heal P{0} selfRatio={1:F2} act={2} beforeBoss={3} lowSustain={4}",
+                        player != null ? player.NetId : 0UL,
+                        selfHpRatio, actIndex, isBeforeBoss, lowSustainClass));
                 }
                 if (bestOptIdx < 0 && bestUnfilteredOptIdx >= 0)
                 {
@@ -1114,7 +1185,25 @@ namespace AiTeammate.AlphaDefect
                     double smithBonus = 0.0;
                     if (isCoopSmith)
                     {
-                        smithBonus = ComputeTeamProfileSmithBonus(smithProfile, nonNullCards[c], smithScale);
+                        CardModel smithCard = nonNullCards[c];
+                        smithBonus = ComputeTeamProfileSmithBonus(smithProfile, smithCard, smithScale);
+                        if (smithCard != null && smithCard.Id != null && !string.IsNullOrEmpty(smithCard.Id.Entry))
+                        {
+                            string sTok = SilentCardClassifier.NormalizeCardIdToken(smithCard.Id.Entry);
+                            bool isBasic = sTok.StartsWith("STRIKE_", StringComparison.Ordinal)
+                                || sTok.StartsWith("DEFEND_", StringComparison.Ordinal)
+                                || sTok == "STRIKE" || sTok == "DEFEND";
+                            if (!isBasic)
+                            {
+                                CardUpgradeDiff diff = CardUpgradeDiffEvaluator.GetDiff(smithCard);
+                                int costDelta = (diff != null && diff.Valid) ? diff.CostDelta : 0;
+                                double upgQual = (diff != null && diff.Valid)
+                                    ? CardUpgradeDiffEvaluator.UpgradeQualityScore(diff, smithCard, player, runState)
+                                    : 0.0;
+                                bool isScaling = IsTeamScalingCard(smithCard, sTok);
+                                smithBonus += ComputeCoopSmithUpgradeDiffBonusPure(costDelta, upgQual, isScaling, false, smithScale);
+                            }
+                        }
                         lg += smithBonus;
                     }
                     if (lg > bestLogit)
@@ -1253,13 +1342,45 @@ namespace AiTeammate.AlphaDefect
             int chosenCandIdx = raw.ChosenIndex;
             double chosenCandLogit = raw.ChosenLogit;
 
-            if (isCoopShop && gold >= 160 && affordableOrig.Count > 0 && raw.AllLogits != null && leaveCandIdx < raw.AllLogits.Length)
+            if (isCoopShop && affordableOrig.Count > 0 && raw.AllLogits != null && leaveCandIdx < raw.AllLogits.Length)
             {
                 double shopStd = ComputeEffectiveLogitStd(player, raw.AllLogits, Math.Min(raw.AllLogits.Length, affordableOrig.Count + 1));
                 double shopScale = ComputeLogitScaleFromStd(shopStd);
                 TeamMacroProfile shopProfile = BuildTeamMacroProfile(runState);
                 double leaveRawLogit = raw.AllLogits[leaveCandIdx];
+                int shopActIdx = (runState != null) ? runState.CurrentActIndex : 0;
+                bool shopBeforeBoss = RestSiteDecisionEvaluator.IsBossAhead(runState);
+                int shopPartySize = (runState != null && runState.Players != null) ? runState.Players.Count : 1;
+                double shopHpRatio = (player != null && player.Creature != null && player.Creature.MaxHp > 0)
+                    ? ((double)player.Creature.CurrentHp / (double)player.Creature.MaxHp)
+                    : 1.0;
+
+                int shopDeckSize = 0;
+                bool shopHasCurse = false;
+                int shopBasicCount = 0;
+                if (player != null && player.Deck != null && player.Deck.Cards != null)
+                {
+                    shopDeckSize = player.Deck.Cards.Count;
+                    for (int di = 0; di < player.Deck.Cards.Count; di++)
+                    {
+                        CardModel dc = player.Deck.Cards[di];
+                        if (dc == null) continue;
+                        if (dc.Type == CardType.Curse) shopHasCurse = true;
+                        if (dc.Id != null && !string.IsNullOrEmpty(dc.Id.Entry))
+                        {
+                            string dTok = SilentCardClassifier.NormalizeCardIdToken(dc.Id.Entry);
+                            if (dTok.StartsWith("STRIKE_", StringComparison.Ordinal) || dTok.StartsWith("DEFEND_", StringComparison.Ordinal)
+                                || dTok == "STRIKE" || dTok == "DEFEND")
+                            {
+                                shopBasicCount++;
+                            }
+                        }
+                    }
+                }
+                double removalBonus = ComputeCoopShopRemovalLogitBonusPure(shopDeckSize, shopHasCurse, shopBasicCount, shopScale);
+
                 bool hasHighValueOffer = false;
+                bool hasDirectResidualOffer = false;
                 for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
                 {
                     AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
@@ -1267,26 +1388,32 @@ namespace AiTeammate.AlphaDefect
                     if (it.Category == 4)
                     {
                         hasHighValueOffer = true;
-                        break;
+                        if (removalBonus > 0.0) hasDirectResidualOffer = true;
                     }
-                    if (it.Category == 2 && it.Relic != null)
+                    else if (it.Category == 2 && it.Relic != null)
                     {
                         if (raw.AllLogits[c] >= leaveRawLogit - 1.60 * shopScale)
                         {
                             hasHighValueOffer = true;
-                            break;
                         }
                     }
-                    if (it.Category == 3 && it.Potion != null && hasOpenPot)
+                    else if (it.Category == 3 && it.Potion != null && hasOpenPot)
                     {
-                        double potScore = FlowCoordinator.EvaluateShopPotionScore(it.Potion);
+                        double potScore = FlowCoordinator.EvaluateShopPotionScore(
+                            it.Potion, shopActIdx, shopBeforeBoss, shopPartySize, shopHpRatio);
                         if (potScore >= 50.0)
                         {
                             hasHighValueOffer = true;
-                            break;
+                        }
+                        string pTok = (it.Potion.Id != null && !string.IsNullOrEmpty(it.Potion.Id.Entry))
+                            ? it.Potion.Id.Entry
+                            : "";
+                        if (ComputeCoopShopBossPotionLogitBonusPure(pTok, shopActIdx, hasOpenPot, shopScale) > 0.0)
+                        {
+                            hasDirectResidualOffer = true;
                         }
                     }
-                    if (it.Category == 1 && it.Card != null)
+                    else if (it.Category == 1 && it.Card != null)
                     {
                         int ownedShopCopies;
                         double coopCardBonus = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies);
@@ -1294,14 +1421,14 @@ namespace AiTeammate.AlphaDefect
                         if (coopCardBonus > 0.0 || profileCardBonus > 0.0 || DeckSynergyEvaluator.ScoreCardDraft(it.Card, player, runState) >= 60.0)
                         {
                             hasHighValueOffer = true;
-                            break;
                         }
                     }
                 }
 
-                if (hasHighValueOffer)
+                bool applyLeavePenalty = (gold >= 160 && hasHighValueOffer);
+                if (applyLeavePenalty || hasDirectResidualOffer)
                 {
-                    double leavePenalty = ((gold >= 240) ? 0.70 : 0.45) * shopScale;
+                    double leavePenalty = applyLeavePenalty ? (((gold >= 240) ? 0.70 : 0.45) * shopScale) : 0.0;
                     double adjLeaveLogit = leaveRawLogit - leavePenalty;
                     int bestShopCand = leaveCandIdx;
                     double bestShopLogit = adjLeaveLogit;
@@ -1309,12 +1436,27 @@ namespace AiTeammate.AlphaDefect
                     {
                         double lg = raw.AllLogits[c];
                         AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
-                        if (it != null && it.Category == 1 && it.Card != null)
+                        if (it != null)
                         {
-                            int ownedShopCopies;
-                            double cb = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies) * shopScale;
-                            double pb = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
-                            if (cb > 0.0 || pb > 0.0) lg += Math.Min(1.20 * shopScale, (cb + pb) * 0.40);
+                            if (it.Category == 4 && removalBonus > 0.0)
+                            {
+                                lg += removalBonus;
+                            }
+                            else if (it.Category == 3 && it.Potion != null && hasOpenPot)
+                            {
+                                string pTok = (it.Potion.Id != null && !string.IsNullOrEmpty(it.Potion.Id.Entry))
+                                    ? it.Potion.Id.Entry
+                                    : "";
+                                double potBonus = ComputeCoopShopBossPotionLogitBonusPure(pTok, shopActIdx, hasOpenPot, shopScale);
+                                if (potBonus > 0.0) lg += potBonus;
+                            }
+                            else if (applyLeavePenalty && it.Category == 1 && it.Card != null)
+                            {
+                                int ownedShopCopies;
+                                double cb = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies) * shopScale;
+                                double pb = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
+                                if (cb > 0.0 || pb > 0.0) lg += Math.Min(1.20 * shopScale, (cb + pb) * 0.40);
+                            }
                         }
                         if (lg > bestShopLogit)
                         {
@@ -1328,9 +1470,9 @@ namespace AiTeammate.AlphaDefect
                         : "LEAVE";
                     BattleTraceRecorder.SafePrint(string.Format(
                         System.Globalization.CultureInfo.InvariantCulture,
-                        "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} std={2:F2} scale={3:F2} leaveRaw={4:F2} leaveAdj={5:F2} flipped={6} picked={7}",
+                        "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} act={2} deck={3} curse={4} remBonus=+{5:F2} std={6:F2} scale={7:F2} leaveRaw={8:F2} leaveAdj={9:F2} flipped={10} picked={11}",
                         player != null ? player.NetId : 0UL,
-                        gold, shopStd, shopScale, leaveRawLogit, adjLeaveLogit, flipped, pickedDbg ?? "unknown"));
+                        gold, shopActIdx, shopDeckSize, shopHasCurse, removalBonus, shopStd, shopScale, leaveRawLogit, adjLeaveLogit, flipped, pickedDbg ?? "unknown"));
                     chosenCandIdx = bestShopCand;
                     chosenCandLogit = bestShopLogit;
                 }
@@ -1891,6 +2033,7 @@ namespace AiTeammate.AlphaDefect
             public int VulnerableCount;
             public int WeakCount;
             public int TeamShieldCount;
+            public int ScalingCount;
         }
 
         public static string ResolvePlayerCharUpper(Player player)
@@ -2027,6 +2170,162 @@ namespace AiTeammate.AlphaDefect
                 || token == "WRAITH_FORM" || token == "DARK_EMBRACE";
         }
 
+        public static bool IsTeamScalingToken(string token)
+        {
+            if (string.IsNullOrEmpty(token)) return false;
+            return token == "INFLAME" || token == "DEMON_FORM" || token == "LIMIT_BREAK"
+                || token == "SPOT_WEAKNESS" || token == "FOOTWORK" || token == "AFTERIMAGE"
+                || token == "NOXIOUS_FUMES" || token == "CATALYST" || token == "ENVENOM"
+                || token == "DEFRAGMENT" || token == "CAPACITOR" || token == "BIASED_COGNITION"
+                || token == "LOOP" || token == "CREATIVE_AI" || token == "ELECTRODYNAMICS"
+                || token == "CORRUPTION" || token == "DARK_EMBRACE" || token == "FEEL_NO_PAIN"
+                || token == "BARRICADE" || token == "ACROBATICS" || token == "BATTLE_TRANCE"
+                || token == "OFFERING" || token == "ADRENALINE" || token == "TURBO"
+                || token == "AGGREGATE" || token == "DOUBLE_ENERGY" || token == "SEEING_RED"
+                || token == "TACTICIAN" || token == "OUTMANEUVER" || token == "BURST"
+                || token == "NIGHTMARE" || token == "WRAITH_FORM" || token == "APOTHEOSIS"
+                || token == "ACCURACY" || token == "WELL_LAID_PLANS" || token == "TOOLS_OF_THE_TRADE"
+                || token == "SONG_PATH" || token == "VIOLENT_CHORD" || token == "LULLABY"
+                || token == "SERRATED_ARROWS" || token == "COVERING_FIRE" || token == "MYTHIC_FORM"
+                || token == "FLORESCENCE" || token == "GROWTH" || token == "ECSTASY";
+        }
+
+        private static bool IsTeamScalingCard(CardModel card, string token)
+        {
+            if (IsTeamScalingToken(token)) return true;
+            if (card == null) return false;
+            if (card.Type == CardType.Power) return true;
+            try
+            {
+                if (card.DynamicVars != null)
+                {
+                    if (card.DynamicVars.ContainsKey("Strength") && card.DynamicVars["Strength"].BaseValue > 0m) return true;
+                    if (card.DynamicVars.ContainsKey("Dexterity") && card.DynamicVars["Dexterity"].BaseValue > 0m) return true;
+                    if (card.DynamicVars.ContainsKey("Focus") && card.DynamicVars["Focus"].BaseValue > 0m) return true;
+                    if (card.DynamicVars.ContainsKey("Poison") && card.DynamicVars["Poison"].BaseValue > 0m) return true;
+                    if (card.DynamicVars.ContainsKey("Energy") && card.DynamicVars["Energy"].BaseValue > 0m) return true;
+                    if (card.DynamicVars.ContainsKey("Cards") && card.DynamicVars["Cards"].BaseValue >= 2m) return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogEncodeFallbackOnce("IsTeamScalingCard", ex);
+            }
+            return false;
+        }
+
+        public static double ComputeCoopSkipInflationBiasPure(int deckSize, int actIndex, double draftScale)
+        {
+            if (draftScale <= 0.0) return 0.0;
+            int softCap = (actIndex <= 0) ? 16 : (actIndex == 1 ? 20 : 24);
+            if (deckSize <= softCap) return 0.0;
+            return Math.Min(2.4, (deckSize - softCap) * 0.24) * draftScale;
+        }
+
+        public static bool IsFoolCoopSupportToken(string token)
+        {
+            return token == "COVERING_FIRE" || token == "ENRAPTURE" || token == "YOGA";
+        }
+
+        public static double ComputeCoopFoolSupportBonusCapPure(double totalBonus, double draftScale, int ownedCopies)
+        {
+            if (ownedCopies >= 1) return 0.0;
+            double cap = 0.85 * draftScale;
+            return (totalBonus > cap) ? cap : totalBonus;
+        }
+
+        public static double ComputeCoopFoolDraftGuardPure(string cardToken, bool hasSadnessConverter, double draftScale)
+        {
+            if (hasSadnessConverter || draftScale <= 0.0 || string.IsNullOrEmpty(cardToken)) return 0.0;
+            string u = FoolSemantics5_196.NormalizeCardToken(cardToken);
+            if (FoolDraftPolicy5_199.IsSadnessGenerator(u))
+            {
+                return -1.50 * draftScale;
+            }
+            if (FoolDraftPolicy5_199.IsDualSadnessJoyGenerator(u))
+            {
+                return -0.90 * draftScale;
+            }
+            return 0.0;
+        }
+
+        private static bool PlayerHasSadnessConverterInDeck(Player player)
+        {
+            if (player == null || player.Deck == null || player.Deck.Cards == null) return false;
+            for (int i = 0; i < player.Deck.Cards.Count; i++)
+            {
+                CardModel dc = player.Deck.Cards[i];
+                if (dc == null || dc.Id == null || string.IsNullOrEmpty(dc.Id.Entry)) continue;
+                string du = FoolSemantics5_196.NormalizeCardToken(dc.Id.Entry);
+                if (FoolDraftPolicy5_199.IsSadnessConverter(du)) return true;
+            }
+            return false;
+        }
+
+        public static double ComputeCoopShopRemovalLogitBonusPure(int deckSize, bool hasCurse, int basicStrikeDefendCount, double shopScale)
+        {
+            if (shopScale <= 0.0) return 0.0;
+            if (hasCurse) return 1.80 * shopScale;
+            if (deckSize >= 18 && basicStrikeDefendCount >= 5)
+            {
+                return (0.85 + Math.Min(0.85, (deckSize - 17) * 0.12)) * shopScale;
+            }
+            return 0.0;
+        }
+
+        public static double ComputeCoopShopBossPotionLogitBonusPure(string potionToken, int actIndex, bool hasOpenPotionSlots, double shopScale)
+        {
+            if (actIndex < 1 || !hasOpenPotionSlots || shopScale <= 0.0 || string.IsNullOrEmpty(potionToken)) return 0.0;
+            string u = potionToken.Trim().ToUpperInvariant();
+            if (u.StartsWith("POTION.", StringComparison.Ordinal)) u = u.Substring(7);
+            if (u == "GHOST_IN_A_JAR" || u == "FAIRY_IN_A_BOTTLE"
+                || u == "STRENGTH_POTION" || u == "DEXTERITY_POTION" || u == "FOCUS_POTION"
+                || u == "HEART_OF_IRON" || u == "CULTIST_POTION" || u == "DUPLICATION_POTION"
+                || u == "LIQUID_MEMORIES" || u == "SNECKO_OIL")
+            {
+                return 1.20 * shopScale;
+            }
+            if (u == "REGEN_POTION" || u == "VULNERABLE_POTION" || u == "SHACKLING_POTION"
+                || u == "ENERGY_POTION" || u == "BLOCK_POTION" || u == "BLOOD_POTION"
+                || u == "SPEED_POTION" || u == "FEAR_POTION" || u == "WEAK_POTION"
+                || u == "POWER_POTION" || u == "ANCIENT_POTION" || u == "ENTROPIC_BREW"
+                || u == "ESSENCE_OF_STEEL" || u == "LIQUID_BRONZE" || u == "SHIP_IN_A_BOTTLE"
+                || u == "FRUIT_JUICE")
+            {
+                return 0.75 * shopScale;
+            }
+            return 0.0;
+        }
+
+        public static bool ShouldForceCoopRestHealPure(
+            double selfHpRatio,
+            int actIndex,
+            bool isBeforeBoss,
+            bool isLowSustainChar)
+        {
+            double floorThresh = isBeforeBoss ? 0.60 : 0.45;
+            if (isLowSustainChar) floorThresh += 0.05;
+            return selfHpRatio < floorThresh;
+        }
+
+        public static double ComputeCoopSmithUpgradeDiffBonusPure(
+            int costDelta,
+            double upgradeQualityScore,
+            bool isScalingOrPower,
+            bool isBasicStrikeOrDefend,
+            double scale)
+        {
+            if (isBasicStrikeOrDefend || scale <= 0.0) return 0.0;
+            double bonus = 0.0;
+            if (costDelta >= 1) bonus += 0.60 * scale;
+            else if (upgradeQualityScore >= 24.0) bonus += 0.45 * scale;
+            else if (upgradeQualityScore >= 14.0) bonus += 0.25 * scale;
+            if (isScalingOrPower) bonus += 0.25 * scale;
+            double cap = 0.95 * scale;
+            if (bonus > cap) bonus = cap;
+            return bonus;
+        }
+
         public static TeamMacroProfile BuildTeamMacroProfile(RunState runState)
         {
             TeamMacroProfile prof = new TeamMacroProfile();
@@ -2048,6 +2347,8 @@ namespace AiTeammate.AlphaDefect
                         prof.WeakCount++;
                     if (IsTeamShieldToken(tok))
                         prof.TeamShieldCount++;
+                    if (IsTeamScalingCard(c, tok))
+                        prof.ScalingCount++;
                 }
             }
             return prof;
@@ -2092,6 +2393,13 @@ namespace AiTeammate.AlphaDefect
                     if (prof.TeamShieldCount < 2) bonus += 0.40 * scale;
                 }
             }
+            if ((actIdx >= 1 || floor >= 8) && IsTeamScalingCard(card, tok))
+            {
+                if (prof.ScalingCount < 4) bonus += 0.55 * scale;
+                else if (prof.ScalingCount < 6) bonus += 0.25 * scale;
+            }
+            double maxProfileBonus = 1.60 * scale;
+            if (bonus > maxProfileBonus) bonus = maxProfileBonus;
             return bonus;
         }
 

@@ -1546,6 +1546,87 @@ namespace AiTeammate
 			return num;
 		}
 
+		public static double EvaluateShopPotionScore(PotionModel potion, int actIndex, bool isBeforeBoss, int partySize, double selfHpRatio)
+		{
+			if (potion == null)
+			{
+				return -1.0;
+			}
+			string text = potion.Id.ToString().ToUpperInvariant();
+			double num = 50.0;
+			if (potion.Rarity == PotionRarity.Rare)
+			{
+				num = 80.0;
+			}
+			else if (potion.Rarity == PotionRarity.Uncommon)
+			{
+				num = 65.0;
+			}
+			else if (potion.Rarity == PotionRarity.Common)
+			{
+				num = 50.0;
+			}
+			string[] array = new string[15]
+			{
+				"FAIRY", "GHOST", "STRENGTH", "DEXTERITY", "CULTIST", "HEART_OF_IRON", "FRUIT", "BLOOD", "REGEN", "FIRE",
+				"EXPLOSIVE", "ENERGY", "SWIFT", "GAMBLERS", "LIQUID_MEMORIES"
+			};
+			for (int i = 0; i < array.Length; i++)
+			{
+				if (text.Contains(array[i]))
+				{
+					num += 10.0;
+					break;
+				}
+			}
+			string text2 = LearnedValueStore.NormalizePotionKey(text);
+			PotionEntry byId = PotionFullRegistry.GetById(text2);
+			if (byId != null)
+			{
+				num = (double)byId.KeepTier * 0.95 + (byId.SaveForBossOrElite ? 8.0 : 0.0);
+				PotionContext potionContext = new PotionContext();
+				potionContext.PotionId = text2;
+				potionContext.Phase = PotionPhase.Shop;
+				potionContext.IsMerchantRoom = true;
+				potionContext.Hp = (selfHpRatio > 0.0 && selfHpRatio <= 1.0) ? Math.Max(1, (int)Math.Round(selfHpRatio * 80.0)) : 60;
+				potionContext.MaxHp = 80;
+				PotionDecision potionDecision = PotionTactics.Evaluate(potionContext);
+				if (!potionDecision.Veto)
+				{
+					// PotionTactics.EvaluateShop returns KeepTier * 0.5 in [0..50] (except FOUL_POTION / FRUIT_JUICE).
+					// Convert to a calibrated positive bonus instead of subtracting 50.0 (which was always negative).
+					double shopBonus = Math.Max(0.0, Math.Min(35.0, potionDecision.Score * 0.50));
+					num += shopBonus;
+				}
+			}
+			else
+			{
+				num += LearnedValueStore.GetPotionBonus(text) * 4.0;
+			}
+			if (partySize >= 2 && actIndex >= 1)
+			{
+				bool isKeyCoopBossPot = text2 == "HEART_OF_IRON" || text2 == "STRENGTH_POTION"
+					|| text2 == "DEXTERITY_POTION" || text2 == "FOCUS_POTION"
+					|| text2 == "GHOST_IN_A_JAR" || text2 == "FAIRY_IN_A_BOTTLE"
+					|| text2 == "BLOCK_POTION" || text2 == "BLOOD_POTION"
+					|| text2 == "REGEN_POTION" || text2 == "VULNERABLE_POTION"
+					|| text2 == "SHACKLING_POTION" || text2 == "ENERGY_POTION";
+				if (isKeyCoopBossPot)
+				{
+					num += isBeforeBoss ? 14.0 : 8.0;
+				}
+			}
+			if (selfHpRatio > 0.0 && selfHpRatio < 0.65)
+			{
+				if (text2 == "BLOOD_POTION" || text2 == "REGEN_POTION" || text2 == "BLOCK_POTION"
+					|| text2 == "HEART_OF_IRON" || text2 == "GHOST_IN_A_JAR")
+				{
+					num += 10.0;
+				}
+			}
+			return num;
+		}
+
 		public static void EnsureP1PotionUiBound(string source)
 		{
 			if (ObserverMode.IsObserverOnlyActive())

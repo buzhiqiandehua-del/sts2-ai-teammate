@@ -21633,7 +21633,10 @@ namespace AiTeammate
                 "ARMAMENTS", "TRUE_GRIT", "FEEL_NO_PAIN", "INFLAME", "BODY_SLAM",
                 "WHIRLWIND", "CORRUPTION", "DARK_EMBRACE", "BARRICADE", "BATTLE_TRANCE",
                 "UPPERCUT", "FIEND_FIRE", "SECOND_WIND", "SHOCKWAVE", "DISARM",
-                "IMPERVIOUS", "ENTRENCH", "POMMEL_STRIKE", "SPOT_WEAKNESS"
+                "IMPERVIOUS", "ENTRENCH", "POMMEL_STRIKE", "SPOT_WEAKNESS",
+                "SONG_PATH", "VIOLENT_CHORD", "LULLABY", "SERRATED_ARROWS",
+                "COVERING_FIRE", "EXPLOSIVE_ARROWS", "ECSTASY", "MYTHIC_FORM",
+                "ENCORE", "FLORESCENCE", "RHYTHM_STRIKE", "HEAVY_SHOT", "TWIN_SHOT"
             };
             for (int i = 0; i < highValueUpgrades.Length; i++)
             {
