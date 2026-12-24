@@ -258,6 +258,59 @@ class RunnerBody
         double resVeto = CombatNnueEvaluator5_193.TerminalResidual(cs4, p4[0], null, 2, 5.0, 17.0, false, false, -950.0);
         Check(resVeto == 0.0, "hard veto (currentScore <= -900) strictly returns 0.0 under v3");
 
+        // 3b. Directive #6.1.2 PR-2: ExtractFeaturesV3 reflects sim.SimExtraDamage / SimAddedVulnerable / SimSelfHpLossFromCards
+        List<Player> pSim = new List<Player>();
+        List<Creature> eSim = new List<Creature>();
+        CombatState csSim = MakeCombat(2, pSim, eSim);
+        pSim.Add(MakePlayer(1UL, 60, 80, 10, 2, 2, csSim));
+        pSim.Add(MakePlayer(2UL, 50, 80, 5, 1, 2, csSim));
+        Creature simE0 = MakeCreature(50, 100, 10, CombatSide.Enemy, csSim);
+        Creature simE1 = MakeCreature(120, 200, 0, CombatSide.Enemy, csSim);
+        eSim.Add(simE0);
+        eSim.Add(simE1);
+        csSim = MakeCombat(2, pSim, eSim);
+        float[] featNoSim = new float[72];
+        CombatNnueEvaluator5_193.ExtractFeaturesV3(csSim, pSim[0], null, 2, 5.0, 15.0, false, false, featNoSim);
+
+        LearnedValueStore.SimCombatOverlay simOv = new LearnedValueStore.SimCombatOverlay();
+        simOv.SimExtraDamage[simE0] = 70; // 10 block + 50 hp -> simulated kill
+        simOv.SimExtraDamage[simE1] = 30; // 120 -> 90 hp
+        simOv.SimAddedVulnerable.Add(simE1);
+        simOv.SimAddedWeak.Add(simE1);
+        simOv.SimSelfHpLossFromCards = 8; // 60 -> 52 / 80
+        float[] featWithSim = new float[72];
+        CombatNnueEvaluator5_193.ExtractFeaturesV3(csSim, pSim[0], simOv, 2, 5.0, 15.0, false, false, featWithSim);
+        Check(Math.Abs(featWithSim[0] - featNoSim[0]) > 1e-4f && Math.Abs(featWithSim[0] - (52f / 80f)) < 1e-5f,
+            "ExtractFeaturesV3[0] reflects SimSelfHpLossFromCards (" + featNoSim[0] + " -> " + featWithSim[0] + ")");
+        Check(Math.Abs(featWithSim[22] - featNoSim[22]) > 1e-4f && Math.Abs(featWithSim[22] - 0.25f) < 1e-5f,
+            "ExtractFeaturesV3[22] reflects simulated enemy kill (" + featNoSim[22] + " -> " + featWithSim[22] + ")");
+        Check(Math.Abs(featWithSim[23] - featNoSim[23]) > 1e-4f && Math.Abs(featWithSim[23] - (90f / 200f)) < 1e-5f,
+            "ExtractFeaturesV3[23] reflects SimExtraDamage (" + featNoSim[23] + " -> " + featWithSim[23] + ")");
+        Check(Math.Abs(featWithSim[24] - featNoSim[24]) > 1e-4f && Math.Abs(featWithSim[24] - (90f / 100f)) < 1e-5f,
+            "ExtractFeaturesV3[24] reflects post-sim minHp (" + featNoSim[24] + " -> " + featWithSim[24] + ")");
+        Check(Math.Abs(featWithSim[31] - featNoSim[31]) > 0.5f && featWithSim[31] == 1f,
+            "ExtractFeaturesV3[31] reflects SimAddedVulnerable (" + featNoSim[31] + " -> " + featWithSim[31] + ")");
+        Check(Math.Abs(featWithSim[32] - featNoSim[32]) > 0.5f && featWithSim[32] == 1f,
+            "ExtractFeaturesV3[32] reflects SimAddedWeak (" + featNoSim[32] + " -> " + featWithSim[32] + ")");
+        Check(Math.Abs(featWithSim[62] - featNoSim[62]) > 1e-4f && Math.Abs(featWithSim[62] - (90f / 200f)) < 1e-5f,
+            "ExtractFeaturesV3[62] reflects post-sim enemyHpRatio (" + featNoSim[62] + " -> " + featWithSim[62] + ")");
+
+        // 3c. Directive #6.1.2 PR-2: Extreme 999,999,999 HP enemy clamping + C#/Python parity export
+        List<Player> pExt = new List<Player>();
+        List<Creature> eExt = new List<Creature>();
+        CombatState csExt = MakeCombat(2, pExt, eExt);
+        pExt.Add(MakePlayer(1UL, 60, 80, 10, 2, 2, csExt));
+        pExt.Add(MakePlayer(2UL, 60, 80, 10, 2, 2, csExt));
+        eExt.Add(MakeCreature(999999999, 999999999, 0, CombatSide.Enemy, csExt));
+        csExt = MakeCombat(2, pExt, eExt);
+        float[] featExt = new float[72];
+        CombatNnueEvaluator5_193.ExtractFeaturesV3(csExt, pExt[0], null, 2, 0.0, 0.0, false, false, featExt);
+        Check(Math.Abs(featExt[23] - 25f) < 1e-5f, "Extreme 999,999,999 HP enemy dst[23] clamped to 25.0 (got " + featExt[23] + ")");
+        Check(Math.Abs(featExt[24] - 50f) < 1e-5f, "Extreme 999,999,999 HP enemy dst[24] clamped to 50.0 (got " + featExt[24] + ")");
+        Check(Math.Abs(featExt[61] - 10f) < 1e-5f, "Extreme 999,999,999 HP enemy dst[61] clamped to 10.0 (got " + featExt[61] + ")");
+        Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+            "EXTREME_HP_FEAT:{0:R},{1:R},{2:R},{3:R}", featExt[23], featExt[24], featExt[61], featExt[62]));
+
         // 4. Malformed v3 JSON -> fail-open disabled
         bool okBad = CombatNnueEvaluator5_193.LoadFromPath(badV3Path, true);
         Check(!okBad && !CombatNnueEvaluator5_193.IsLoaded, "malformed v3 JSON disables evaluator fail-open");
@@ -410,6 +463,32 @@ def main() -> int:
         if rres.stderr.strip():
             print(rres.stderr.rstrip())
         check(rres.returncode == 0, "C# v3 runtime / 1P zero-intrusion / v2 regression assertions passed")
+
+        # 4b. Verify extreme 999,999,999 HP clamping parity between C# ExtractFeaturesV3 and Python reconstruct_features_72
+        ext_line = [ln for ln in rres.stdout.splitlines() if ln.startswith("EXTREME_HP_FEAT:")]
+        check(len(ext_line) == 1, "C# emitted EXTREME_HP_FEAT parity vector")
+        if ext_line:
+            cs_ext = [float(x) for x in ext_line[0].split(":", 1)[1].split(",")]
+            nnue56_ext = [0.0] * 56
+            nnue56_ext[23] = 999999999.0 / 200.0
+            nnue56_ext[24] = 999999999.0 / 100.0
+            py_ext_rec = {
+                "nnue56": nnue56_ext,
+                "party_size": 2,
+                "actor_slot": 0,
+                "allies": [
+                    {"slot": 0, "alive": 1, "hp": 60, "max_hp": 80, "block": 10},
+                    {"slot": 1, "alive": 1, "hp": 60, "max_hp": 80, "block": 10},
+                ],
+                "enemies": [{"hp": 999999999, "max_hp": 999999999}],
+            }
+            py_ext_72 = trainer.reconstruct_features_72(py_ext_rec)
+            py_ext = [float(py_ext_72[23]), float(py_ext_72[24]), float(py_ext_72[61]), float(py_ext_72[62])]
+            ext_max_diff = max(abs(a - b) for a, b in zip(cs_ext, py_ext))
+            check(
+                ext_max_diff < 1e-5,
+                f"Extreme 999,999,999 HP C# vs Python dst[23/24/61/62] max_abs_diff < 1e-5 (got {ext_max_diff:.3e}, cs={cs_ext}, py={py_ext})",
+            )
 
         # 5. Compare Python vs C# outputs across 32 samples
         cs_lines = [ln.strip() for ln in out_csv.read_text(encoding="utf-8").splitlines() if ln.strip()]

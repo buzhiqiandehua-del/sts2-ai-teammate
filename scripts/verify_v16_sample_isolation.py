@@ -98,9 +98,9 @@ def verify_sample_dir(sample_dir: str, diagnosis_md: str = DEFAULT_DIAGNOSIS_MD,
         print(f"[FAIL] Sample directory does not exist: {sample_dir}", file=sys.stderr)
         return 2, {}
 
-    files = sorted(root.rglob("*.jsonl"))
+    files = sorted(root.rglob("samples_*.jsonl"))
     if not files:
-        print(f"[FAIL] No *.jsonl files found under: {sample_dir}", file=sys.stderr)
+        print(f"[FAIL] No samples_*.jsonl files found under: {sample_dir}", file=sys.stderr)
         return 2, {}
 
     total_samples = 0
@@ -203,17 +203,17 @@ def verify_sample_dir(sample_dir: str, diagnosis_md: str = DEFAULT_DIAGNOSIS_MD,
         print(f"[FAIL] SEED ISOLATION VIOLATION ({len(violations)} hits; FORBIDDEN_SEEDS={len(forbidden)}):", file=sys.stderr)
         for v in violations[:25]:
             print(f"  - {v}", file=sys.stderr)
-        return 1
+        return 1, summary
 
     if schema_errors:
         print(f"[FAIL] SCHEMA/QUALITY ERRORS ({len(schema_errors)} hits):", file=sys.stderr)
         for e in schema_errors[:25]:
             print(f"  - {e}", file=sys.stderr)
-        return 1
+        return 1, summary
 
     if total_samples == 0 and not allow_empty:
         print(f"[FAIL] Zero valid samples found under: {sample_dir}", file=sys.stderr)
-        return 1
+        return 1, summary
 
     n_b = summary["battles"]
     win_b = summary["win_battles"]

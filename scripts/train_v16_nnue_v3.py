@@ -46,6 +46,7 @@ DEFAULT_HEAD_WEIGHTS = [1.0, -1.2, -0.35]
 DEFAULT_ALPHA = 15.0
 DEFAULT_SCALE = 1.0
 STD_FLOOR = 1e-4
+ENEMY_HP_CAP = 5000.0
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -66,6 +67,8 @@ def reconstruct_features_72(rec: dict) -> np.ndarray:
     for i in range(min(56, len(nnue56))):
         v = float(nnue56[i])
         dst[i] = 0.0 if (math.isnan(v) or math.isinf(v)) else v
+    dst[23] = min(float(dst[23]), ENEMY_HP_CAP / 200.0)
+    dst[24] = min(float(dst[24]), ENEMY_HP_CAP / 100.0)
 
     allies = rec.get("allies") or []
     enemies = rec.get("enemies") or []
@@ -150,8 +153,8 @@ def reconstruct_features_72(rec: dict) -> np.ndarray:
 
     if not board_cleared:
         for e in alive_enemies:
-            enemy_total_hp += max(0.0, float(e.get("hp", 0) or 0))
-            enemy_total_max_hp += max(0.0, float(e.get("max_hp", 0) or 0))
+            enemy_total_hp += min(ENEMY_HP_CAP, max(0.0, float(e.get("hp", 0) or 0)))
+            enemy_total_max_hp += min(ENEMY_HP_CAP, max(0.0, float(e.get("max_hp", 0) or 0)))
             if int(e.get("has_revive_or_phase", 0) or 0) != 0:
                 enemy_revive_or_phase += 1
             enemy_total_poison += max(0.0, float(e.get("poison", 0) or 0))
@@ -269,7 +272,7 @@ def compute_auroc(y_true: np.ndarray, y_score: np.ndarray) -> float:
 
 def load_samples(data_dir: str, boss_weight: float, act23_weight: float) -> List[dict]:
     root = Path(data_dir)
-    files = sorted(root.rglob("*.jsonl"))
+    files = sorted(root.rglob("samples_*.jsonl"))
     rows: List[dict] = []
     for fp in files:
         with fp.open("r", encoding="utf-8") as fh:

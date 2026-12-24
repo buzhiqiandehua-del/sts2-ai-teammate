@@ -37,6 +37,7 @@ namespace AiTeammate
             + (Hidden1V3 * Hidden2V3) + Hidden2V3
             + (Hidden2V3 * OutputDimV3) + OutputDimV3;
         public const double MaxResidual = 15.0;
+        public const float EnemyHpCapV3 = 5000f;
         public const string EnvResidualMult = "AITEAMMATE_NNUE_RESIDUAL_MULT";
         public const double MinResidualMult = 0.0;
         public const double MaxResidualMult = 5.0;
@@ -825,6 +826,16 @@ namespace AiTeammate
             float actorFinalBlock = 0f;
             float actorFinalRawInc = boardCleared ? 0f : (float)Math.Max(0.0, rawIncoming);
 
+            if (sim != null && sim.SimSelfHpLossFromCards > 0 && actor != null && actor.Creature != null)
+            {
+                float selfMaxHp = Math.Max(1f, (float)actor.Creature.MaxHp);
+                float simSelfHp = Math.Max(0f, (float)(actor.Creature.CurrentHp - sim.SimSelfHpLossFromCards));
+                float simSelfRatio = simSelfHp / selfMaxHp;
+                if (simSelfRatio < 0f) simSelfRatio = 0f;
+                if (simSelfRatio > 1f) simSelfRatio = 1f;
+                dst[0] = simSelfRatio;
+            }
+
             try
             {
                 if (cs != null && cs.Players != null)
@@ -836,6 +847,12 @@ namespace AiTeammate
                         if (pl == null || pl.Creature == null) continue;
                         int hp = Math.Max(0, pl.Creature.CurrentHp);
                         if (!pl.Creature.IsAlive || hp <= 0) continue;
+
+                        bool isActor = object.ReferenceEquals(pl, actor);
+                        if (isActor && sim != null && sim.SimSelfHpLossFromCards > 0)
+                        {
+                            hp = Math.Max(0, hp - sim.SimSelfHpLossFromCards);
+                        }
 
                         int maxHp = Math.Max(1, pl.Creature.MaxHp);
                         float hpRatio = (float)hp / (float)maxHp;
@@ -855,7 +872,6 @@ namespace AiTeammate
                         if (hpRatio < 0.5f) below50Count++;
                         if (hpRatio < 0.35f) below35Count++;
 
-                        bool isActor = object.ReferenceEquals(pl, actor);
                         float blk = Math.Max(0f, pl.Creature.Block);
                         if (isActor)
                         {
@@ -923,8 +939,12 @@ namespace AiTeammate
                 BattleTraceRecorder.SafePrintErr("[AiTeammate][NNUE] ExtractFeaturesV3 ally pass failed: " + ex.Message);
             }
 
+            float simEnemiesAlive = 0f;
             float enemyTotalHp = 0f;
             float enemyTotalMaxHp = 0f;
+            float simMinHp = 0f;
+            int simVuln = 0;
+            int simWeak = 0;
             int enemyReviveOrPhase = 0;
             float enemyTotalPoison = 0f;
             float enemyTotalDoom = 0f;
@@ -938,10 +958,49 @@ namespace AiTeammate
                     {
                         Creature e = cs.Enemies[i];
                         if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
-                        enemyTotalHp += Math.Max(0, e.CurrentHp);
-                        enemyTotalMaxHp += Math.Max(0, e.MaxHp);
-                        if (CoopIntentBlackboard5_320.HasReviveOrMultiPhaseProtection(e)) enemyReviveOrPhase++;
-                        enemyTotalPoison += Math.Max(0, LearnedValueStore.GetPowerAmountExact(e, "POISON_POWER", "PoisonPower"));
+
+                        bool hasRevive = CoopIntentBlackboard5_320.HasReviveOrMultiPhaseProtection(e);
+                        int eHp = Math.Max(0, e.CurrentHp);
+                        int eMaxHp = Math.Max(0, e.MaxHp);
+                        if (sim != null)
+                        {
+                            int blk = Math.Max(0, e.Block);
+                            int addBlk = 0;
+                            if (sim.HasSimEnemyAddedBlock && sim.SimEnemyAddedBlock.TryGetValue(e, out addBlk))
+                            {
+                                blk += Math.Max(0, addBlk);
+                            }
+                            int dealt = 0;
+                            if (sim.HasSimExtraDamage && sim.SimExtraDamage.TryGetValue(e, out dealt))
+                            {
+                                int penDmg = Math.Max(0, dealt - blk);
+                                eHp -= penDmg;
+                            }
+                            if (!hasRevive && eHp <= 0) continue;
+                            if (eHp < 0) eHp = 0;
+                        }
+
+                        float clampedHp = Math.Min(EnemyHpCapV3, (float)eHp);
+                        float clampedMaxHp = Math.Min(EnemyHpCapV3, (float)eMaxHp);
+
+                        simEnemiesAlive += 1f;
+                        enemyTotalHp += clampedHp;
+                        enemyTotalMaxHp += clampedMaxHp;
+                        if (simMinHp <= 0f || clampedHp < simMinHp) simMinHp = clampedHp;
+
+                        if (LearnedValueStore.HasPowerExact(e, "VULNERABLE", "VulnerablePower")
+                            || (sim != null && sim.HasSimAddedVulnerable && sim.SimAddedVulnerable.Contains(e)))
+                        {
+                            simVuln = 1;
+                        }
+                        if (LearnedValueStore.HasPowerExact(e, "WEAK", "WeakPower")
+                            || (sim != null && sim.HasSimAddedWeak && sim.SimAddedWeak.Contains(e)))
+                        {
+                            simWeak = 1;
+                        }
+
+                        if (hasRevive) enemyReviveOrPhase++;
+                        enemyTotalPoison += Math.Max(0, LearnedValueStore.EstimatePoisonDamageNextTurn(e, sim));
                         enemyTotalDoom += Math.Max(0f, (float)Math.Round((double)LearnedValueStore.GetCreatureTotalDoom(e, sim)));
 
                         if (e.Monster != null && e.Monster.NextMove != null && e.Monster.NextMove.Intents != null)
@@ -960,6 +1019,12 @@ namespace AiTeammate
             {
                 BattleTraceRecorder.SafePrintErr("[AiTeammate][NNUE] ExtractFeaturesV3 enemy pass failed: " + ex.Message);
             }
+
+            dst[22] = simEnemiesAlive / 4f;
+            dst[23] = Math.Min(enemyTotalHp / 200f, EnemyHpCapV3 / 200f);
+            dst[24] = Math.Min(simMinHp / 100f, EnemyHpCapV3 / 100f);
+            dst[31] = simVuln;
+            dst[32] = simWeak;
 
             float secondMin = 0f;
             if (aliveCount == 1) secondMin = min1;
