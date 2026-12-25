@@ -454,6 +454,23 @@ namespace AiTeammate
                     BattleTraceCardPlayPatch.ClearPending();
                     BattleTracePotionPatch.ClearPending();
 
+                    if (CoopValueSampleExporter6_0.IsEnabled)
+                    {
+                        try
+                        {
+                            CombatState expCs = state;
+                            if (expCs == null && CombatManager.Instance != null)
+                            {
+                                expCs = CombatManager.Instance.DebugOnlyGetState();
+                            }
+                            CoopValueSampleExporter6_0.OnBattleStart(_battleId, expCs);
+                        }
+                        catch (Exception expEx)
+                        {
+                            SafePrintErr("[AiTeammate][SampleExp] OnBattleStart error: " + expEx.Message);
+                        }
+                    }
+
                     if (!ShouldRecordTraces())
                     {
                         _isRecording = false;
@@ -1525,6 +1542,18 @@ namespace AiTeammate
             AppendEvent(sb.ToString());
 
             WriteBufferToDisk();
+
+            if (CoopValueSampleExporter6_0.IsEnabled)
+            {
+                try
+                {
+                    CoopValueSampleExporter6_0.OnBattleEnd(_battleId, result, state);
+                }
+                catch (Exception expEx)
+                {
+                    SafePrintErr("[AiTeammate][SampleExp] OnBattleEnd error: " + expEx.Message);
+                }
+            }
 
             try
             {
@@ -3613,9 +3642,13 @@ namespace AiTeammate
             bool mpCoopPot = !ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2;
             double teamIncoming = 0.0;
             int teamIncomingHits = 0;
+            bool anyAllyLethal = false;
+            double teamHpRatio = 1.0;
+            double teamUnblocked = 0.0;
             if (mpCoopPot)
             {
                 ComputeTeamIncomingForPotion(cs, sim, out teamIncoming, out teamIncomingHits);
+                ComputeTeamVitalityForPotion(cs, actor, sim, out anyAllyLethal, out teamHpRatio, out teamUnblocked);
             }
             bool isTeamMitigationPotion = pid == "WEAK_POTION" || pid == "SHACKLING_POTION"
                 || pid == "BEETLE_JUICE" || pid == "POTION_OF_BINDING";
@@ -3623,7 +3656,7 @@ namespace AiTeammate
             int actIdxPotForBoss = 0;
             {
                 PotionSemanticInfo gateInfo = null;
-                try { gateInfo = PotionClassifier.Classify(potion); } catch { }
+                try { gateInfo = PotionClassifier.Classify(potion); } catch (Exception exCl) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] classify failed: " + exCl.Message); }
                 var gate = new PotionGateInput5_190();
                 gate.Room = potionRoomKind;
                 gate.PotionToken = pid;
@@ -3632,6 +3665,10 @@ namespace AiTeammate
                 gate.ActorMaxHp = actorMaxHp;
                 gate.ActorBlock = actorBlock;
                 gate.TotalIncoming = totalIncoming;
+                gate.PartySize = mpCoopPot ? cs.Players.Count : 1;
+                gate.AnyAllyLethal = mpCoopPot && anyAllyLethal;
+                gate.TeamHpRatio = mpCoopPot ? teamHpRatio : 1.0;
+                gate.TeamUnblocked = mpCoopPot ? teamUnblocked : 0.0;
                 gate.EmptyPotionSlots = CountEmptyPotionSlots(actor);
                 gate.LivingEnemies = aliveEnemyCount;
                 gate.EnemyTotalEffectiveHp = sumEnemyEffHp;
@@ -3692,7 +3729,9 @@ namespace AiTeammate
                         }
                     }
                 }
-                gate.PotionIsRevive = pid.Contains("FAIRY") || pid.Contains("GHOST_IN_A_JAR");
+                // v1.6.0 PR-A1: only true passive auto-revive potions (FAIRY) are blocked as revive;
+                // GHOST_IN_A_JAR is an active Intangible defense potion and flows through PotionIsIntangible.
+                gate.PotionIsRevive = pid.Contains("FAIRY");
                 gate.PotionKillsAllRemaining = doomKillsAll || (gate.PotionDamage > 0 && gate.PotionDamage >= sumEnemyEffHp);
                 gate.EnemySnowballThreatNextTurn = enemySnowballThreat;
                 try
@@ -3706,19 +3745,26 @@ namespace AiTeammate
                         actIdxPotForBoss = actIdxPot;
                         int totalFlPot = rsPot.TotalFloor;
                         int actFlPot = 0;
-                        try { actFlPot = rsPot.ActFloor; } catch { }
+                        try { actFlPot = rsPot.ActFloor; } catch (Exception exAf) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] ActFloor read failed: " + exAf.Message); }
                         gate.IsBossApproach = PotionRoomPolicy5_190.ComputeIsBossApproach(actIdxPot, totalFlPot, actFlPot);
                     }
                 }
-                catch { }
+                catch (Exception exRs)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] room state check failed: " + exRs.Message);
+                }
                 if (!PotionRoomPolicy5_190.Allows(gate))
                 {
                     return -1000.0;
                 }
+                bool targetIsEnemy = (target != null && target.Side == MegaCrit.Sts2.Core.Combat.CombatSide.Enemy && target.Monster != null);
+                bool potionSupportsAlly = isTeamMitigationPotion
+                    || potion.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyPlayer
+                    || potion.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyAlly;
                 if (gateInfo != null && gateInfo.RequiresAttackingEnemy
-                    && (target != null
+                    && (targetIsEnemy
                         ? (!IsEnemyAttacking(target) || GetEnemyIncomingForPotion(cs, target, sim) <= 0.0)
-                        : (!AnyEnemyAttackingForPotion(cs, sim) || (mpCoopPot && isTeamMitigationPotion ? Math.Max(totalIncoming, teamIncoming) : totalIncoming) <= 0.0)))
+                        : (!AnyEnemyAttackingForPotion(cs, sim) || (mpCoopPot && potionSupportsAlly ? Math.Max(totalIncoming, teamIncoming) : totalIncoming) <= 0.0)))
                 {
                     return -1000.0;
                 }
@@ -3953,6 +3999,11 @@ namespace AiTeammate
                 potCtx.PartySize = cs.Players.Count;
                 potCtx.TeamIncoming = teamIncoming;
                 potCtx.TeamIncomingHits = teamIncomingHits;
+                potCtx.AnyAllyLethal = anyAllyLethal;
+                potCtx.AllyLowHp = anyAllyLethal || teamHpRatio < 0.50;
+                potCtx.TeamHpRatio = teamHpRatio;
+                potCtx.TeamUnblocked = teamUnblocked;
+                potCtx.TargetIsAlly = (target != null && actor != null && actor.Creature != null && target != actor.Creature && target.Side == MegaCrit.Sts2.Core.Combat.CombatSide.Player);
                 potCtx.IsBossRoom = isBossRoom;
                 if (pid == "SPEED_POTION" && isBossRoom && totalIncoming > 0.0)
                 {
@@ -5329,11 +5380,19 @@ namespace AiTeammate
                     BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] IsPotionBeamEligible room check error: " + ex.Message);
                 }
                 var eligCtx = BuildPotionContext(cs, actor, pot, null, sim, beamIncoming, beamUnblocked, isBossOrElite);
+                bool eligAnyAllyLethal;
+                double eligTeamHpRatio;
+                double eligTeamUnblocked;
+                ComputeTeamVitalityForPotion(cs, actor, sim, out eligAnyAllyLethal, out eligTeamHpRatio, out eligTeamUnblocked);
                 eligCtx.AllowFruitJuiceInCombat = true;
                 eligCtx.IsMpCoopActive = true;
                 eligCtx.PartySize = cs.Players.Count;
                 eligCtx.TeamIncoming = beamTeamIncoming;
                 eligCtx.TeamIncomingHits = beamTeamHits;
+                eligCtx.AnyAllyLethal = eligAnyAllyLethal;
+                eligCtx.AllyLowHp = eligAnyAllyLethal || eligTeamHpRatio < 0.50;
+                eligCtx.TeamHpRatio = eligTeamHpRatio;
+                eligCtx.TeamUnblocked = eligTeamUnblocked;
                 eligCtx.IsBossRoom = beamIsBossRoom;
                 if (PotionTactics.Evaluate(eligCtx).Veto) return false;
             }
@@ -5398,6 +5457,100 @@ namespace AiTeammate
                     }
                 }
             }
+        }
+
+        public static void ComputeTeamVitalityForPotion(
+            CombatState cs,
+            Player actor,
+            SimCombatOverlay sim,
+            out bool anyAllyLethal,
+            out double teamHpRatio,
+            out double teamUnblocked)
+        {
+            anyAllyLethal = false;
+            teamHpRatio = 1.0;
+            teamUnblocked = 0.0;
+            if (cs == null || cs.Players == null || cs.Players.Count == 0) return;
+
+            int sumHp = 0;
+            int sumMaxHp = 0;
+            for (int pi = 0; pi < cs.Players.Count; pi++)
+            {
+                Player p = cs.Players[pi];
+                if (p == null || p.Creature == null || !p.Creature.IsAlive || p.Creature.CurrentHp <= 0) continue;
+                Creature pc = p.Creature;
+                sumHp += pc.CurrentHp;
+                sumMaxHp += Math.Max(1, pc.MaxHp);
+
+                double pInc = 0.0;
+                bool pcIntangible = HasPowerExact(pc, "INTANGIBLE_POWER", "IntangiblePower")
+                    || (actor != null && p == actor && sim != null && sim.SimActorIntangible);
+                int pcHardToKill = GetPowerAmountExact(pc, "HARD_TO_KILL_POWER", "HardToKillPower");
+                if (cs.Enemies != null)
+                {
+                    var oneTarget = new List<Creature>(1);
+                    oneTarget.Add(pc);
+                    for (int i = 0; i < cs.Enemies.Count; i++)
+                    {
+                        Creature e = cs.Enemies[i];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        int extra = (sim != null && sim.SimExtraDamage.ContainsKey(e)) ? sim.SimExtraDamage[e] : 0;
+                        if (e.CurrentHp + Math.Max(0, e.Block) - extra <= 0) continue;
+                        if (sim != null && sim.SimEnemyStunned.Contains(e)) continue;
+                        if (e.Monster == null || e.Monster.NextMove == null || e.Monster.NextMove.Intents == null) continue;
+                        bool existingWeak = HasPowerEntry(e, "WEAK");
+                        bool simWeak = sim != null && sim.SimAddedWeak.Contains(e) && !existingWeak;
+                        int simStrGain = (sim != null && sim.SimEnemyStrengthDelta.ContainsKey(e)) ? sim.SimEnemyStrengthDelta[e] : 0;
+                        int simCrabStr = sim != null ? GetSimCrabRageStrength(e, sim) : 0;
+                        bool simShrunk = sim != null && sim.SimEnemyShrunk.Contains(e);
+                        foreach (var intent in e.Monster.NextMove.Intents)
+                        {
+                            if (intent == null || intent.IntentType != MegaCrit.Sts2.Core.MonsterMoves.Intents.IntentType.Attack) continue;
+                            var atk = intent as MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent;
+                            if (atk == null) continue;
+                            int hits = Math.Max(1, atk.Repeats);
+                            try
+                            {
+                                double baseDmg = ComputeEnemyAttackIntentDamage(atk, oneTarget, e, false, false);
+                                double d = ApplyCombatAttackIntentModifiers(
+                                    baseDmg, hits, simCrabStr + simStrGain, simWeak, existingWeak, simShrunk,
+                                    pcIntangible, pcHardToKill, existingWeak && e.CombatState != null);
+                                if (d > 0.0) pInc += d;
+                            }
+                            catch (Exception ex)
+                            {
+                                BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] ComputeTeamVitality error: " + ex.Message);
+                            }
+                        }
+                    }
+                }
+
+                int pBlk = Math.Max(0, pc.Block);
+                if (sim != null)
+                {
+                    if (actor != null && p == actor)
+                    {
+                        pBlk += Math.Max(0, sim.SimActorBlock);
+                    }
+                    else
+                    {
+                        pBlk += Math.Max(0, sim.SimTeamBlockGained);
+                        int allyBlkAdd;
+                        if (sim.HasSimAllyAddedBlock && sim.SimAllyAddedBlock.TryGetValue(pc, out allyBlkAdd) && allyBlkAdd > 0)
+                        {
+                            pBlk += allyBlkAdd;
+                        }
+                    }
+                }
+
+                double pUnblocked = Math.Max(0.0, pInc - pBlk);
+                teamUnblocked += pUnblocked;
+                if (actor != null && p != actor && pUnblocked >= pc.CurrentHp && !pcIntangible)
+                {
+                    anyAllyLethal = true;
+                }
+            }
+            teamHpRatio = (sumMaxHp > 0) ? ((double)sumHp / sumMaxHp) : 1.0;
         }
 
         public static int CountEmptyPotionSlots(Player actor)
@@ -15723,19 +15876,24 @@ namespace AiTeammate
             bool teamCanKillBoardNow = totalEnemyEffHp > 0 && totalEnemyEffHp <= Math.Max(6, teamTotalPlayableDamage);
             if (IsFranticEscapeCard(card))
             {
-                if (sandpitRem > 0 && sandpitRem <= 1 && !teamCanKillBoardNow && !hasLethalOnTarget)
+                int fePartySize = (cs != null && cs.Players != null && cs.Players.Count > 0) ? cs.Players.Count : 1;
+                int insCurHp = 0;
+                int insMaxHp = 0;
+                if (cs != null && cs.Enemies != null)
                 {
-                    score += 280.0;
+                    for (int ii = 0; ii < cs.Enemies.Count; ii++)
+                    {
+                        Creature ie = cs.Enemies[ii];
+                        if (ie != null && ie.IsAlive && ie.CurrentHp > 0 && Act2BossTactics5_200.IsTheInsatiable(ie))
+                        {
+                            insCurHp = ie.CurrentHp;
+                            insMaxHp = ie.MaxHp;
+                            break;
+                        }
+                    }
                 }
-                else if (sandpitRem == 2 && !teamCanKillBoardNow && !hasLethalOnTarget)
-                {
-                    score += 110.0;
-                }
-                else
-                {
-                    // Safe countdown (>=3) or lethal available: suppress FranticEscape so it doesn't waste energy or add +1 cost
-                    score -= 65.0;
-                }
+                score += Act2BossTactics5_200.ScoreFranticEscapeEx(
+                    sandpitRem, cost, fePartySize, insCurHp, insMaxHp, teamCanKillBoardNow, hasLethalOnTarget);
             }
             else if (sandpitRem >= 3 && card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack && effDamage > 0.0)
             {
@@ -21475,7 +21633,10 @@ namespace AiTeammate
                 "ARMAMENTS", "TRUE_GRIT", "FEEL_NO_PAIN", "INFLAME", "BODY_SLAM",
                 "WHIRLWIND", "CORRUPTION", "DARK_EMBRACE", "BARRICADE", "BATTLE_TRANCE",
                 "UPPERCUT", "FIEND_FIRE", "SECOND_WIND", "SHOCKWAVE", "DISARM",
-                "IMPERVIOUS", "ENTRENCH", "POMMEL_STRIKE", "SPOT_WEAKNESS"
+                "IMPERVIOUS", "ENTRENCH", "POMMEL_STRIKE", "SPOT_WEAKNESS",
+                "SONG_PATH", "VIOLENT_CHORD", "LULLABY", "SERRATED_ARROWS",
+                "COVERING_FIRE", "EXPLOSIVE_ARROWS", "ECSTASY", "MYTHIC_FORM",
+                "ENCORE", "FLORESCENCE", "RHYTHM_STRIKE", "HEAVY_SHOT", "TWIN_SHOT"
             };
             for (int i = 0; i < highValueUpgrades.Length; i++)
             {

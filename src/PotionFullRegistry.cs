@@ -388,6 +388,10 @@ namespace AiTeammate
         public int PartySize = 1;
         public double TeamIncoming;
         public int TeamIncomingHits;
+        public bool AnyAllyLethal;
+        public double TeamHpRatio = 1.0;
+        public double TeamUnblocked;
+        public bool TargetIsAlly;
         public bool IsBossRoom;
         public int Turn = 1;
         public int ProjectedHpLoss;
@@ -565,7 +569,11 @@ namespace AiTeammate
                     if (h.Damage > best) best = h.Damage;
                     if (h.MultiHit || h.Finisher) best = Math.Max(best, 20);
                 }
-                if (!hasAttack || best < 14) return PotionDecision.Deny(-1000.0, "GIGANTIFICATION: no playable Attack >= 14");
+                bool bossCoopRelax = c.IsBossRoom && coopTeamGate;
+                if (!hasAttack || (!bossCoopRelax && best < 14))
+                    return PotionDecision.Deny(-1000.0, bossCoopRelax
+                        ? "GIGANTIFICATION: no playable Attack in Boss room"
+                        : "GIGANTIFICATION: no playable Attack >= 14");
                 score += 70.0 + best;
             }
             if (id == "DUPLICATOR")
@@ -639,21 +647,34 @@ namespace AiTeammate
                         score += Math.Min(60.0, c.TeamIncoming * 0.8);
                 }
             }
+            bool isSelfOnlyDefense = (e.TargetType == "Self");
             if (id == "GHOST_IN_A_JAR" || id == "BLOCK_POTION" || id == "SHIP_IN_A_BOTTLE")
             {
-                if (c.Incoming <= 0.0)
-                    return PotionDecision.Deny(-1000.0, id + ": enemy not attacking this turn");
+                if (!coopTeamGate || isSelfOnlyDefense)
+                {
+                    if (c.Incoming <= 0.0)
+                        return PotionDecision.Deny(-1000.0, id + ": enemy not attacking this turn");
+                }
+                else
+                {
+                    double effIncoming = Math.Max(c.Incoming, c.TeamIncoming);
+                    if (effIncoming <= 0.0)
+                        return PotionDecision.Deny(-1000.0, id + ": no enemy attacking team this turn");
+                    if (c.Incoming <= 0.0 && c.TeamIncoming > 0.0 && (c.AnyAllyLethal || c.AllyLowHp || c.TargetIsAlly))
+                        score += Math.Min(60.0, c.TeamIncoming * 0.8);
+                }
             }
             bool speedBossBoosted = false;
             if (id == "SPEED_POTION")
             {
-                if (c.Incoming <= 0.0)
+                double effSpeedIncoming = (coopTeamGate && !isSelfOnlyDefense) ? Math.Max(c.Incoming, c.TeamIncoming) : c.Incoming;
+                if (effSpeedIncoming <= 0.0)
                     return PotionDecision.Deny(-1000.0, id + ": enemy not attacking this turn");
                 if (coopTeamGate && (c.IsBossRoom || c.IsBossOrElite))
                 {
                     int playableBlockCount;
                     bool hasBlk = HasPlayableBlockCard(c, out playableBlockCount);
-                    if (hasBlk || c.ProjectedHpLoss >= c.Hp || c.ProjectedHpLoss >= 12)
+                    if (hasBlk || c.ProjectedHpLoss >= c.Hp || c.ProjectedHpLoss >= 12 || c.AnyAllyLethal)
                     {
                         score += 45.0 + Math.Min(45.0, playableBlockCount * 20.0);
                         speedBossBoosted = true;

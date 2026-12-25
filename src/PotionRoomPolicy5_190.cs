@@ -63,6 +63,11 @@ namespace AiTeammate
         public bool GroundHasPotionDrop;     // true when swapping out of a full belt keeps value
         public bool PotionAllowsEliteSetup;  // Necrobinder summon/doom/tempo potions allowed in Elite setup turns
         public bool AllowFruitJuiceInCombat; // v1.5.0 Sprint 4: allow FRUIT_JUICE in safe 2P+ combat
+        public int PartySize = 1;            // v1.6.0 PR-A1: 1 = 1P (legacy behavior unchanged), >= 2 = MP co-op
+        public bool AnyAllyLethal;           // v1.6.0 PR-A1: true if any living teammate faces unblocked >= hp
+        public double TeamHpRatio = 1.0;     // v1.6.0 PR-A1: sum(living hp) / sum(living maxHp)
+        public double TeamUnblocked;         // v1.6.0 PR-A1: sum of unblocked incoming across living teammates
+        public bool PotionIsEliteCombatValue;// v1.6.0 PR-A1: true for core scaling/buff/debuff/tempo combat potions
     }
 
     public static class PotionRoomPolicy5_190
@@ -164,6 +169,11 @@ namespace AiTeammate
             // #5.239 Task 3.2: Boss-approach potion protection lock on last 3 normal floors before Boss.
             if (g.IsBossApproach)
             {
+                if (g.PartySize >= 2)
+                {
+                    if (g.AnyAllyLethal) return PotionNormalReason5_190.LethalPrevention;
+                    if (g.TeamHpRatio < 0.40 && g.TeamUnblocked >= 30.0) return PotionNormalReason5_190.MassiveHpSwing;
+                }
                 if (g.EmptyPotionSlots <= 0 && g.GroundHasPotionDrop)
                 {
                     return PotionNormalReason5_190.BeltFullValue;
@@ -199,6 +209,38 @@ namespace AiTeammate
             return PotionNormalReason5_190.Denied;
         }
 
+        public static bool IsEliteCombatValueAllowedForMp(PotionGateInput5_190 g)
+        {
+            if (g == null) return false;
+            if (g.PotionIsRevive || g.PotionIsMetaOnly) return false;
+            if (g.PotionIsEliteCombatValue) return true;
+            if (string.IsNullOrEmpty(g.PotionToken)) return false;
+            string tok = g.PotionToken.Trim().ToUpperInvariant();
+            if (tok == "FAIRY_IN_A_BOTTLE" || tok == "FOUL_POTION" || tok == "GHOST_IN_A_JAR")
+            {
+                return false;
+            }
+            PotionEntry entry = PotionFullRegistry.GetById(tok);
+            if (entry == null || entry.IsNonPlayable || entry.Usage == PotionUsageKind.Automatic)
+            {
+                return false;
+            }
+            if (entry.Category == PotionCategory.BossDefense
+                || entry.Category == PotionCategory.BossScaling
+                || entry.Category == PotionCategory.ComboRequiresHand
+                || entry.Category == PotionCategory.Debuff
+                || entry.Category == PotionCategory.ResourceTempo
+                || entry.Category == PotionCategory.ClassMechanic)
+            {
+                return true;
+            }
+            if (entry.Category == PotionCategory.InstantBlock && g.TeamUnblocked >= 8.0)
+            {
+                return true;
+            }
+            return false;
+        }
+
         /// <summary>Full three-tier verdict.</summary>
         public static PotionNormalReason5_190 Evaluate(PotionGateInput5_190 g)
         {
@@ -217,10 +259,12 @@ namespace AiTeammate
                 int unblockedElite = UnblockedIncoming(g);
                 int preventedElite = PreventedHpLoss(g);
                 if (IsLethalNow(g)) return PotionNormalReason5_190.LethalPrevention;
+                if (g.PartySize >= 2 && g.AnyAllyLethal) return PotionNormalReason5_190.LethalPrevention;
                 if (preventedElite >= 8) return PotionNormalReason5_190.MassiveHpSwing;
                 if (unblockedElite >= MassiveHpSwingThreshold && (g.PotionDamage > 0 || g.PotionKillsAllRemaining))
                     return PotionNormalReason5_190.MassiveHpSwing;
                 if (g.PotionAllowsEliteSetup) return PotionNormalReason5_190.BeltFullValue;
+                if (g.PartySize >= 2 && IsEliteCombatValueAllowedForMp(g)) return PotionNormalReason5_190.BeltFullValue;
                 return PotionNormalReason5_190.Denied;
             }
             return NormalGate(g);

@@ -316,7 +316,7 @@ namespace AiTeammate
             string hiPerfVal = isMobileNonHeadless ? "false" : "true";
             string seqTurnVal = isMobileNonHeadless ? "true" : "false";
             string migratedVal = isMobileNonHeadless ? "true" : "false";
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + "\n}";
+            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"deferTreasureRelicToHumans\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + "\n}";
         }
 
         public static void LoadSettings()
@@ -439,6 +439,7 @@ namespace AiTeammate
                  FlowCoordinator.SequentialBotTurn = defaultSequentialBotTurn;
                  FlowCoordinator.MobileSequentialTurnMigrated = isMobileNonHeadless;
                  FlowCoordinator.UnknownModEventSafeFallback = true;
+                FlowCoordinator.DeferTreasureRelicToHumans = true;
                  SimWorkerServer.Enabled = defaultSimWorker;
                  SimWorkerServer.ExplicitlyEnabledByConfigOrEnv = false;
 
@@ -499,6 +500,7 @@ namespace AiTeammate
                      }
                      FlowCoordinator.AutoAdvanceUnknownModModal = ParseBoolSetting(content, "autoAdvanceUnknownModModal", false);
                      FlowCoordinator.UnknownModEventSafeFallback = ParseBoolSetting(content, "unknownModEventSafeFallback", true);
+                     FlowCoordinator.DeferTreasureRelicToHumans = ParseBoolSetting(content, "deferTreasureRelicToHumans", true);
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
                      if (parsedReviewMode >= 0 && parsedReviewMode <= 2)
@@ -622,7 +624,7 @@ namespace AiTeammate
                 }
                 catch { }
 
-                BattleTraceRecorder.SafePrint(string.Format("[AiTeammate] config: coordination={0} wait={1} hold={2} midturn={3} autoRoute={4} autoCard={5} autoEvent={6} autoRest={7} autoNeow={8} autoShop={9} shopRemoval={10} floatingEndTurn={11} fixedP1CombatControl={12} showSolverUi={13} showLmcUi={14}",
+                BattleTraceRecorder.SafePrint(string.Format("[AiTeammate] config: coordination={0} wait={1} hold={2} midturn={3} autoRoute={4} autoCard={5} autoEvent={6} autoRest={7} autoNeow={8} autoShop={9} shopRemoval={10} floatingEndTurn={11} fixedP1CombatControl={12} showSolverUi={13} showLmcUi={14} deferTreasureRelicToHumans={15}",
                     TurnCoordinator.CoordinationEnabled,
                     TurnCoordinator.WaitEnabled,
                     TurnCoordinator.HoldEnabled,
@@ -637,7 +639,8 @@ namespace AiTeammate
                     FlowCoordinator.FloatingEndTurnEnabled,
                     TurnCoordinator.FixedP1CombatControl,
                     FlowCoordinator.ShowCombatSolverUi,
-                    FlowCoordinator.ShowLocalMultiControlUi));
+                    FlowCoordinator.ShowLocalMultiControlUi,
+                    FlowCoordinator.DeferTreasureRelicToHumans));
                 BattleTraceRecorder.SafePrint("[AiTeammate][Coord] fixed-p1-combat-control enabled=" + TurnCoordinator.FixedP1CombatControl.ToString().ToLowerInvariant());
                 if (forceHeadlessAutoFlags) BattleTraceRecorder.SafePrint(HeadlessAutoFlags5_191.ForcedLogLine);
                 // #5.193 Task 1: one-time safe NNUE weight load at startup. Missing/corrupt files
@@ -1848,7 +1851,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.5.2 — 2026-12-24 Multi-AI & Hybrid End-Turn Hotfix (Broadcast Buffer Isolation, PhaseOneFlush Watchdog, B-1/B-2/C-1..C-6 Isolation, 2.8x Zero-Drift Beam Caching & Viewport Tree Guard)");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.6.0 — 2026-12-25 Community Chest Defer Toggle + 4P Combat AI & Macro Upgrades (GhostInAJar/DefensePotion, Decimillipede/KaiserCrab/KnowledgeDemon/Insatiable, Revival Guards, Deck Diet/Scaling/Fool/Shop/Rest/Smith)");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -3365,6 +3368,17 @@ private static void PatchFlowCoordinator(Harmony harmony)
                             TurnCoordinator.PlanEmptyRecoveryInProgress = false;
                             TurnCoordinator.RecalcSucceeded = true;
                             GD.Print(string.Format("[AiTeammate][Coord] p2-turn-settled recalc-cleared turn={0} owner=P{1} solverRecalculating=false", currentTurn, ownerId));
+                            if (CoopValueSampleExporter6_0.IsEnabled)
+                            {
+                                try
+                                {
+                                    CoopValueSampleExporter6_0.OnActorTurnEnd(cs, ownerPlayer, currentTurn);
+                                }
+                                catch (Exception expEx)
+                                {
+                                    BattleTraceRecorder.SafePrintErr("[AiTeammate][SampleExp] EndPlayerTurnActionPostfix error: " + expEx.Message);
+                                }
+                            }
                         }
                         else
                         {
@@ -3720,6 +3734,23 @@ private static void PatchFlowCoordinator(Harmony harmony)
                 }
 
                 try { BattleTraceRecorder.OnEndTurn("P1", TurnCoordinator.TurnNumber); } catch { }
+                if (CoopValueSampleExporter6_0.IsEnabled)
+                {
+                    try
+                    {
+                        var expCs = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
+                        if (expCs != null && expCs.Players != null && expCs.Players.Count >= 2)
+                        {
+                            Player p1Ref = FlowCoordinator.GetPlayer1();
+                            if (p1Ref == null) p1Ref = expCs.Players[0];
+                            CoopValueSampleExporter6_0.OnActorTurnEnd(expCs, p1Ref, TurnCoordinator.TurnNumber);
+                        }
+                    }
+                    catch (Exception expEx)
+                    {
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][SampleExp] OnEndedTurnLocallyPrefix error: " + expEx.Message);
+                    }
+                }
 
                 if (TurnCoordinator.IsWaiting)
 

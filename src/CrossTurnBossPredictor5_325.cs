@@ -98,6 +98,12 @@ namespace AiTeammate
             public int AeonglassAdditionalStrength;
             public int AeonglassIncreasingIntensityTotalStrength;
             public int WitheringPresenceCardsLeft;
+
+            // v1.6.0 PR-A2: KaiserCrab (Crusher + Rocket) cross-turn burst/scaling profile
+            public bool IsCrusher;
+            public bool IsRocket;
+            public bool IsKaiserCrabBurstNext;
+            public bool IsKaiserCrabScalingNext;
         }
 
         public sealed class CrossTurnRootSnapshot
@@ -128,6 +134,7 @@ namespace AiTeammate
             public bool IsAeonglassPresent;
             public bool IsAeonglassIntensityNext;
             public int MinWitheringCardsLeft;
+            public bool IsKaiserCrabBurstOrScalingNext;
         }
 
         private static readonly object _reflectLock = new object();
@@ -556,6 +563,20 @@ namespace AiTeammate
                     profile.AeonglassIncreasingIntensityTotalStrength = Math.Max(0, incTotal);
                 }
             }
+            else if (upperId.IndexOf("CRUSHER", StringComparison.Ordinal) >= 0
+                || string.Equals(typeName, "Crusher", StringComparison.Ordinal))
+            {
+                profile.IsCrusher = true;
+                profile.IsBoss = true;
+                profile.IsBossOrElite = true;
+            }
+            else if (upperId.IndexOf("ROCKET", StringComparison.Ordinal) >= 0
+                || string.Equals(typeName, "Rocket", StringComparison.Ordinal))
+            {
+                profile.IsRocket = true;
+                profile.IsBoss = true;
+                profile.IsBossOrElite = true;
+            }
         }
 
         private static void PopulateDeterministicIntentMetrics(
@@ -830,7 +851,7 @@ namespace AiTeammate
                         prof.NormalizedMonsterId = entryId.Trim().ToUpperInvariant();
 
                         PopulateBossProfileFromMonster(e.Monster, prof.NormalizedMonsterId, prof);
-                        bool isCoreBoss = prof.IsTestSubject || prof.IsKnowledgeDemon || prof.IsTheInsatiable || prof.IsQueen || prof.IsAeonglass;
+                        bool isCoreBoss = prof.IsTestSubject || prof.IsKnowledgeDemon || prof.IsTheInsatiable || prof.IsQueen || prof.IsAeonglass || prof.IsCrusher || prof.IsRocket;
                         if (isCoreBoss) anyCoreBoss = true;
                         prof.IsBoss = roomIsBoss || isCoreBoss;
                         prof.IsBossOrElite = IsEncounterBossOrElitePure(encounterBossOrElite, currentRoomBossOrElite, isCoreBoss);
@@ -940,6 +961,39 @@ namespace AiTeammate
                             else if (aeonMove.IndexOf("INCREASING_INTENSITY", StringComparison.Ordinal) >= 0)
                             {
                                 snap.IsAeonglassIntensityNext = true;
+                            }
+                        }
+
+                        if (prof.IsCrusher || prof.IsRocket)
+                        {
+                            string kcCurMove = "";
+                            try
+                            {
+                                if (e.Monster.NextMove != null && !string.IsNullOrEmpty(e.Monster.NextMove.StateId))
+                                {
+                                    kcCurMove = e.Monster.NextMove.StateId.ToUpperInvariant();
+                                }
+                            }
+                            catch (Exception exKc)
+                            {
+                                BattleTraceRecorder.SafePrintErr("[AiTeammate][CrossTurn] KaiserCrab NextMove read failed: " + exKc.Message);
+                            }
+                            string kcNextMove = (prof.NextMoveStateId ?? "").ToUpperInvariant();
+                            if (prof.IsRocket && (kcCurMove.IndexOf("CHARGE_UP", StringComparison.Ordinal) >= 0
+                                || kcNextMove.IndexOf("ROCKET_CLAW", StringComparison.Ordinal) >= 0))
+                            {
+                                prof.IsKaiserCrabBurstNext = true;
+                                prof.NextIsHeavyThreat = true;
+                                snap.AnyDeterministicHeavyThreat = true;
+                                snap.IsKaiserCrabBurstOrScalingNext = true;
+                            }
+                            if (kcCurMove.IndexOf("ADAPT", StringComparison.Ordinal) >= 0
+                                || kcCurMove.IndexOf("CHARGE_UP", StringComparison.Ordinal) >= 0
+                                || kcNextMove.IndexOf("ADAPT", StringComparison.Ordinal) >= 0
+                                || kcNextMove.IndexOf("ENLARGING_STRIKE", StringComparison.Ordinal) >= 0)
+                            {
+                                prof.IsKaiserCrabScalingNext = true;
+                                snap.IsKaiserCrabBurstOrScalingNext = true;
                             }
                         }
                     }
@@ -1078,6 +1132,37 @@ namespace AiTeammate
             out double offensiveAdj,
             out double defensiveAdj)
         {
+            EvaluateCrossTurnResourcesSplitPure(
+                anyDeterministicHeavyThreat, allLivingNonAttackNextTurn, hasMultiHitHeavyThreat,
+                maxTestSubjectMultiClaw, addedMultiTurnWeakCount, addedPermStrLoss,
+                actorHasBlockRetention, surplusBlock, simNextTurnBlock, simNextTurnEnergy,
+                happyFlowerNextTurnEnergy, addedMultiTurnVulnCount, simPowerInvestmentValue,
+                endPenNibCounter, isKnowledgeDemonHighPressure, isInsatiableSandpitUrgent,
+                isQueenEnragedNext, false, out offensiveAdj, out defensiveAdj);
+        }
+
+        public static void EvaluateCrossTurnResourcesSplitPure(
+            bool anyDeterministicHeavyThreat,
+            bool allLivingNonAttackNextTurn,
+            bool hasMultiHitHeavyThreat,
+            int maxTestSubjectMultiClaw,
+            int addedMultiTurnWeakCount,
+            int addedPermStrLoss,
+            bool actorHasBlockRetention,
+            int surplusBlock,
+            int simNextTurnBlock,
+            int simNextTurnEnergy,
+            bool happyFlowerNextTurnEnergy,
+            int addedMultiTurnVulnCount,
+            double simPowerInvestmentValue,
+            int endPenNibCounter,
+            bool isKnowledgeDemonHighPressure,
+            bool isInsatiableSandpitUrgent,
+            bool isQueenEnragedNext,
+            bool isKaiserCrabBurstOrScalingNext,
+            out double offensiveAdj,
+            out double defensiveAdj)
+        {
             offensiveAdj = 0.0;
             defensiveAdj = 0.0;
 
@@ -1141,6 +1226,13 @@ namespace AiTeammate
             {
                 if (addedMultiTurnWeakCount > 0) defensiveAdj += 3.0;
                 if (addedPermStrLoss > 0) defensiveAdj += Math.Min(4.0, addedPermStrLoss * 1.0);
+            }
+
+            if (isKaiserCrabBurstOrScalingNext)
+            {
+                if (addedMultiTurnWeakCount > 0) defensiveAdj += 3.5;
+                if (addedPermStrLoss > 0) defensiveAdj += Math.Min(6.0, addedPermStrLoss * 1.8);
+                if (simNextTurnBlock > 0) defensiveAdj += Math.Min(4.0, simNextTurnBlock * 0.25);
             }
         }
 
@@ -1525,6 +1617,7 @@ namespace AiTeammate
                 snap.IsKnowledgeDemonHighPressure,
                 snap.IsInsatiableSandpitUrgent,
                 snap.IsQueenEnragedNext,
+                snap.IsKaiserCrabBurstOrScalingNext,
                 out resOff,
                 out resDef);
             offensiveAdj += resOff;

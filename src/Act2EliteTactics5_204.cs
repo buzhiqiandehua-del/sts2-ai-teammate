@@ -159,6 +159,215 @@ namespace AiTeammate
             return adj;
         }
 
+        /// <summary>
+        /// v1.6.0 PR-A2: Ratio-aware CRUSHER + ROCKET adjustment for 4P / scaled encounters.
+        /// Delegates verbatim to the legacy 11-arg overload for 1P (partySize <= 1 &amp;&amp; maxHp <= 350).
+        /// </summary>
+        public static double EvaluateCrusherRocketAdjustment(
+            bool isAoe,
+            bool appliesWeakOrStrLoss,
+            bool targetsRocket,
+            bool targetsCrusher,
+            bool targetLethal,
+            bool rocketSleeping,
+            bool rocketCharging,
+            bool crusherMultiAttacking,
+            int crusherHp,
+            int rocketHp,
+            int crusherMaxHp,
+            int rocketMaxHp,
+            int incomingHitsFromTarget,
+            int partySize,
+            bool emergencyIncomingHigh,
+            bool targetAboutToBurst)
+        {
+            if (partySize <= 1 && Math.Max(crusherMaxHp, rocketMaxHp) <= 350)
+            {
+                return EvaluateCrusherRocketAdjustment(
+                    isAoe, appliesWeakOrStrLoss, targetsRocket, targetsCrusher, targetLethal,
+                    rocketSleeping, rocketCharging, crusherMultiAttacking,
+                    crusherHp, rocketHp, incomingHitsFromTarget);
+            }
+
+            double adj = 0.0;
+            bool bothAlive = crusherHp > 0 && rocketHp > 0;
+            if (bothAlive && isAoe)
+            {
+                adj += 11.0;
+            }
+            if (appliesWeakOrStrLoss)
+            {
+                if (bothAlive) adj += 10.0;
+                if (targetsCrusher && crusherMultiAttacking) adj += 8.0;
+                if (targetsRocket && (rocketCharging || targetAboutToBurst)) adj += 6.0;
+            }
+            if (bothAlive)
+            {
+                double crusherRatio = crusherMaxHp > 0 ? ((double)crusherHp / (double)crusherMaxHp) : 0.0;
+                double rocketRatio = rocketMaxHp > 0 ? ((double)rocketHp / (double)rocketMaxHp) : 0.0;
+                double survivorRatio = targetsRocket ? crusherRatio : rocketRatio;
+                double targetRatio = targetsRocket ? rocketRatio : crusherRatio;
+                double otherRatio = survivorRatio;
+
+                if (targetLethal)
+                {
+                    if (survivorRatio <= 0.18)
+                    {
+                        adj += 28.0;
+                    }
+                    else if (targetRatio <= 0.15 || (emergencyIncomingHigh && targetAboutToBurst))
+                    {
+                        // v1.6.0 PR-A2: Unblock finishing a low-HP or immediately bursting arm.
+                        adj += 15.0;
+                    }
+                    else if (targetsRocket && crusherRatio > 0.25)
+                    {
+                        adj -= 90.0;
+                    }
+                    else
+                    {
+                        adj -= 35.0;
+                    }
+                }
+                else
+                {
+                    if (crusherRatio > 0.35 && rocketRatio > 0.35)
+                    {
+                        if (targetRatio - otherRatio >= 0.15) adj += 14.0;
+                        else if (otherRatio - targetRatio >= 0.15) adj -= 10.0;
+                    }
+                    bool rocketLowWhileCrusherHigh = (rocketRatio <= 0.35 && crusherRatio >= 0.45);
+                    if (targetsRocket && rocketRatio <= 0.15)
+                    {
+                        adj += 18.0;
+                    }
+                    else if (targetsRocket && (rocketCharging || rocketSleeping) && !rocketLowWhileCrusherHigh)
+                    {
+                        adj += 9.0;
+                    }
+                    else if (targetsCrusher && rocketLowWhileCrusherHigh)
+                    {
+                        adj += 12.0;
+                    }
+                    else if (targetsCrusher && crusherMultiAttacking && incomingHitsFromTarget >= 2)
+                    {
+                        adj += 4.0;
+                    }
+                }
+            }
+            return adj;
+        }
+
+        public static double EvaluateKaiserCrabTerminalPure(
+            int crusherPreHp,
+            int crusherSimHp,
+            int crusherMaxHp,
+            int rocketPreHp,
+            int rocketSimHp,
+            int rocketMaxHp,
+            bool crusherDead,
+            bool rocketDead,
+            bool crusherBurstNext,
+            bool rocketBurstNext,
+            bool emergencyIncomingHigh,
+            int partySize)
+        {
+            bool useScaled = (partySize >= 2) || (Math.Max(crusherMaxHp, rocketMaxHp) > 350);
+            if (!useScaled)
+            {
+                if (rocketDead && !crusherDead)
+                {
+                    double cRatio = (crusherMaxHp > 0) ? ((double)crusherSimHp / (double)crusherMaxHp) : 0.0;
+                    if (cRatio > 0.35 || crusherSimHp > 45)
+                        return -(300.0 + 200.0 * Math.Min(1.0, cRatio));
+                }
+                else if (crusherDead && !rocketDead)
+                {
+                    double rRatio = (rocketMaxHp > 0) ? ((double)rocketSimHp / (double)rocketMaxHp) : 0.0;
+                    if (rRatio > 0.35 || rocketSimHp > 45)
+                        return -(220.0 + 150.0 * Math.Min(1.0, rRatio));
+                }
+                return 0.0;
+            }
+
+            if (rocketDead && !crusherDead)
+            {
+                double rocketPreRatio = (rocketMaxHp > 0) ? ((double)rocketPreHp / (double)rocketMaxHp) : 0.0;
+                double crusherRatio = (crusherMaxHp > 0) ? ((double)crusherSimHp / (double)crusherMaxHp) : 0.0;
+                if (rocketPreRatio <= 0.15 || (rocketBurstNext && emergencyIncomingHigh))
+                {
+                    return 0.0;
+                }
+                if (crusherRatio > 0.25)
+                {
+                    return -(180.0 + 120.0 * Math.Min(1.0, crusherRatio));
+                }
+                return 0.0;
+            }
+            if (crusherDead && !rocketDead)
+            {
+                double crusherPreRatio = (crusherMaxHp > 0) ? ((double)crusherPreHp / (double)crusherMaxHp) : 0.0;
+                double rocketRatio = (rocketMaxHp > 0) ? ((double)rocketSimHp / (double)rocketMaxHp) : 0.0;
+                if (crusherPreRatio <= 0.15 || (crusherBurstNext && emergencyIncomingHigh))
+                {
+                    return 0.0;
+                }
+                if (rocketRatio > 0.25)
+                {
+                    return -(140.0 + 100.0 * Math.Min(1.0, rocketRatio));
+                }
+                return 0.0;
+            }
+            if (!crusherDead && !rocketDead && crusherMaxHp > 0 && rocketMaxHp > 0)
+            {
+                double cPreR = (double)crusherPreHp / (double)crusherMaxHp;
+                double rPreR = (double)rocketPreHp / (double)rocketMaxHp;
+                double cPostR = (double)crusherSimHp / (double)crusherMaxHp;
+                double rPostR = (double)rocketSimHp / (double)rocketMaxHp;
+                if (cPreR > 0.35 && rPreR > 0.35)
+                {
+                    double preDiff = Math.Abs(cPreR - rPreR);
+                    double postDiff = Math.Abs(cPostR - rPostR);
+                    return Math.Max(-14.0, Math.Min(14.0, (preDiff - postDiff) * 35.0));
+                }
+            }
+            return 0.0;
+        }
+
+        private static bool IsBurstMoveState(Creature en)
+        {
+            if (en == null || en.Monster == null || en.Monster.NextMove == null) return false;
+            string sid = (en.Monster.NextMove.StateId ?? "").ToUpperInvariant();
+            return sid.IndexOf("ROCKET_CLAW", StringComparison.Ordinal) >= 0
+                || sid.IndexOf("ENLARGING_STRIKE", StringComparison.Ordinal) >= 0
+                || sid.IndexOf("BUG_STING", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsTeamEmergencyIncoming(CombatState cs, Player actor, int partySize)
+        {
+            if (cs == null || actor == null) return false;
+            try
+            {
+                int inc = LearnedValueStore.EstimateUnblockedIncoming(cs, actor);
+                int actorHp = (actor.Creature != null) ? actor.Creature.CurrentHp : 50;
+                int actorBlk = (actor.Creature != null) ? actor.Creature.Block : 0;
+                if (inc >= actorHp + actorBlk || (actorHp > 0 && inc >= actorHp * 0.60)) return true;
+                if (partySize >= 2)
+                {
+                    bool anyAllyLethal;
+                    double teamHpRatio;
+                    double teamUnblocked;
+                    LearnedValueStore.ComputeTeamVitalityForPotion(cs, actor, null, out anyAllyLethal, out teamHpRatio, out teamUnblocked);
+                    if (anyAllyLethal || (teamHpRatio < 0.45 && teamUnblocked >= 30.0)) return true;
+                }
+            }
+            catch (Exception exEmerg)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][KaiserCrab] emergency incoming check failed: " + exEmerg.Message);
+            }
+            return false;
+        }
+
         private static bool IsStrengthLossOrIntangibleCard(CardModel card)
         {
             if (card == null || card.Id == null) return false;
@@ -280,7 +489,15 @@ namespace AiTeammate
 
                 double rocketHpRatio = (rocket != null && rocket.MaxHp > 0) ? ((double)rocket.CurrentHp / rocket.MaxHp) : 1.0;
                 double crusherHpRatio = (crusher != null && crusher.MaxHp > 0) ? ((double)crusher.CurrentHp / crusher.MaxHp) : 1.0;
-                bool gateRocketFocus = (rocket != null && crusher != null && rocketHpRatio < 0.35 && crusherHpRatio > 0.40);
+                int partySize = (cs.Players != null && cs.Players.Count > 0) ? cs.Players.Count : 1;
+                int cMax = crusher != null ? crusher.MaxHp : 0;
+                int rMax = rocket != null ? rocket.MaxHp : 0;
+                bool useScaled = (partySize >= 2) || (Math.Max(cMax, rMax) > 350);
+                bool gateRocketFocus = useScaled
+                    ? (rocket != null && crusher != null && rocketHpRatio <= 0.35 && crusherHpRatio >= 0.45)
+                    : (rocket != null && crusher != null && rocketHpRatio < 0.35 && crusherHpRatio > 0.40);
+                bool emergencyHigh = useScaled && IsTeamEmergencyIncoming(cs, actor, partySize);
+                bool targetBurst = target != null && IsBurstMoveState(target);
 
                 adj += EvaluateCrusherRocketAdjustment(
                     isAoe,
@@ -293,9 +510,14 @@ namespace AiTeammate
                     cHits >= 2,
                     crusher != null ? crusher.CurrentHp : 0,
                     rocket != null ? rocket.CurrentHp : 0,
-                    targetsCrusher ? cHits : (targetsRocket ? rHits : 0));
+                    cMax,
+                    rMax,
+                    targetsCrusher ? cHits : (targetsRocket ? rHits : 0),
+                    partySize,
+                    emergencyHigh,
+                    targetBurst);
 
-                if (gateRocketFocus && !targetLethal)
+                if (gateRocketFocus && !targetLethal && !(useScaled && targetsRocket && rocketHpRatio <= 0.15))
                 {
                     if (targetsCrusher) adj += 14.0;
                     else if (targetsRocket) adj -= 12.0;
@@ -351,23 +573,15 @@ namespace AiTeammate
                     int rPoison = LearnedValueStore.EstimatePoisonDamageNextTurn(rocket, sim);
                     bool rocketDead = (rocketSimHp <= 0) || (rDoom + rPoison > 0 && rocketSimHp <= (rDoom + rPoison));
 
-                    if (rocketDead && !crusherDead)
-                    {
-                        double crusherRatio = (crusher.MaxHp > 0) ? ((double)crusherSimHp / crusher.MaxHp) : 0.0;
-                        if (crusherRatio > 0.35 || crusherSimHp > 45)
-                        {
-                            return -(300.0 + 200.0 * Math.Min(1.0, crusherRatio));
-                        }
-                    }
-                    else if (crusherDead && !rocketDead)
-                    {
-                        double rocketRatio = (rocket.MaxHp > 0) ? ((double)rocketSimHp / rocket.MaxHp) : 0.0;
-                        if (rocketRatio > 0.35 || rocketSimHp > 45)
-                        {
-                            return -(220.0 + 150.0 * Math.Min(1.0, rocketRatio));
-                        }
-                    }
-                    return 0.0;
+                    int partySize = (cs.Players != null && cs.Players.Count > 0) ? cs.Players.Count : 1;
+                    bool emergencyHigh = (partySize >= 2 || Math.Max(crusher.MaxHp, rocket.MaxHp) > 350)
+                        && IsTeamEmergencyIncoming(cs, actor, partySize);
+                    return EvaluateKaiserCrabTerminalPure(
+                        crusher.CurrentHp, crusherSimHp, crusher.MaxHp,
+                        rocket.CurrentHp, rocketSimHp, rocket.MaxHp,
+                        crusherDead, rocketDead,
+                        IsBurstMoveState(crusher), IsBurstMoveState(rocket),
+                        emergencyHigh, partySize);
                 }
 
                 if (killCount == 1)

@@ -77,6 +77,12 @@ namespace AiTeammate
         ///   R2: Disintegration vs Sloth (max 3 cards/turn)
         ///   R3: Disintegration vs WasteAway/Amnesia (-1 max energy)
         /// </summary>
+        public static bool IsKnowledgeDemonCurseToken(string normToken)
+        {
+            string u = (normToken ?? "").Trim().ToUpperInvariant();
+            return u == "DISINTEGRATION" || u == "MIND_ROT" || u == "SLOTH" || u == "WASTE_AWAY" || u == "AMNESIA";
+        }
+
         public static double ScoreKnowledgeDemonCurseOption(
             string normToken,
             bool defenseSufficient,
@@ -160,7 +166,7 @@ namespace AiTeammate
 
         /// <summary>
         /// #5.201 Task 2: Cost-aware FRANTIC_ESCAPE control against THE_INSATIABLE.
-        ///   - Sandpit <= 1: +65 - cost*6 (must play lowest-cost copy to survive)
+        ///   - Sandpit <= 1: must play lowest-cost copy to survive
         ///   - Sandpit >= 2: no urgent +28; only tiny fallback when cost <= 1, penalize cost >= 2
         /// </summary>
         public static double ScoreFranticEscape(int sandpitTurnsLeft, int cardCost)
@@ -179,6 +185,67 @@ namespace AiTeammate
                 return 4.0 - c * 2.0;
             }
             return -6.0 * (c - 1);
+        }
+
+        /// <summary>
+        /// v1.6.0 PR-A2: Single authoritative FRANTIC_ESCAPE scorer (eliminates double-counting
+        /// between BattleTraceRecorder and Act2BossTactics5_200).
+        /// For 4P (partySize >= 2):
+        ///   - Lethal available: strong negative so team kills instead of stalling.
+        ///   - Sandpit == 1: must survive (+5000 - 10*c).
+        ///   - Sandpit == 2: mildly encourage c <= 1, suppress c >= 2; further lowered in boss kill window.
+        ///   - Sandpit >= 3: suppress c >= 1 (especially c >= 2) to prevent draining team DPS/energy.
+        /// </summary>
+        public static double ScoreFranticEscapeEx(
+            int sandpitTurnsLeft,
+            int cardCost,
+            int partySize,
+            int bossCurrentHp,
+            int bossMaxHp,
+            bool teamCanKillBoardNow,
+            bool hasLethalOnTarget)
+        {
+            int c = Math.Max(0, cardCost);
+            if (partySize < 2)
+            {
+                if (teamCanKillBoardNow || hasLethalOnTarget) return -65.0;
+                if (sandpitTurnsLeft <= 0) return -65.0;
+                return ScoreFranticEscape(sandpitTurnsLeft, c);
+            }
+
+            if (teamCanKillBoardNow || hasLethalOnTarget)
+            {
+                return -80.0 - c * 10.0;
+            }
+            if (sandpitTurnsLeft <= 0)
+            {
+                return -30.0 - c * 10.0;
+            }
+            if (sandpitTurnsLeft == 1)
+            {
+                return 5000.0 - c * 10.0;
+            }
+
+            bool bossInKillWindow = (bossMaxHp > 0 && (double)bossCurrentHp / (double)bossMaxHp <= 0.18)
+                || (bossCurrentHp > 0 && bossCurrentHp <= 280);
+
+            if (sandpitTurnsLeft == 2)
+            {
+                if (bossInKillWindow)
+                {
+                    return (c <= 1) ? (12.0 - c * 6.0) : (-35.0 - (c - 2) * 10.0);
+                }
+                return (c <= 1) ? (35.0 - c * 8.0) : (-18.0 - (c - 2) * 10.0);
+            }
+
+            // sandpitTurnsLeft >= 3
+            if (bossInKillWindow)
+            {
+                return -45.0 - c * 12.0;
+            }
+            if (c == 0) return 4.0;
+            if (c == 1) return -12.0;
+            return -38.0 - (c - 2) * 12.0;
         }
 
         /// <summary>
@@ -215,7 +282,67 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// Pure numeric terminal adjustment for unit testing & live beam evaluation.
+        /// v1.6.0 PR-A1: ratio-aware Decimillipede evaluation for 4P / scaled segment HP (&gt;70).
+        /// Preserves the legacy 6-arg overload verbatim for 1P (partySize &lt; 2 &amp;&amp; targetMaxHp &lt;= 70).
+        /// </summary>
+        public static double EvaluateDecimillipedeTargetPure(
+            int targetHp,
+            int targetMaxHp,
+            int maxAliveHp,
+            double otherMaxHpRatio,
+            int targetStrength,
+            bool emergencySurvival,
+            bool isKill,
+            bool allSegmentsCleared,
+            int partySize)
+        {
+            if (partySize < 2 && targetMaxHp <= 70)
+            {
+                return EvaluateDecimillipedeTargetPure(
+                    targetHp, maxAliveHp, targetStrength, emergencySurvival, isKill, allSegmentsCleared);
+            }
+            if (allSegmentsCleared) return 120.0;
+            if (emergencySurvival)
+            {
+                return isKill ? 55.0 : 15.0;
+            }
+            if (targetStrength >= 3)
+            {
+                if (isKill && !allSegmentsCleared && otherMaxHpRatio > 0.55)
+                {
+                    return -120.0;
+                }
+                return isKill ? (42.0 + targetStrength * 4.0) : (targetStrength * 3.0);
+            }
+            double adj = 0.0;
+            int tol = Math.Max(5, (int)(maxAliveHp * 0.12));
+            if (maxAliveHp > 0 && targetHp >= maxAliveHp - tol) adj += 14.0;
+            if (isKill && otherMaxHpRatio > 0.35) adj -= 120.0;
+            return adj;
+        }
+
+        /// <summary>
+        /// v1.6.0 PR-A1: pure helper checking whether remaining Reattach segments still hold high HP.
+        /// Uses ratio threshold in 4P or scaled encounters (totalReattachMaxHp &gt; 180) so two
+        /// battered 25/160 HP segments do not trigger the legacy 1P sum &gt; 45 penalty.
+        /// </summary>
+        public static bool AreReattachSurvivorsHighHpPure(
+            double maxPostReattachHpRatio,
+            int sumPostReattachHp,
+            int totalReattachMaxHp,
+            int partySize)
+        {
+            bool useScaled = (partySize >= 2) || (totalReattachMaxHp > 180);
+            if (useScaled)
+            {
+                double sumRatio = (totalReattachMaxHp > 0) ? ((double)sumPostReattachHp / totalReattachMaxHp) : 0.0;
+                return maxPostReattachHpRatio > 0.30 || sumRatio > 0.28;
+            }
+            return maxPostReattachHpRatio > 0.30 || sumPostReattachHp > 45;
+        }
+
+        /// <summary>
+        /// Pure numeric terminal adjustment for unit testing & live beam evaluation (legacy 1P-compat overload).
         /// </summary>
         public static double EvaluateAct2BossTerminalPure(
             bool isKnowledgeDemon,
@@ -229,11 +356,41 @@ namespace AiTeammate
             int revivingSegments,
             bool allSegmentsCleared)
         {
+            return EvaluateAct2BossTerminalPure(
+                isKnowledgeDemon, isTheInsatiable, isDecimillipede,
+                simDamage, killCount, sandpitTurnsLeft, disintegrationAmt,
+                aliveSegments, revivingSegments, allSegmentsCleared,
+                1, 0.0, false, 0.0, false);
+        }
+
+        /// <summary>
+        /// v1.6.0 PR-A2: authoritative Act 2 boss terminal adjustment forwarding real roundNumber
+        /// and KnowledgeDemon lookahead inputs so EvaluateKnowledgeDemonLookaheadPure runs ONCE.
+        /// </summary>
+        public static double EvaluateAct2BossTerminalPure(
+            bool isKnowledgeDemon,
+            bool isTheInsatiable,
+            bool isDecimillipede,
+            double simDamage,
+            int killCount,
+            int sandpitTurnsLeft,
+            int disintegrationAmt,
+            int aliveSegments,
+            int revivingSegments,
+            bool allSegmentsCleared,
+            int roundNumber,
+            double kdPowerInvestmentValue,
+            bool kdAppliedVulnerableThisTurn,
+            double kdEndBlockGain,
+            bool kdSavedLethalIncoming)
+        {
             double adj = 0.0;
             if (isKnowledgeDemon)
             {
+                int safeRound = roundNumber >= 1 ? roundNumber : 1;
                 adj += DualCombatEnv.EvaluateKnowledgeDemonLookaheadPure(
-                    1, false, simDamage, 0.0, false, disintegrationAmt, 0.0, false);
+                    safeRound, false, simDamage, kdPowerInvestmentValue,
+                    kdAppliedVulnerableThisTurn, disintegrationAmt, kdEndBlockGain, kdSavedLethalIncoming);
             }
             if (isTheInsatiable)
             {
@@ -273,6 +430,21 @@ namespace AiTeammate
             bool boardCleared,
             LearnedValueStore.SimCombatOverlay sim)
         {
+            return EvaluateLiveTerminalAdjustment(cs, actor, simDamage, killCount, boardCleared, sim, 0.0, false, 0.0, false);
+        }
+
+        public static double EvaluateLiveTerminalAdjustment(
+            CombatState cs,
+            Player actor,
+            double simDamage,
+            int killCount,
+            bool boardCleared,
+            LearnedValueStore.SimCombatOverlay sim,
+            double kdPowerInvestmentValue,
+            bool kdAppliedVulnerableThisTurn,
+            double kdEndBlockGain,
+            bool kdSavedLethalIncoming)
+        {
             if (cs == null || cs.Enemies == null) return 0.0;
             bool kd = false, ins = false, dec = false;
             int aliveSegs = 0, revSegs = 0;
@@ -285,6 +457,7 @@ namespace AiTeammate
             int maxPostReattachHp = 0;
             double maxPostReattachHpRatio = 0.0;
             int sumPostReattachHp = 0;
+            int totalReattachMaxHp = 0;
             int minAlivePostReattachHp = int.MaxValue;
 
             for (int i = 0; i < cs.Enemies.Count; i++)
@@ -304,6 +477,7 @@ namespace AiTeammate
                 if ((hasReattach || isDecSeg) && e.IsAlive && e.CurrentHp > 0 && !IsDecimillipedeReviving(e))
                 {
                     initReattachAlive++;
+                    totalReattachMaxHp += Math.Max(1, e.MaxHp);
                     int addedSimBlk = (sim != null && sim.SimEnemyAddedBlock.ContainsKey(e)) ? sim.SimEnemyAddedBlock[e] : 0;
                     int skittishBlk = (sim != null) ? LearnedValueStore.GetSimSkittishBlock(e, sim) : 0;
                     int rawHp = e.CurrentHp + Math.Max(0, e.Block + addedSimBlk) + skittishBlk;
@@ -340,10 +514,13 @@ namespace AiTeammate
                 : 0;
 
             bool useSimReattachBalance = (sim != null && initReattachAlive >= 2);
+            int curRound = (cs.RoundNumber >= 1) ? cs.RoundNumber : 1;
             double adj = EvaluateAct2BossTerminalPure(
                 kd, ins, useSimReattachBalance ? false : dec,
                 simDamage, killCount, sandpit, disint, aliveSegs, revSegs,
-                !useSimReattachBalance && dec && boardCleared);
+                !useSimReattachBalance && dec && boardCleared,
+                curRound, kdPowerInvestmentValue, kdAppliedVulnerableThisTurn,
+                kdEndBlockGain, kdSavedLethalIncoming);
 
             if (useSimReattachBalance)
             {
@@ -365,8 +542,13 @@ namespace AiTeammate
                                 if (inc - simBlkGain >= actor.Creature.CurrentHp) actorFacingFatal = true;
                             }
                         }
-                        catch { }
-                        bool highHpSurvivors = (maxPostReattachHpRatio > 0.30 || sumPostReattachHp > 45);
+                        catch (Exception exFatal)
+                        {
+                            BattleTraceRecorder.SafePrintErr("[AiTeammate][Act2Boss] actorFacingFatal check failed: " + exFatal.Message);
+                        }
+                        int partySize = (cs.Players != null && cs.Players.Count > 0) ? cs.Players.Count : 1;
+                        bool highHpSurvivors = AreReattachSurvivorsHighHpPure(
+                            maxPostReattachHpRatio, sumPostReattachHp, totalReattachMaxHp, partySize);
                         if (highHpSurvivors)
                         {
                             double scaledPenalty = (250.0 + 100.0 * Math.Min(1.0, maxPostReattachHpRatio)) * isolatedReattachKills;
@@ -414,30 +596,43 @@ namespace AiTeammate
                 }
             }
             double adj = 0.0;
-            if (hasIns && cid == "FRANTIC_ESCAPE")
-            {
-                int sandpit = LearnedValueStore.GetSandpitRemaining(cs, null, actor != null ? actor.Creature : null);
-                int cardCost = 0;
-                try { if (card.EnergyCost != null) cardCost = Math.Max(0, card.EnergyCost.GetWithModifiers(CostModifiers.All)); } catch { }
-                adj += ScoreFranticEscape(sandpit, cardCost);
-            }
+            // v1.6.0 PR-A2: FRANTIC_ESCAPE is scored ONCE in BattleTraceRecorder.ScoreCombatCardPlay
+            // via ScoreFranticEscapeEx (avoiding duplicate stacking with ScoreCardPlayAdjustment).
             if (hasDec)
             {
                 if (target != null && IsDecimillipedeReviving(target)) return -500.0;
                 if (card.Type == CardType.Attack && card.TargetType == TargetType.AllEnemies) adj += 16.0;
                 else if (target != null && card.Type == CardType.Attack && aliveSegs >= 2)
                 {
+                    int partySize = (cs.Players != null && cs.Players.Count > 0) ? cs.Players.Count : 1;
                     int tgtStr = LearnedValueStore.GetPowerAmountExact(target, "STRENGTH_POWER", "StrengthPower");
                     int actorHp = (actor != null && actor.Creature != null) ? actor.Creature.CurrentHp : 50;
                     int actorBlk = (actor != null && actor.Creature != null) ? actor.Creature.Block : 0;
                     int inc = LearnedValueStore.EstimateUnblockedIncoming(cs, actor);
                     bool emergency = inc >= actorHp + actorBlk || (actorHp > 0 && inc >= actorHp * 0.65);
-                    double estDmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, null, 0);
-                    bool isKill = estDmg >= target.CurrentHp + Math.Max(0, target.Block);
-                    adj += EvaluateDecimillipedeTargetPure(target.CurrentHp, maxAliveHp, tgtStr, emergency, isKill, isKill && aliveSegs == 1);
-                    if (isKill && IsDecimillipedeSegment(target))
+                    if (!emergency && partySize >= 2 && cs.Players != null)
                     {
-                        double otherMaxHpRatio = 0.0;
+                        bool anyAllyLethal;
+                        double teamHpRatio;
+                        double teamUnblocked;
+                        LearnedValueStore.ComputeTeamVitalityForPotion(cs, actor, null, out anyAllyLethal, out teamHpRatio, out teamUnblocked);
+                        int teamCurrentHp = 0;
+                        for (int pi = 0; pi < cs.Players.Count; pi++)
+                        {
+                            Player tp = cs.Players[pi];
+                            if (tp != null && tp.Creature != null && tp.Creature.IsAlive && tp.Creature.CurrentHp > 0)
+                            {
+                                teamCurrentHp += tp.Creature.CurrentHp;
+                            }
+                        }
+                        if (anyAllyLethal || (teamCurrentHp > 0 && teamUnblocked >= teamCurrentHp * 0.30))
+                        {
+                            emergency = true;
+                        }
+                    }
+                    double otherMaxHpRatio = 0.0;
+                    if (IsDecimillipedeSegment(target))
+                    {
                         for (int i = 0; i < cs.Enemies.Count; i++)
                         {
                             var e = cs.Enemies[i];
@@ -448,7 +643,16 @@ namespace AiTeammate
                                 if (r > otherMaxHpRatio) otherMaxHpRatio = r;
                             }
                         }
-                        if (otherMaxHpRatio > 0.35) adj -= 260.0;
+                    }
+                    double estDmg = LearnedValueStore.EstimateCardEffectiveDamage(card, actor, target, 1, null, 0);
+                    bool isKill = estDmg >= target.CurrentHp + Math.Max(0, target.Block);
+                    adj += EvaluateDecimillipedeTargetPure(
+                        target.CurrentHp, target.MaxHp, maxAliveHp, otherMaxHpRatio,
+                        tgtStr, emergency, isKill, isKill && aliveSegs == 1, partySize);
+                    if (isKill && IsDecimillipedeSegment(target))
+                    {
+                        double killGuardRatio = (tgtStr >= 3 && (partySize >= 2 || target.MaxHp > 70)) ? 0.55 : 0.35;
+                        if (otherMaxHpRatio > killGuardRatio) adj -= 260.0;
                     }
                 }
             }

@@ -1018,7 +1018,9 @@ def _spawn_worker_slot(slot, exe, sts2_root, args, max_runs_budget, curriculum, 
         stdin=subprocess.DEVNULL,
     )
     now = time.time()
-    clock = RunClock(effective_args.max_wall_sec, max(120.0, effective_args.stall_timeout + 60.0))
+    silence_patience = getattr(effective_args, "silence_timeout_sec", None)
+    startup_patience = max(60.0, float(silence_patience)) if silence_patience is not None else max(120.0, effective_args.stall_timeout + 60.0)
+    clock = RunClock(effective_args.max_wall_sec, startup_patience)
     clock.arm_idle(now)
     slot["proc"] = proc
     slot["log_fh"] = log_fh
@@ -1411,7 +1413,9 @@ def run_batch(args):
             # "Started" is detected from the mod's own run_start log line, NOT from a completed run
             # record: a legitimate full run produces no record for many minutes, so keying startup
             # patience off records would kill every healthy run.
-            clock = RunClock(effective_args.max_wall_sec, max(120.0, effective_args.stall_timeout + 60.0))
+            silence_patience = getattr(effective_args, "silence_timeout_sec", None)
+            startup_patience = max(60.0, float(silence_patience)) if silence_patience is not None else max(120.0, effective_args.stall_timeout + 60.0)
+            clock = RunClock(effective_args.max_wall_sec, startup_patience)
             clock.arm_idle(attempt_start)
             saw_run = False
 
@@ -1625,6 +1629,8 @@ def parse_args(argv):
     p.add_argument("--party-size", type=int, choices=[2, 3, 4], default=2, help="Local squad size: 2, 3, or 4")
     p.add_argument("--stall-timeout", type=float, default=90.0, help="in-process stall timeout seconds (default 90)")
     p.add_argument("--max-wall-sec", type=float, default=None, help="hard per-run wall clock seconds (default 600 for 2P/3P, 900 for 4P)")
+    p.add_argument("--run-timeout-sec", type=float, default=None, help="alias for --max-wall-sec (hard per-run wall clock seconds)")
+    p.add_argument("--silence-timeout-sec", type=float, default=None, help="optional startup/silence idle timeout seconds")
     p.add_argument("--max-floors", type=int, default=0, help="optional floor cap for fast smoke tests")
     p.add_argument("--max-battles", type=int, default=0, help="optional combat count cap (e.g. 1 for single-battle curriculum)")
     p.add_argument("--summary-path", default=None, help="override headless_runs.jsonl path")
@@ -1644,7 +1650,8 @@ def parse_args(argv):
     p.add_argument("--fail-fast", action="store_true", default=True, help=argparse.SUPPRESS)
     p.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
-    args.max_wall_sec = resolve_max_wall_sec(args.party_size, args.max_wall_sec)
+    explicit_wall = args.run_timeout_sec if args.run_timeout_sec is not None else args.max_wall_sec
+    args.max_wall_sec = resolve_max_wall_sec(args.party_size, explicit_wall)
     return args
 
 
