@@ -1851,7 +1851,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.5.2 — 2026-12-24 Multi-AI & Hybrid End-Turn Hotfix (Broadcast Buffer Isolation, PhaseOneFlush Watchdog, B-1/B-2/C-1..C-6 Isolation, 2.8x Zero-Drift Beam Caching & Viewport Tree Guard)");
+            GD.Print("[AiTeammate] Build Fingerprint: v1.6.0 — 2026-12-25 Community Chest Defer Toggle + 4P Combat AI & Macro Upgrades (GhostInAJar/DefensePotion, Decimillipede/KaiserCrab/KnowledgeDemon/Insatiable, Revival Guards, Deck Diet/Scaling/Fool/Shop/Rest/Smith)");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 

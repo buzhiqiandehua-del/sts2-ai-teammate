@@ -333,8 +333,8 @@ def main() -> int:
           "AiTeammateMod Build Fingerprint updated to v1.3.0")
 
     ui_src = (REPO / "src" / "AiTeammateUiOverlays.cs").read_text(encoding="utf-8")
-    check("Mod事件兜底: 开" in ui_src and "Mod事件兜底: 关" in ui_src,
-          "AiTeammateUiOverlays exposes Mod事件兜底 toggle")
+    check("_btnUnknownModEventFallback" not in ui_src and "ToggleUnknownModEventSafeFallback" in ui_src,
+          "AiTeammateUiOverlays removed Mod事件兜底 button in v1.6.0 (config stays default-on)")
     check("_officialSourceNoticeLabel" not in ui_src and "OfficialSourceNoticeText" not in ui_src,
           "AiTeammateUiOverlays has removed official source notice label")
     readme_src = (REPO / "README.md").read_text(encoding="utf-8")

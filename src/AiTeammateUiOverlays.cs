@@ -213,8 +213,6 @@ namespace AiTeammate
 
 		private Button _btnCoopSyncMode;
 
-		private Button _btnUnknownModEventFallback;
-
 		private Button _btnDeferTreasureRelicToHumans;
 
 		private Button _btnReleaseAiTurn;
@@ -675,13 +673,6 @@ namespace AiTeammate
 						_instance._btnCoopSyncMode.TooltipText = "顺序出牌模式：开启后等真人玩家点击结束回合再由 AI 顺序出牌，零抢帧不卡顿 (F10)";
 						_instance._btnCoopSyncMode.Pressed += OnCoopSyncModePressed;
 						_instance._vbox.AddChild(_instance._btnCoopSyncMode, false, InternalMode.Disabled);
-						_instance._btnUnknownModEventFallback = new Button();
-						_instance._btnUnknownModEventFallback.CustomMinimumSize = new Vector2(btnW, btnH);
-						_instance._btnUnknownModEventFallback.AddThemeFontSizeOverride("font_size", btnFont);
-						_instance._btnUnknownModEventFallback.FocusMode = Control.FocusModeEnum.None;
-						_instance._btnUnknownModEventFallback.TooltipText = "未知第三方 Mod 普通事件兜底：开启后优先安全离开/无代价选项并避开诅咒、最大生命减少、每回合扣血等惩罚";
-						_instance._btnUnknownModEventFallback.Pressed += OnUnknownModEventFallbackPressed;
-						_instance._vbox.AddChild(_instance._btnUnknownModEventFallback, false, InternalMode.Disabled);
 						_instance._btnDeferTreasureRelicToHumans = new Button();
 						_instance._btnDeferTreasureRelicToHumans.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnDeferTreasureRelicToHumans.AddThemeFontSizeOverride("font_size", btnFont);
@@ -1119,10 +1110,6 @@ namespace AiTeammate
 			if (_btnCoopSyncMode != null)
 			{
 				_btnCoopSyncMode.Visible = !_isCollapsed;
-			}
-			if (_btnUnknownModEventFallback != null)
-			{
-				_btnUnknownModEventFallback.Visible = !_isCollapsed;
 			}
 			if (_btnDeferTreasureRelicToHumans != null)
 			{
@@ -1729,12 +1716,6 @@ namespace AiTeammate
 					: (seqOn ? "顺序出牌: 开 [F10]" : "顺序出牌: 关 [F10]");
 				_instance._btnCoopSyncMode.AddThemeColorOverride("font_color", seqOn ? new Color(1f, 0.82f, 0.35f) : new Color(0.75f, 0.9f, 1f, 0.95f));
 			}
-			if (_instance._btnUnknownModEventFallback != null)
-			{
-				bool fallbackOn = FlowCoordinator.UnknownModEventSafeFallback;
-				_instance._btnUnknownModEventFallback.Text = (fallbackOn ? "Mod事件兜底: 开" : "Mod事件兜底: 关");
-				_instance._btnUnknownModEventFallback.AddThemeColorOverride("font_color", fallbackOn ? new Color(0.45f, 0.92f, 0.72f) : new Color(0.88f, 0.92f, 0.98f, 0.95f));
-			}
 			if (_instance._btnDeferTreasureRelicToHumans != null)
 			{
 				bool deferOn = FlowCoordinator.DeferTreasureRelicToHumans;
@@ -1834,11 +1815,6 @@ namespace AiTeammate
 			FlowCoordinator.SaveSettings(source);
 			BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][UI] mod-event-fallback={0} source={1}", FlowCoordinator.UnknownModEventSafeFallback ? "on" : "off", source ?? "unknown"));
 			UpdateButtons();
-		}
-
-		private static void OnUnknownModEventFallbackPressed()
-		{
-			ToggleUnknownModEventSafeFallback("click-mod-event-fallback-btn");
 		}
 
 		public static void ToggleDeferTreasureRelicToHumans(string source)

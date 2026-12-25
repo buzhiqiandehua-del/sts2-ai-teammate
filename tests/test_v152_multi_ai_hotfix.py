@@ -181,7 +181,9 @@ def run_static_checks() -> None:
 
     # Task 3: Manifest version, 3-way DLL SHA-256 sync, 5 frozen weights zero diff
     manifest = json.loads((REPO / "mod" / "AiTeammate.json").read_text(encoding="utf-8"))
-    check(manifest.get("version") == "1.5.2", f"mod/AiTeammate.json version is 1.5.2 (got {manifest.get('version')})")
+    ver_str = str(manifest.get("version", ""))
+    ver_parts = tuple(int(p) for p in ver_str.split(".")[:3]) if re.fullmatch(r"\d+\.\d+\.\d+", ver_str) else (0, 0, 0)
+    check(ver_parts >= (1, 5, 2), f"mod/AiTeammate.json version is >= 1.5.2 (got {ver_str})")
 
     h_repo = sha256_file(REPO_DLL)
     h_scratch = sha256_file(SCRATCH_DLL)
