@@ -1129,6 +1129,7 @@ namespace AiTeammate
             if (remArt > 0)
             {
                 next.SpendSimArtifact(en, 1);
+                next.SimArtifactWastedDebuffCount++;
                 return false;
             }
             return true;
@@ -2647,6 +2648,7 @@ namespace AiTeammate
                             if (en.CurrentHp + Math.Max(0, en.Block) - extraHere > 0)
                             {
                                 triggeredAliveEnrage = true;
+                                next.SimEnrageStrGainedTotal += enrageAmt;
                             }
                         }
                         int vsAmt = Act2EliteTactics5_204.GetEnemyVitalSparkAmount(en);
@@ -2691,6 +2693,7 @@ namespace AiTeammate
                     || u.Contains("SNAKEBITE") || u.Contains("BOUNCING_FLASK")))
                 {
                     next.SpendSimArtifact(chosen.TargetCreature, 1);
+                    next.SimArtifactWastedDebuffCount++;
                 }
             }
             // #5.143 RAVENOUS_POWER: a CorpseSlug that survives a packmate's death gains +Amount
@@ -7094,6 +7097,7 @@ namespace AiTeammate
                 if (remArt > 0)
                 {
                     next.SpendSimArtifact(target, 1);
+                    next.SimArtifactWastedDebuffCount++;
                     remArt--;
                 }
                 else
@@ -7106,6 +7110,7 @@ namespace AiTeammate
                 if (remArt > 0)
                 {
                     next.SpendSimArtifact(target, 1);
+                    next.SimArtifactWastedDebuffCount++;
                     remArt--;
                 }
                 else
@@ -10029,6 +10034,7 @@ namespace AiTeammate
 
             float[] ctxFeat = new float[PostSimCandidateFeatures5_313.CtxFeatureDim];
             PostSimCandidateFeatures5_313.ExtractContextFeatures(cs, actor, ctxFeat);
+            bool baselineAnyAllyLethal = PostSimCandidateFeatures5_313.ComputeBaselineAnyAllyLethal(cs, actor);
 
             for (int i = 0; i < cap; i++)
             {
@@ -10037,7 +10043,8 @@ namespace AiTeammate
 
                 float[] candFeat = new float[PostSimCandidateFeatures5_313.CandFeatureDim];
                 PostSimCandidateFeatures5_313.PostSimCandidateSummary psSummary;
-                PostSimCandidateFeatures5_313.ExtractCandidateFeatures(cs, actor, cand, candFeat, out psSummary);
+                PostSimCandidateFeatures5_313.ExtractCandidateFeatures(
+                    cs, actor, cand, candFeat, out psSummary, startEnergy, baselineAnyAllyLethal);
 
                 double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : GetCachedTerminalBeamScore(cs, actor, startEnergy, cand);
                 double nnueRaw = 0.0;

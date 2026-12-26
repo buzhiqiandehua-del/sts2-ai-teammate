@@ -31,9 +31,9 @@ namespace AiTeammate
     {
         public const string EnvWeightsPath = "AITEAMMATE_PAIRWISE_WEIGHTS_PATH";
         public const string EnvAlphaOverride = "AITEAMMATE_PAIRWISE_ALPHA";
-        public const string ExpectedSchemaVersion = "postsim_v1";
+        public const string ExpectedSchemaVersion = "postsim_v2";
         public const string ExpectedModelType = "linear_diff";
-        public const int FeatureDim = PostSimCandidateFeatures5_313.CandFeatureDim; // 39
+        public const int FeatureDim = PostSimCandidateFeatures5_313.CandFeatureDim; // 47
         public const float StdEps = 1e-4f;
         public const float ClipVal = 5.0f;
 
@@ -294,10 +294,10 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// Computes rawScore = sum_i weights[i] * norm_i and deltaScore = alpha * rawScore
-        /// strictly matching the Python reference formula.
+        /// Computes rawScore = sum_i weights[i] * norm_i and deltaScore = effAlpha * rawScore
+        /// using a caller-cached alpha (eliminates redundant env lookups inside Top-K loops).
         /// </summary>
-        public static double ComputeDeltaScore(float[] candFeatures, out double rawScore)
+        public static double ComputeDeltaScore(float[] candFeatures, double effAlpha, out double rawScore)
         {
             rawScore = 0.0;
             if (!_loaded || candFeatures == null || candFeatures.Length < FeatureDim) return 0.0;
@@ -326,9 +326,18 @@ namespace AiTeammate
             }
             if (double.IsNaN(raw) || double.IsInfinity(raw)) raw = 0.0;
             rawScore = raw;
-            double delta = GetEffectiveAlpha() * raw;
+            double delta = effAlpha * raw;
             if (double.IsNaN(delta) || double.IsInfinity(delta)) return 0.0;
             return delta;
+        }
+
+        /// <summary>
+        /// Computes rawScore = sum_i weights[i] * norm_i and deltaScore = alpha * rawScore
+        /// strictly matching the Python reference formula.
+        /// </summary>
+        public static double ComputeDeltaScore(float[] candFeatures, out double rawScore)
+        {
+            return ComputeDeltaScore(candFeatures, GetEffectiveAlpha(), out rawScore);
         }
 
         /// <summary>
@@ -452,7 +461,16 @@ namespace AiTeammate
                 double[] baseArr = new double[n];
                 double[] deltaArr = new double[n];
                 bool[] clearedArr = new bool[n];
+                var summaries = new PostSimCandidateFeatures5_313.PostSimCandidateSummary[n];
                 double effAlpha = GetEffectiveAlpha();
+                bool baselineAnyAllyLethal = PostSimCandidateFeatures5_313.ComputeBaselineAnyAllyLethal(cs, actor);
+                int startEnergy = -1;
+                if (candidates[0] != null)
+                {
+                    int spent0 = (candidates[0].Sim != null) ? Math.Max(0, candidates[0].Sim.SimEnergySpentThisTurn) : 0;
+                    int estStart = Math.Max(0, candidates[0].Energy) + spent0;
+                    if (estStart > 0) startEnergy = estStart;
+                }
 
                 if (captureTrace)
                 {
@@ -471,9 +489,11 @@ namespace AiTeammate
                     if (cand != null)
                     {
                         PostSimCandidateFeatures5_313.PostSimCandidateSummary psSummary;
-                        PostSimCandidateFeatures5_313.ExtractCandidateFeatures(cs, actor, cand, _candFeatBuf, out psSummary);
+                        PostSimCandidateFeatures5_313.ExtractCandidateFeatures(
+                            cs, actor, cand, _candFeatBuf, out psSummary, startEnergy, baselineAnyAllyLethal);
+                        summaries[i] = psSummary;
                         isCleared = psSummary.BoardCleared;
-                        delta = ComputeDeltaScore(_candFeatBuf, out rawScore);
+                        delta = ComputeDeltaScore(_candFeatBuf, effAlpha, out rawScore);
                     }
                     deltaArr[i] = delta;
                     clearedArr[i] = isCleared;
@@ -492,8 +512,29 @@ namespace AiTeammate
                 }
 
                 bool guardTriggered;
+                bool overblockGuardTriggered = false;
                 int bestIdx = SelectBestIndexWithGuard(baseArr, deltaArr, clearedArr, out guardTriggered);
                 if (bestIdx < 0 || bestIdx >= n) bestIdx = 0;
+
+                if (bestIdx != 0 && candidates[0] != null && candidates[bestIdx] != null
+                    && !NativeTacticalRlEngine.HasBlockRetentionOrConversionSynergy(actor, candidates[bestIdx].Sim))
+                {
+                    double top0Util = CombatCrossAttnReranker5_226.ComputeNodeNonBlockUtilityValue(candidates[0].Sim);
+                    double candUtil = CombatCrossAttnReranker5_226.ComputeNodeNonBlockUtilityValue(candidates[bestIdx].Sim);
+                    if (CombatCrossAttnReranker5_226.ShouldBlockPureOverblockOverride(
+                        false,
+                        summaries[0].SelfNetLoss, summaries[bestIdx].SelfNetLoss,
+                        summaries[0].FatalSelfHarm, summaries[bestIdx].FatalSelfHarm,
+                        summaries[0].EnemyDmgTotal, summaries[bestIdx].EnemyDmgTotal,
+                        summaries[0].Kills, summaries[bestIdx].Kills,
+                        top0Util, candUtil,
+                        summaries[0].PostBlock, summaries[bestIdx].PostBlock))
+                    {
+                        overblockGuardTriggered = true;
+                        guardTriggered = true;
+                        bestIdx = 0;
+                    }
+                }
 
                 sw.Stop();
                 TotalDecisions++;
@@ -505,7 +546,11 @@ namespace AiTeammate
                 {
                     trace.WinnerBeforeRank = bestIdx;
                     trace.BlockedByDominanceGuard = guardTriggered;
-                    if (guardTriggered)
+                    if (overblockGuardTriggered)
+                    {
+                        trace.FlipReason = "blockedPureOverblockGuard";
+                    }
+                    else if (guardTriggered)
                     {
                         trace.FlipReason = (bestIdx == 0) ? "blockedBoardClearedGuard" : "pairwiseFlipWithBoardClearedGuard";
                     }
@@ -578,7 +623,7 @@ namespace AiTeammate
                 && !TryReadFloatArray(json, "feat_mean", FeatureDim, out mean)
                 && !TryReadFloatArray(json, "mean", FeatureDim, out mean))
             {
-                WarnOnce("mean:" + sourceName, "missing or invalid 39-dim mean array in " + sourceName);
+                WarnOnce("mean:" + sourceName, "missing or invalid " + FeatureDim + "-dim mean array in " + sourceName);
                 return false;
             }
 
@@ -587,14 +632,14 @@ namespace AiTeammate
                 && !TryReadFloatArray(json, "feat_std", FeatureDim, out std)
                 && !TryReadFloatArray(json, "std", FeatureDim, out std))
             {
-                WarnOnce("std:" + sourceName, "missing or invalid 39-dim std array in " + sourceName);
+                WarnOnce("std:" + sourceName, "missing or invalid " + FeatureDim + "-dim std array in " + sourceName);
                 return false;
             }
 
             float[] weights;
             if (!TryReadFloatArray(json, "weights", FeatureDim, out weights))
             {
-                WarnOnce("weights:" + sourceName, "missing or invalid 39-dim weights array in " + sourceName);
+                WarnOnce("weights:" + sourceName, "missing or invalid " + FeatureDim + "-dim weights array in " + sourceName);
                 return false;
             }
 

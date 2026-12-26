@@ -19,10 +19,10 @@ namespace AiTeammate
     /// </summary>
     public static class PostSimCandidateFeatures5_313
     {
-        public const string FeatureSchemaVersion = "postsim_v1";
-        public const int CandFeatureDim = 39;
+        public const string FeatureSchemaVersion = "postsim_v2";
+        public const int CandFeatureDim = 47;
         public const int CtxFeatureDim = 12;
-        public const int MaxSafeEnemyHp = 2000;
+        public const int MaxSafeEnemyHp = 5000;
         public const int MaxSafeEnemyBlock = 2000;
 
         public static readonly string[] CandFeatureNames = new string[]
@@ -69,7 +69,16 @@ namespace AiTeammate
             "ally_lethal_threat_any",
             "ally_mean_block_post_norm",
             "team_block_gained_norm",
-            "shared_debuff_burst_potential"
+            "shared_debuff_burst_potential",
+            // (a5) v1.6.2 postsim_v2 tactical & anti-trap post-sim (8)
+            "effective_block_ratio",
+            "overblock_waste_norm",
+            "self_vulnerable_incoming_risk",
+            "multi_hit_incoming_ratio",
+            "artifact_wasted_debuff_cnt",
+            "enrage_triggered_str_gain",
+            "unspent_energy_ratio",
+            "teammate_lethal_saved_flag"
         };
 
         public static readonly string[] CtxFeatureNames = new string[]
@@ -100,7 +109,73 @@ namespace AiTeammate
             public int PostBlock;
             public double SelfNetLoss;
             public double RemainingIncomingRaw;
+            public bool FatalSelfHarm;
             public CombatCrossAttnReranker5_226.CoopTeamSnapshot CoopSnap;
+        }
+
+        /// <summary>
+        /// v1.6.2 postsim_v2: Precompute baseline (sim == null) ally lethal threat ONCE outside
+        /// the candidate loop so cf[46] (teammate_lethal_saved_flag) incurs zero redundant scans.
+        /// </summary>
+        public static bool ComputeBaselineAnyAllyLethal(CombatState cs, Player actor)
+        {
+            if (cs == null || actor == null || cs.Players == null || cs.Players.Count < 2) return false;
+            try
+            {
+                CombatCrossAttnReranker5_226.CoopTeamSnapshot baseSnap;
+                CombatCrossAttnReranker5_226.ExtractCoopTeamSnapshot(cs, actor, null, false, out baseSnap);
+                return baseSnap.AllyLethalThreatAny;
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][PostSim] ComputeBaselineAnyAllyLethal failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Pure Godot-free computation of the 8 postsim_v2 extra features (indices 39..46).
+        /// Orthogonality note:
+        ///   - cf[20] overblock_excess = max(0, postBlock - remIncomingRaw) / 40f (includes pre-existing baseBlock).
+        ///   - cf[40] overblock_waste_norm = max(0, blockGain - max(0, remIncomingRaw - baseBlock)) / 40f
+        ///     measures strictly the NEW wasted block added by THIS candidate beyond full coverage.
+        /// </summary>
+        public static void ComputeV2ExtraFeaturesPure(
+            int baseBlock,
+            int blockGain,
+            double remIncomingRaw,
+            double selfNetLoss,
+            bool selfVulnerable,
+            double multiHitIncomingRatio,
+            int artifactWastedDebuffCount,
+            int enrageStrGainedTotal,
+            int postEnergy,
+            int startEnergy,
+            bool baselineAnyAllyLethal,
+            bool postAnyAllyLethal,
+            float[] outCand,
+            int offset)
+        {
+            if (outCand == null || offset < 0 || outCand.Length < offset + 8) return;
+            int safeBaseBlk = Math.Max(0, baseBlock);
+            int safeBlkGain = Math.Max(0, blockGain);
+            double safeInc = Math.Max(0.0, remIncomingRaw);
+            double unblockedBeforeGain = Math.Max(0.0, safeInc - (double)safeBaseBlk);
+            double effBlkGain = Math.Min((double)safeBlkGain, unblockedBeforeGain);
+            double effBlkRatio = (safeBlkGain > 0) ? (effBlkGain / (double)safeBlkGain) : 0.0;
+            double newOverblockWaste = Math.Max(0.0, (double)safeBlkGain - unblockedBeforeGain);
+
+            int effStartEn = startEnergy > 0 ? startEnergy : 3;
+            double unspentEnRatio = (double)Math.Max(0, postEnergy) / (double)effStartEn;
+
+            outCand[offset + 0] = ClampFloat(effBlkRatio, 0f, 1f);
+            outCand[offset + 1] = ClampFloat(newOverblockWaste / 40.0, 0f, 4f);
+            outCand[offset + 2] = selfVulnerable ? ClampFloat(Math.Max(0.0, selfNetLoss) / 50.0, 0f, 4f) : 0f;
+            outCand[offset + 3] = ClampFloat(multiHitIncomingRatio, 0f, 1f);
+            outCand[offset + 4] = ClampFloat(Math.Max(0, artifactWastedDebuffCount) / 3.0, 0f, 2f);
+            outCand[offset + 5] = ClampFloat(Math.Max(0, enrageStrGainedTotal) / 12.0, 0f, 4f);
+            outCand[offset + 6] = ClampFloat(unspentEnRatio, 0f, 2f);
+            outCand[offset + 7] = (baselineAnyAllyLethal && !postAnyAllyLethal) ? 1f : 0f;
         }
 
         public static float ClampFloat(double v, float min, float max)
@@ -240,15 +315,21 @@ namespace AiTeammate
             }
             float isEliteOrBoss = (isElite || isBoss) ? 1f : 0f;
 
-            int actIdx = 0;
+            int actNum = 1;
             try
             {
-                object rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null
+                var rs = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null
                     ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
-                actIdx = CombatNnueEvaluator5_193.ReadActFromRunState(rs);
+                if (rs != null)
+                {
+                    actNum = Math.Max(1, rs.CurrentActIndex + 1);
+                }
             }
-            catch { }
-            float actNorm = ClampFloat(actIdx / 3.0, 0f, 1.5f);
+            catch (Exception exAct)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][PostSim] CurrentActIndex read failed: " + exAct.Message);
+            }
+            float actNorm = ClampFloat(actNum / 3.0, 0f, 1.5f);
 
             outCtx[0] = selfHpRatio;
             outCtx[1] = roundNorm;
@@ -266,16 +347,18 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// Extracts 39-dim post-sim candidate features from a BeamNode + CombatState.
-        /// Also returns a PostSimCandidateSummary so callers (e.g. trace emission) can reuse
-        /// exact boardCleared / outcome / coop stats without recomputation.
+        /// Extracts 47-dim post-sim candidate features (postsim_v2) from a BeamNode + CombatState.
+        /// Optional startEnergy (-1 -> actor MaxEnergy) and baselineAnyAllyLethal (hoisted outside
+        /// candidate loop) keep hot-path extraction zero-reflection and duplicate-scan free.
         /// </summary>
         public static void ExtractCandidateFeatures(
             CombatState cs,
             Player actor,
             NativeTacticalRlEngine.BeamNode cand,
             float[] outCand,
-            out PostSimCandidateSummary summary)
+            out PostSimCandidateSummary summary,
+            int startEnergy = -1,
+            bool baselineAnyAllyLethal = false)
         {
             summary = default(PostSimCandidateSummary);
             if (outCand == null || outCand.Length < CandFeatureDim) return;
@@ -533,8 +616,8 @@ namespace AiTeammate
             // Enemy post-sim (21..33)
             outCand[idx++] = boardCleared ? 1f : 0f;
             outCand[idx++] = ClampFloat(remEnemiesAlive / 5.0, 0f, 2f);
-            outCand[idx++] = ClampFloat(remTotalHpClamped / 250.0, 0f, 16f);
-            outCand[idx++] = ClampFloat(remMinHpClamped / 100.0, 0f, 20f);
+            outCand[idx++] = ClampFloat(remTotalHpClamped / 250.0, 0f, 40f);
+            outCand[idx++] = ClampFloat(remMinHpClamped / 100.0, 0f, 50f);
             outCand[idx++] = ClampFloat(remTotalBlockClamped / 100.0, 0f, 10f);
             outCand[idx++] = ClampFloat(enemyDmgTotal / 100.0, 0f, 10f);
             outCand[idx++] = ClampFloat(kills / 3.0, 0f, 3f);
@@ -551,6 +634,73 @@ namespace AiTeammate
             outCand[idx++] = ClampFloat(teamBlockGained / 30.0, 0f, 4f);
             outCand[idx++] = ClampFloat(coopSnap.SharedDebuffBurstPotential, 0f, 4f);
 
+            // (a5) v1.6.2 postsim_v2 extra features (39..46)
+            int baseBlock = (actor != null && actor.Creature != null) ? Math.Max(0, actor.Creature.Block) : 0;
+            int blockGain = Math.Max(0, postBlock - baseBlock);
+            bool selfVuln = (actor != null && actor.Creature != null) && LearnedValueStore.HasPowerEntry(actor.Creature, "VULNERABLE");
+            double multiHitRatio = 0.0;
+            if (!boardCleared && remIncomingRaw > 0.0 && cs != null && cs.Enemies != null)
+            {
+                double totalIntentDmg = 0.0;
+                double multiIntentDmg = 0.0;
+                for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                {
+                    Creature en = cs.Enemies[ei];
+                    if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                    if (IsEnemyStunnedInSim(en, sim)) continue;
+                    int exDmg = (sim != null && sim.SimExtraDamage.ContainsKey(en)) ? sim.SimExtraDamage[en] : 0;
+                    if (en.CurrentHp + Math.Max(0, en.Block) - exDmg <= 0) continue;
+                    if (en.Monster == null || en.Monster.NextMove == null || en.Monster.NextMove.Intents == null) continue;
+                    for (int ii = 0; ii < en.Monster.NextMove.Intents.Count; ii++)
+                    {
+                        var atk = en.Monster.NextMove.Intents[ii] as MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent;
+                        if (atk == null) continue;
+                        int reps = Math.Max(1, atk.Repeats);
+                        double single = 0.0;
+                        try { single = Math.Max(0.0, atk.GetSingleDamage(cs.Allies, en)); }
+                        catch (Exception exM) { BattleTraceRecorder.SafePrintErr("[AiTeammate][PostSim] multi-hit intent read failed: " + exM.Message); single = 6.0; }
+                        double d = single * reps;
+                        totalIntentDmg += d;
+                        if (reps >= 2) multiIntentDmg += d;
+                    }
+                }
+                if (totalIntentDmg > 0.0)
+                {
+                    multiHitRatio = multiIntentDmg / totalIntentDmg;
+                }
+            }
+            int effStartEn = startEnergy;
+            if (effStartEn <= 0)
+            {
+                try
+                {
+                    effStartEn = (actor != null && actor.PlayerCombatState != null)
+                        ? Math.Max(1, actor.PlayerCombatState.MaxEnergy) : 3;
+                }
+                catch (Exception exEn)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][PostSim] MaxEnergy read failed: " + exEn.Message);
+                    effStartEn = 3;
+                }
+            }
+            int artWasted = (sim != null) ? Math.Max(0, sim.SimArtifactWastedDebuffCount) : 0;
+            int enrStrTotal = (sim != null) ? Math.Max(0, sim.SimEnrageStrGainedTotal) : 0;
+            ComputeV2ExtraFeaturesPure(
+                baseBlock,
+                blockGain,
+                remIncomingRaw,
+                selfNetLoss,
+                selfVuln,
+                multiHitRatio,
+                artWasted,
+                enrStrTotal,
+                postEnergy,
+                effStartEn,
+                baselineAnyAllyLethal,
+                coopSnap.AllyLethalThreatAny,
+                outCand,
+                idx);
+
             summary.BoardCleared = boardCleared;
             summary.RemEnemiesAlive = remEnemiesAlive;
             summary.RemEnemyTotalHpClamped = remTotalHpClamped;
@@ -561,6 +711,7 @@ namespace AiTeammate
             summary.PostBlock = postBlock;
             summary.SelfNetLoss = selfNetLoss;
             summary.RemainingIncomingRaw = remIncomingRaw;
+            summary.FatalSelfHarm = fatalSelfHarm;
             summary.CoopSnap = coopSnap;
         }
     }

@@ -43,10 +43,13 @@ if SCRIPT_DIR not in sys.path:
 import headless_climb_runner as hcr  # noqa: E402
 import run_ab_weights_v13 as ab  # noqa: E402
 import collect_train_snapshots_v13 as step1  # noqa: E402
+import verify_v16_sample_isolation as iso  # noqa: E402
 
 DEFAULT_SNAPSHOT_DIR = r"F:\dev\AiTeammate\scratch\exp_v13\train_snapshots_act2"
 DEFAULT_OUT_DIR = r"F:\dev\AiTeammate\scratch\exp_v13\phase2"
 DEFAULT_FULL_OUT_DIR = r"F:\dev\AiTeammate\scratch\exp_v13\phase2_full"
+DEFAULT_EXPECTED_CAND_DIM = 47
+DEFAULT_EXPECTED_SCHEMA = "postsim_v2"
 
 COST_DEAD_ALLY_WEIGHT = 40.0
 COST_DEFEAT_PENALTY = 150.0
@@ -119,6 +122,136 @@ _CF_FORCED_RE = re.compile(
     r"\[AiTeammate\]\[Counterfactual\]\s+forced branch\s+"
     r"turn=(\d+)\s+actor=(\d+)\s+rank=(\d+)\s+chosen_steps=.*?seq=(\d+)"
 )
+
+
+def resolve_snapshot_dirs(snapshot_dir: str, snapshot_dirs: Optional[Sequence[str]] = None) -> List[Path]:
+    """Parse --snapshot-dirs (supports multiple args and comma-separated entries) or fallback to --snapshot-dir."""
+    raw_items: List[str] = []
+    if snapshot_dirs:
+        for item in snapshot_dirs:
+            for part in str(item).split(","):
+                p = part.strip()
+                if p:
+                    raw_items.append(p)
+    if not raw_items and snapshot_dir:
+        for part in str(snapshot_dir).split(","):
+            p = part.strip()
+            if p:
+                raw_items.append(p)
+    out: List[Path] = []
+    seen: Set[str] = set()
+    for p in raw_items:
+        rp = Path(p).resolve()
+        key = str(rp).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(rp)
+    return out
+
+
+def _extract_snapshot_seed(snap_info: Dict[str, Any]) -> Optional[int]:
+    """Extract integer seed from snapshot metadata, save file, or snap-<seed>-* folder name."""
+    raw_seed = snap_info.get("seed")
+    if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
+        return raw_seed
+    if isinstance(raw_seed, str) and raw_seed.strip().isdigit():
+        return int(raw_seed.strip())
+    snap_path = Path(str(snap_info.get("snapshot_dir", "")))
+    mp = snap_path / "current_run_mp.save"
+    if mp.is_file():
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8", errors="replace"))
+            for k in ("seed", "rng_seed", "run_seed"):
+                v = data.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    return v
+                if isinstance(v, str) and v.strip().isdigit():
+                    return int(v.strip())
+        except Exception:
+            pass
+    m = re.search(r"(?:^|[_-])seed[_-]?(\d+)", snap_path.name, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m2 = re.match(r"snap-(\d+)", snap_path.name, re.IGNORECASE)
+    if m2:
+        return int(m2.group(1))
+    return None
+
+
+def collect_and_validate_snapshots(
+    dirs: Sequence[Path],
+    party_size: int = 4,
+    forbidden_seeds: Optional[Set[int]] = None,
+) -> List[Dict[str, Any]]:
+    """Merge snapshots across multiple directories, deduplicate, and hard-block FORBIDDEN_SEEDS."""
+    if forbidden_seeds is None:
+        forbidden_seeds = iso.build_forbidden_seeds()
+    merged: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    seen_hashes: Set[str] = set()
+    leaks: List[str] = []
+
+    for d in dirs:
+        if not d.is_dir():
+            raise FileNotFoundError(f"Snapshot directory does not exist: {d}")
+        valid_snaps, _ = step1.scan_valid_snapshots(d, party_size=party_size)
+        for s in valid_snaps:
+            sid = str(s.get("snapshot_id") or "")
+            if not sid:
+                continue
+            seed_val = _extract_snapshot_seed(s)
+            if seed_val is not None and seed_val in forbidden_seeds:
+                leaks.append(f"{sid} (seed={seed_val}, dir={d})")
+                continue
+            save_hash = str(s.get("save_sha256") or "")
+            if not save_hash:
+                mp = Path(str(s.get("snapshot_dir", ""))) / "current_run_mp.save"
+                if mp.is_file():
+                    save_hash = step1.sha256_file(mp)
+            if sid in seen_ids or (save_hash and save_hash in seen_hashes):
+                continue
+            seen_ids.add(sid)
+            if save_hash:
+                seen_hashes.add(save_hash)
+            merged.append(s)
+
+    if leaks:
+        raise ValueError(
+            f"FORBIDDEN_SEEDS leak detected ({len(leaks)} snapshot(s)): " + "; ".join(leaks[:10])
+        )
+    return merged
+
+
+def validate_baseline_cache_schema(
+    cache_path: Path,
+    expected_schema: str = DEFAULT_EXPECTED_SCHEMA,
+    expected_cand_dim: int = DEFAULT_EXPECTED_CAND_DIM,
+) -> None:
+    """Refuse to mix an existing postsim_v1/mismatched baseline_cache.jsonl with a new schema."""
+    if not cache_path.is_file():
+        return
+    for idx, rec in enumerate(read_jsonl_records(cache_path)):
+        rec_schema = rec.get("schema_ver")
+        if rec_schema is not None and str(rec_schema) != expected_schema:
+            raise ValueError(
+                f"Incompatible baseline_cache.jsonl at {cache_path} (row {idx}: schema_ver={rec_schema!r}, "
+                f"expected={expected_schema!r}). Please use a fresh --out-dir to avoid mixing postsim_v1 and postsim_v2."
+            )
+        branches = rec.get("selected_branches") or []
+        for b in branches:
+            cf_a = b.get("cf_a")
+            if isinstance(cf_a, list) and len(cf_a) != expected_cand_dim:
+                raise ValueError(
+                    f"Incompatible baseline_cache.jsonl at {cache_path} (row {idx}: len(cf_a)={len(cf_a)}, "
+                    f"expected={expected_cand_dim}). Please use a fresh --out-dir to avoid mixing postsim_v1 and postsim_v2."
+                )
+            for exp in b.get("expansions") or []:
+                cf_b = exp.get("cf_b")
+                if isinstance(cf_b, list) and len(cf_b) != expected_cand_dim:
+                    raise ValueError(
+                        f"Incompatible baseline_cache.jsonl at {cache_path} (row {idx}: len(cf_b)={len(cf_b)}, "
+                        f"expected={expected_cand_dim}). Please use a fresh --out-dir to avoid mixing postsim_v1 and postsim_v2."
+                    )
 
 
 def deterministic_snapshot_seed(snapshot_id: str, base: int = 10000) -> int:
@@ -444,6 +577,8 @@ def select_branch_candidates_from_trace(
     max_branches: Optional[int] = None,
     margin_max: float = DEFAULT_MARGIN_MAX,
     require_first_step_diff: bool = True,
+    expected_cand_dim: int = DEFAULT_EXPECTED_CAND_DIM,
+    expected_schema: str = DEFAULT_EXPECTED_SCHEMA,
 ) -> List[Dict[str, Any]]:
     """Filter & prioritize high-leverage branch decisions from a parsed baseline trace."""
     dyn_budget, allow_rank2 = compute_snapshot_branch_budget(trace_info)
@@ -491,9 +626,18 @@ def select_branch_candidates_from_trace(
             continue
         rank1 = by_pre[1]
 
+        ev_schema = ev.get("schema_ver")
+        if expected_schema and ev_schema is not None and str(ev_schema) != expected_schema:
+            continue
+
         cf0 = rank0.get("cf")
         cf1 = rank1.get("cf")
-        if not isinstance(cf0, list) or len(cf0) != 39 or not isinstance(cf1, list) or len(cf1) != 39:
+        if (
+            not isinstance(cf0, list)
+            or len(cf0) != expected_cand_dim
+            or not isinstance(cf1, list)
+            or len(cf1) != expected_cand_dim
+        ):
             continue
 
         # Exclude already-lethal boardCleared rank0 decisions
@@ -537,7 +681,7 @@ def select_branch_candidates_from_trace(
             rank2 = by_pre[2]
             cf2 = rank2.get("cf")
             steps2 = list(rank2.get("steps") or [])
-            if isinstance(cf2, list) and len(cf2) == 39 and steps2 and steps2 != steps0:
+            if isinstance(cf2, list) and len(cf2) == expected_cand_dim and steps2 and steps2 != steps0:
                 margin_02 = float(rank0.get("final_score", 0.0) or 0.0) - float(rank2.get("final_score", 0.0) or 0.0)
                 base_score_b2 = float(rank2.get("base_score", 0.0) or 0.0)
                 score_gap_02 = base_score_a - base_score_b2
@@ -1078,8 +1222,12 @@ def run_stage_a(
                         parsed,
                         max_branches=args.max_branches_per_snap,
                         margin_max=args.margin_max,
+                        expected_cand_dim=args.expected_cand_dim,
+                        expected_schema=args.expected_schema,
                     )
                     rec = {
+                        "schema_ver": args.expected_schema,
+                        "cand_dim": int(args.expected_cand_dim),
                         "snapshot_id": sid,
                         "snapshot_dir": task["snapshot_dir"],
                         "seed": int(task["seed"]),
@@ -1296,17 +1444,19 @@ def summarize_phase2_outputs(
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
-    snap_dir = Path(args.snapshot_dir).resolve()
+    snap_dirs = resolve_snapshot_dirs(args.snapshot_dir, args.snapshot_dirs)
     out_dir = Path(args.out_dir).resolve()
     cache_path = out_dir / "baseline_cache.jsonl"
 
-    valid_snaps, _ = step1.scan_valid_snapshots(snap_dir, party_size=4)
+    validate_baseline_cache_schema(cache_path, expected_schema=args.expected_schema, expected_cand_dim=args.expected_cand_dim)
+    valid_snaps = collect_and_validate_snapshots(snap_dirs, party_size=4)
     limit = int(args.limit_snapshots) if args.limit_snapshots is not None else (5 if args.pilot else 0)
 
     if args.dry_run:
         print(
             f"[phase2] DRY-RUN mode={'pilot' if args.pilot else 'full'} "
-            f"snapshots_found={len(valid_snaps)} limit={limit or 'all'} "
+            f"schema={args.expected_schema} cand_dim={args.expected_cand_dim} "
+            f"snapshot_dirs={len(snap_dirs)} snapshots_found={len(valid_snaps)} limit={limit or 'all'} "
             f"workers={args.workers} timescale={args.timescale} out_dir={out_dir}"
         )
         return 0
@@ -1314,7 +1464,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if not valid_snaps:
-        print(f"[phase2] ERROR: no valid 4P Act 2 snapshots found in {snap_dir}")
+        print(f"[phase2] ERROR: no valid 4P Act 2 snapshots found in {[str(d) for d in snap_dirs]}")
         return 2
 
     # In pilot mode, only scan up to limit snapshots in Stage A unless cache already holds enough
@@ -1367,8 +1517,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     mode_grp.add_argument("--pilot", action="store_true", help="pilot calibration mode (5 snapshots, ~15-20 rollouts)")
     mode_grp.add_argument("--full", action="store_true", help="full overnight collection mode (all snapshots)")
     ap.add_argument("--snapshot-dir", default=DEFAULT_SNAPSHOT_DIR, help="training Act 2 snapshots dir")
+    ap.add_argument("--snapshot-dirs", nargs="+", default=None, help="multiple snapshot dirs (space- or comma-separated)")
+    ap.add_argument("--expected-cand-dim", type=int, default=DEFAULT_EXPECTED_CAND_DIM, help="expected candidate feature dim (default 47)")
+    ap.add_argument("--expected-schema", default=DEFAULT_EXPECTED_SCHEMA, help="expected feature schema version (default postsim_v2)")
     ap.add_argument("--out-dir", default=None, help="output directory for Phase 2 JSONL files (default: phase2 for pilot, phase2_full for full)")
-    ap.add_argument("--workers", type=int, default=4, help="parallel workers (default 4)")
+    ap.add_argument("--workers", type=int, default=3, help="parallel workers (default 3; host OOM safety cap)")
     ap.add_argument("--timescale", type=float, default=15.0, help="Engine.TimeScale (default 15.0)")
     ap.add_argument("--limit-snapshots", type=int, default=None, help="override max snapshots to process")
     ap.add_argument("--max-branches-per-snap", type=int, default=None, help="override dynamic expansion budget per snapshot (default: dynamic 1/2/4/6)")

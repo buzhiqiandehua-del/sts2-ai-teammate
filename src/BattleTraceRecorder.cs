@@ -6249,6 +6249,8 @@ namespace AiTeammate
             public int SimMetaMaxHpGain;
             public int SimEnrageSkillsPlayedThisTurn;
         public int SimEnrageFillerSkillsPlayedThisTurn;
+        public int SimEnrageStrGainedTotal;
+        public int SimArtifactWastedDebuffCount;
             public double SimNextAttackMultiplier = 1.0;
             public bool SimNextCardDouble;
             public int SimTempDexDelta;
@@ -6362,6 +6364,8 @@ namespace AiTeammate
                 c.SimDefensivePowerInstalled = SimDefensivePowerInstalled;
                 c.SimEnrageSkillsPlayedThisTurn = SimEnrageSkillsPlayedThisTurn;
                 c.SimEnrageFillerSkillsPlayedThisTurn = SimEnrageFillerSkillsPlayedThisTurn;
+                c.SimEnrageStrGainedTotal = SimEnrageStrGainedTotal;
+                c.SimArtifactWastedDebuffCount = SimArtifactWastedDebuffCount;
                 c.SimDiscardEnginePlayedThisTurn = SimDiscardEnginePlayedThisTurn;
                 c.SimSlyFreeCardsThisTurn = SimSlyFreeCardsThisTurn;
                 c.SimBurstActive = SimBurstActive;

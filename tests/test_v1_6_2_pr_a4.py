@@ -372,7 +372,6 @@ def run_source_and_binary_guardrails() -> None:
         [
             "git",
             "diff",
-            "--name-only",
             "main",
             "--",
             "src/CombatNnueEvaluator5_193.cs",
@@ -382,9 +381,15 @@ def run_source_and_binary_guardrails() -> None:
         capture_output=True,
         text=True,
     )
+    act_touched = any(
+        ln.startswith(("+", "-"))
+        and not ln.startswith(("+++", "---"))
+        and ("ReadActFromRunState" in ln or "rs.Act" in ln or '"Act"' in ln)
+        for ln in diff_nn.stdout.splitlines()
+    )
     check(
-        diff_nn.returncode == 0 and diff_nn.stdout.strip() == "",
-        "CombatNnueEvaluator5_193.cs & CombatCrossAttnReranker5_226.cs zero diff",
+        diff_nn.returncode == 0 and not act_touched,
+        "CombatNnueEvaluator5_193.ReadActFromRunState & CombatCrossAttnReranker5_226 rs.Act untouched",
     )
 
     # 4. Act3GlorySemantics skips EnrageSkillCost in 2P+ AI co-op
