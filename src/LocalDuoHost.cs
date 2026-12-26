@@ -56,6 +56,7 @@ namespace AiTeammate
         public ulong BotNetId;
         public int CapturedRunGen;
         public int CapturedRoomGen;
+        public long CapturedSyncRoundId;
         public double EnqueuedAtSec;
         public double NextRetryAtSec;
         public int AttemptCount;
@@ -124,6 +125,7 @@ namespace AiTeammate
                         BotNetId = item.BotNetId,
                         CapturedRunGen = item.CapturedRunGen,
                         CapturedRoomGen = item.CapturedRoomGen,
+                        CapturedSyncRoundId = item.CapturedSyncRoundId,
                         EnqueuedAtSec = item.EnqueuedAtSec,
                         NextRetryAtSec = item.NextRetryAtSec,
                         AttemptCount = item.AttemptCount
@@ -135,7 +137,7 @@ namespace AiTeammate
             }
         }
 
-        public void EnqueueOrKeep(ulong botNetId, int runGen, int roomGen, double nowSec)
+        public void EnqueueOrKeep(ulong botNetId, int runGen, int roomGen, double nowSec, long syncRoundId = 0L)
         {
             if (botNetId == 0UL) return;
             lock (_lock)
@@ -143,10 +145,11 @@ namespace AiTeammate
                 PendingCombatSyncRetryItem existing;
                 if (_items.TryGetValue(botNetId, out existing) && existing != null)
                 {
-                    if (existing.CapturedRunGen == runGen)
+                    if (existing.CapturedRunGen == runGen
+                        && existing.CapturedRoomGen == roomGen
+                        && existing.CapturedSyncRoundId == syncRoundId)
                     {
-                        // Deduplicate same-run retry entry; preserve EnqueuedAtSec and schedule.
-                        existing.CapturedRoomGen = roomGen;
+                        // Deduplicate same-run/same-room/same-round retry entry; preserve EnqueuedAtSec and schedule.
                         return;
                     }
                 }
@@ -155,6 +158,7 @@ namespace AiTeammate
                     BotNetId = botNetId,
                     CapturedRunGen = runGen,
                     CapturedRoomGen = roomGen,
+                    CapturedSyncRoundId = syncRoundId,
                     EnqueuedAtSec = nowSec,
                     NextRetryAtSec = nowSec + InitialDelaySec,
                     AttemptCount = 0
@@ -205,6 +209,7 @@ namespace AiTeammate
                             BotNetId = item.BotNetId,
                             CapturedRunGen = item.CapturedRunGen,
                             CapturedRoomGen = item.CapturedRoomGen,
+                            CapturedSyncRoundId = item.CapturedSyncRoundId,
                             EnqueuedAtSec = item.EnqueuedAtSec,
                             NextRetryAtSec = item.NextRetryAtSec,
                             AttemptCount = item.AttemptCount
@@ -978,7 +983,55 @@ namespace AiTeammate
             return botPlayer;
         }
 
-        public void DrainPendingCombatSyncRetries(double nowSec)
+        private static readonly FieldInfo _localCombatSyncCompletionSourceField = AccessTools.Field(typeof(CombatStateSynchronizer), "_syncCompletionSource");
+        private static readonly FieldInfo _localCombatSyncDataField = AccessTools.Field(typeof(CombatStateSynchronizer), "_syncData");
+
+        private static bool IsLocalCombatSyncWaitingForBot(ulong botNetId, CombatStateSynchronizer overrideSynchronizer)
+        {
+            try
+            {
+                CombatStateSynchronizer css = overrideSynchronizer;
+                if (css == null)
+                {
+                    if (!LocalDuoHost.IsGodotNativeLoaded() || RunManager.Instance == null)
+                    {
+                        return true;
+                    }
+                    css = RunManager.Instance.CombatStateSynchronizer;
+                    if (css == null)
+                    {
+                        return false;
+                    }
+                }
+                if (_localCombatSyncCompletionSourceField != null)
+                {
+                    TaskCompletionSource tcs = _localCombatSyncCompletionSourceField.GetValue(css) as TaskCompletionSource;
+                    if (tcs == null || tcs.Task.IsCompleted)
+                    {
+                        return false;
+                    }
+                }
+                if (_localCombatSyncDataField != null)
+                {
+                    IDictionary syncData = _localCombatSyncDataField.GetValue(css) as IDictionary;
+                    if (syncData != null && syncData.Contains(botNetId))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] IsLocalCombatSyncWaitingForBot error: " + ex.Message);
+                return false;
+            }
+        }
+
+        public void DrainPendingCombatSyncRetries(
+            double nowSec,
+            RunState overrideRunState = null,
+            CombatStateSynchronizer overrideSynchronizer = null)
         {
             if (_pendingCombatSyncRetries.Count == 0) return;
             if (!_isConnected)
@@ -991,6 +1044,7 @@ namespace AiTeammate
                 List<ulong> expiredBotIds;
                 List<ulong> staleRunGenBotIds;
                 int currentRunGen = ReloadGenerationWatchdog5_262.RunGen;
+                int currentRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
                 List<PendingCombatSyncRetryItem> due = _pendingCombatSyncRetries.CollectDueAndPrune(
                     nowSec, currentRunGen, out expiredBotIds, out staleRunGenBotIds);
                 for (int i = 0; i < expiredBotIds.Count; i++)
@@ -1001,11 +1055,21 @@ namespace AiTeammate
                 }
                 if (due.Count == 0) return;
 
-                RunState runState = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
-                if (runState == null) return;
+                RunState runState = overrideRunState ?? (RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null);
                 for (int i = 0; i < due.Count; i++)
                 {
                     PendingCombatSyncRetryItem item = due[i];
+                    if (item.CapturedRoomGen != currentRoomGen)
+                    {
+                        _pendingCombatSyncRetries.Remove(item.BotNetId);
+                        continue;
+                    }
+                    if (!IsLocalCombatSyncWaitingForBot(item.BotNetId, overrideSynchronizer))
+                    {
+                        _pendingCombatSyncRetries.Remove(item.BotNetId);
+                        continue;
+                    }
+                    if (runState == null) continue;
                     Player botPlayer = ResolveBotPlayerForSync(runState, item.BotNetId);
                     if (botPlayer == null) continue;
                     if (!ShouldReplyCombatSyncRound(null, null)) continue;
@@ -1014,9 +1078,15 @@ namespace AiTeammate
                     {
                         player = botPlayer.ToSerializable()
                     });
+                    int safeFloor = 0;
+                    try { safeFloor = runState.TotalFloor; }
+                    catch (Exception floorEx)
+                    {
+                        BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] TotalFloor read error: " + floorEx.Message);
+                    }
                     BattleTraceRecorder.SafePrint(string.Format(
                         "[AiTeammate][LocalDuo] Bot {0} replied SyncPlayerDataMessage (retry #{1}) for floor={2}",
-                        item.BotNetId, item.AttemptCount, runState.TotalFloor));
+                        item.BotNetId, item.AttemptCount, safeFloor));
                 }
             }
             catch (Exception ex)
@@ -14482,9 +14552,13 @@ namespace AiTeammate
             for (int i = 0; i < botIds.Count; i++)
             {
                 ulong botId = botIds[i];
+                int slotIndex = i + 1;
+                HBoxContainer row = new HBoxContainer();
+                row.AddThemeConstantOverride("separation", 6);
+
                 Button btn = new Button();
                 btn.Name = "AiP" + botId + "CharCycleBtn";
-                btn.CustomMinimumSize = new Vector2(260, 42);
+                btn.CustomMinimumSize = new Vector2(240, 42);
                 btn.AddThemeFontSizeOverride("font_size", 18);
                 ulong capturedBotId = botId;
                 Button capturedBtn = btn;
@@ -14492,7 +14566,34 @@ namespace AiTeammate
                 {
                     CycleBotCharacter(screen, capturedBotId, capturedBtn);
                 };
-                container.AddChild(btn);
+                row.AddChild(btn);
+
+                LineEdit nameEdit = new LineEdit();
+                nameEdit.Name = "AiP" + botId + "CustomNameEdit";
+                nameEdit.CustomMinimumSize = new Vector2(118f, 42f);
+                nameEdit.MaxLength = BotCustomNameStore.MaxNameLength;
+                nameEdit.PlaceholderText = string.Format("AI #{0}", slotIndex);
+                nameEdit.Text = BotCustomNameStore.GetCustomName(slotIndex);
+                int capturedSlot = slotIndex;
+                LineEdit capturedEdit = nameEdit;
+                Action commitLocalName = delegate
+                {
+                    if (capturedEdit == null || !GodotObject.IsInstanceValid(capturedEdit)) return;
+                    BotNameplateRefresher.CommitCustomNameAndRefresh(capturedSlot, capturedEdit.Text, "localduo-lobby-name");
+                    capturedEdit.Text = BotCustomNameStore.GetCustomName(capturedSlot);
+                    RefreshBotCharButtonText(capturedBotId, capturedBtn);
+                };
+                nameEdit.TextSubmitted += delegate(string submittedText)
+                {
+                    commitLocalName();
+                };
+                nameEdit.FocusExited += delegate
+                {
+                    commitLocalName();
+                };
+                row.AddChild(nameEdit);
+
+                container.AddChild(row);
                 _botCharCycleButtons[botId] = btn;
                 RefreshBotCharButtonText(botId, btn);
             }

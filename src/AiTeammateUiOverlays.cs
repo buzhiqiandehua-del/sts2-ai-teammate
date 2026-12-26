@@ -221,6 +221,20 @@ namespace AiTeammate
 
 		private PanelContainer _manualPotionPanel;
 
+		private Button _btnBotNames;
+
+		private PanelContainer _botNamesPanel;
+
+		private VBoxContainer _botNamesVBox;
+
+		private bool _botNamesPanelOpen = false;
+
+		private bool _lastBotNamesVisibleUi = false;
+
+		private readonly List<int> _botNameEditSlots = new List<int>();
+
+		private readonly List<LineEdit> _botNameEdits = new List<LineEdit>();
+
 		private VBoxContainer _manualPotionOuterVBox;
 
 		private Label _manualPotionStatusLabel;
@@ -738,6 +752,33 @@ namespace AiTeammate
 						_instance._manualPotionScroll.AddChild(_instance._manualPotionListVBox, false, InternalMode.Disabled);
 						_instance._manualPotionOuterVBox.AddChild(_instance._manualPotionScroll, false, InternalMode.Disabled);
 						_instance._vbox.AddChild(_instance._manualPotionPanel, false, InternalMode.Disabled);
+						_instance._btnBotNames = new Button();
+						_instance._btnBotNames.Name = "BotCustomNamesButton";
+						_instance._btnBotNames.CustomMinimumSize = new Vector2(btnW, btnH);
+						_instance._btnBotNames.AddThemeFontSizeOverride("font_size", btnFont);
+						_instance._btnBotNames.FocusMode = Control.FocusModeEnum.None;
+						_instance._btnBotNames.MouseFilter = Control.MouseFilterEnum.Stop;
+						_instance._btnBotNames.Text = "AI 改名 ▸";
+						_instance._btnBotNames.TooltipText = "自定义当前局内 AI 队友显示名称（自动保存并实时刷新名牌）";
+						_instance._btnBotNames.Visible = false;
+						_instance._btnBotNames.Pressed += _instance.OnBotNamesTogglePressed;
+						_instance._vbox.AddChild(_instance._btnBotNames, false, InternalMode.Disabled);
+						_instance._botNamesPanel = new PanelContainer();
+						_instance._botNamesPanel.Name = "BotCustomNamesPanel";
+						_instance._botNamesPanel.MouseFilter = Control.MouseFilterEnum.Stop;
+						_instance._botNamesPanel.Visible = false;
+						StyleBoxFlat bnPanelStyle = new StyleBoxFlat();
+						bnPanelStyle.BgColor = new Color(0.05f, 0.07f, 0.12f, 0.94f);
+						bnPanelStyle.BorderColor = new Color(0.32f, 0.52f, 0.75f, 0.85f);
+						bnPanelStyle.SetBorderWidthAll(1);
+						bnPanelStyle.SetCornerRadiusAll(6);
+						bnPanelStyle.SetContentMarginAll(isMobile ? 6f : 4f);
+						_instance._botNamesPanel.AddThemeStyleboxOverride("panel", bnPanelStyle);
+						_instance._botNamesVBox = new VBoxContainer();
+						_instance._botNamesVBox.AddThemeConstantOverride("separation", isMobile ? 6 : 4);
+						_instance._botNamesVBox.MouseFilter = Control.MouseFilterEnum.Pass;
+						_instance._botNamesPanel.AddChild(_instance._botNamesVBox, false, InternalMode.Disabled);
+						_instance._vbox.AddChild(_instance._botNamesPanel, false, InternalMode.Disabled);
 						_instance._btnLocalRoomRestart = new Button();
 						_instance._btnLocalRoomRestart.CustomMinimumSize = new Vector2(btnW, btnH);
 						_instance._btnLocalRoomRestart.AddThemeFontSizeOverride("font_size", btnFont);
@@ -1153,6 +1194,21 @@ namespace AiTeammate
 					_btnManualPotion.Text = "扔药水 ▸";
 				}
 			}
+			if (_btnBotNames != null)
+			{
+				bool bnAllowed = CanShowBotNamesUi();
+				_lastBotNamesVisibleUi = bnAllowed;
+				_btnBotNames.Visible = !_isCollapsed && bnAllowed;
+				if ((_isCollapsed || !bnAllowed) && _botNamesPanelOpen)
+				{
+					_botNamesPanelOpen = false;
+					if (_botNamesPanel != null && GodotObject.IsInstanceValid(_botNamesPanel))
+					{
+						_botNamesPanel.Visible = false;
+					}
+				}
+				_btnBotNames.Text = _botNamesPanelOpen ? "AI 改名 ▾" : "AI 改名 ▸";
+			}
 			if (_btnLocalRoomRestart != null)
 			{
 				bool slAllowed = LocalDuoHost.CanShowLocalRoomRestartUi();
@@ -1178,6 +1234,179 @@ namespace AiTeammate
 				{
 					RepositionPanelAnchored(true);
 				}
+			}
+		}
+
+		private static bool CanShowBotNamesUi()
+		{
+			if (ObserverMode.IsObserverOnlyActive() || ObserverMode.IsVanillaSingleplayerSilent())
+			{
+				return false;
+			}
+			return HybridRoomRoster.HasHybridRealMultiplayerBots() || LocalDuoHost.IsLocalDuoHostActive;
+		}
+
+		private static List<int> ResolveActiveBotSlotsForOverlay()
+		{
+			List<int> slots = new List<int>();
+			if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+			{
+				List<ulong> ids = HybridRoomRoster.GetRegisteredBotNetIds();
+				for (int i = 0; i < ids.Count; i++)
+				{
+					int slot = HybridRoomRoster.GetBotSlotNumber(ids[i]);
+					if (slot >= 1 && slot <= BotCustomNameStore.MaxSlots && !slots.Contains(slot))
+					{
+						slots.Add(slot);
+					}
+				}
+			}
+			else if (LocalDuoHost.IsLocalDuoHostActive)
+			{
+				IList<ulong> ids = LocalDuoHost.ResolveActiveBotNetIdsForUi();
+				for (int i = 0; i < ids.Count && i < BotCustomNameStore.MaxSlots; i++)
+				{
+					int slot;
+					if (BotCustomNameStore.TryResolveBotSlot(ids[i], out slot) && !slots.Contains(slot))
+					{
+						slots.Add(slot);
+					}
+				}
+			}
+			slots.Sort();
+			return slots;
+		}
+
+		private void OnBotNamesTogglePressed()
+		{
+			try
+			{
+				if (!CanShowBotNamesUi())
+				{
+					_botNamesPanelOpen = false;
+					if (_botNamesPanel != null && GodotObject.IsInstanceValid(_botNamesPanel)) _botNamesPanel.Visible = false;
+					ApplyCollapsedState();
+					return;
+				}
+				_botNamesPanelOpen = !_botNamesPanelOpen;
+				if (_botNamesPanelOpen)
+				{
+					RebuildBotNamesInlinePanel();
+				}
+				if (_botNamesPanel != null && GodotObject.IsInstanceValid(_botNamesPanel))
+				{
+					_botNamesPanel.Visible = _botNamesPanelOpen;
+				}
+				ApplyCollapsedState();
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][UI] OnBotNamesTogglePressed error: " + ex.Message);
+			}
+		}
+
+		private void RebuildBotNamesInlinePanel()
+		{
+			if (_botNamesVBox == null || !GodotObject.IsInstanceValid(_botNamesVBox)) return;
+			_botNameEditSlots.Clear();
+			_botNameEdits.Clear();
+			int existingCount = _botNamesVBox.GetChildCount();
+			for (int i = existingCount - 1; i >= 0; i--)
+			{
+				Node child = _botNamesVBox.GetChild(i);
+				_botNamesVBox.RemoveChild(child);
+				child.QueueFree();
+			}
+
+			List<int> activeSlots = ResolveActiveBotSlotsForOverlay();
+			for (int i = 0; i < activeSlots.Count; i++)
+			{
+				int slot = activeSlots[i];
+				HBoxContainer row = new HBoxContainer();
+				row.AddThemeConstantOverride("separation", 4);
+				Label lbl = new Label();
+				lbl.Text = string.Format("#{0}", slot);
+				lbl.CustomMinimumSize = new Vector2(24f, 0f);
+				lbl.AddThemeFontSizeOverride("font_size", 12);
+				row.AddChild(lbl, false, InternalMode.Disabled);
+
+				LineEdit edit = new LineEdit();
+				edit.CustomMinimumSize = new Vector2(118f, 0f);
+				edit.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+				edit.MaxLength = BotCustomNameStore.MaxNameLength;
+				edit.PlaceholderText = string.Format("AI #{0}", slot);
+				edit.Text = BotCustomNameStore.GetCustomName(slot);
+				edit.TextSubmitted += delegate(string submittedText)
+				{
+					CommitOverlayBotNames();
+				};
+				row.AddChild(edit, false, InternalMode.Disabled);
+				_botNamesVBox.AddChild(row, false, InternalMode.Disabled);
+				_botNameEditSlots.Add(slot);
+				_botNameEdits.Add(edit);
+			}
+
+			HBoxContainer btnRow = new HBoxContainer();
+			btnRow.AddThemeConstantOverride("separation", 6);
+			Button saveBtn = new Button();
+			saveBtn.Text = "保存";
+			saveBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+			saveBtn.AddThemeFontSizeOverride("font_size", 12);
+			saveBtn.FocusMode = Control.FocusModeEnum.None;
+			saveBtn.Pressed += CommitOverlayBotNames;
+			btnRow.AddChild(saveBtn, false, InternalMode.Disabled);
+
+			Button resetBtn = new Button();
+			resetBtn.Text = "重置";
+			resetBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+			resetBtn.AddThemeFontSizeOverride("font_size", 12);
+			resetBtn.FocusMode = Control.FocusModeEnum.None;
+			resetBtn.Pressed += ResetOverlayBotNames;
+			btnRow.AddChild(resetBtn, false, InternalMode.Disabled);
+			_botNamesVBox.AddChild(btnRow, false, InternalMode.Disabled);
+		}
+
+		private void CommitOverlayBotNames()
+		{
+			try
+			{
+				for (int i = 0; i < _botNameEditSlots.Count && i < _botNameEdits.Count; i++)
+				{
+					LineEdit edit = _botNameEdits[i];
+					if (edit == null || !GodotObject.IsInstanceValid(edit)) continue;
+					int slot = _botNameEditSlots[i];
+					BotCustomNameStore.SetCustomName(slot, edit.Text);
+					edit.Text = BotCustomNameStore.GetCustomName(slot);
+				}
+				FlowCoordinator.SaveSettings("overlay-bot-names");
+				BotNameplateRefresher.RefreshAllVisibleNameplates();
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][UI] CommitOverlayBotNames error: " + ex.Message);
+			}
+		}
+
+		private void ResetOverlayBotNames()
+		{
+			try
+			{
+				for (int i = 0; i < _botNameEditSlots.Count && i < _botNameEdits.Count; i++)
+				{
+					int slot = _botNameEditSlots[i];
+					BotCustomNameStore.SetCustomName(slot, "");
+					LineEdit edit = _botNameEdits[i];
+					if (edit != null && GodotObject.IsInstanceValid(edit))
+					{
+						edit.Text = "";
+					}
+				}
+				FlowCoordinator.SaveSettings("overlay-bot-names-reset");
+				BotNameplateRefresher.RefreshAllVisibleNameplates();
+			}
+			catch (Exception ex)
+			{
+				BattleTraceRecorder.SafePrint("[AiTeammate][UI] ResetOverlayBotNames error: " + ex.Message);
 			}
 		}
 
@@ -2523,6 +2752,7 @@ namespace AiTeammate
 					_instance.CollapseManualPotionMenu(true);
 				}
 			}
+			bool botNamesVisibleNow = CanShowBotNamesUi();
 			if (waitingNow != _instance._lastWaitingForP1Ui
 				|| !string.Equals(noticeNow, _instance._lastModCompatNoticeUi, StringComparison.Ordinal)
 				|| slExpired
@@ -2531,6 +2761,7 @@ namespace AiTeammate
 				|| treasureRescueNow != _instance._lastTreasureRescueVisibleUi
 				|| manualPotionVisibleNow != _instance._lastManualPotionVisibleUi
 				|| manualPotionPendingNow != _instance._lastManualPotionPendingUi
+				|| botNamesVisibleNow != _instance._lastBotNamesVisibleUi
 				|| manualMenuContextChanged)
 			{
 				_instance._lastWaitingForP1Ui = waitingNow;
@@ -2540,6 +2771,7 @@ namespace AiTeammate
 				_instance._lastTreasureRescueVisibleUi = treasureRescueNow;
 				_instance._lastManualPotionVisibleUi = manualPotionVisibleNow;
 				_instance._lastManualPotionPendingUi = manualPotionPendingNow;
+				_instance._lastBotNamesVisibleUi = botNamesVisibleNow;
 				UpdateButtons();
 			}
 		}

@@ -288,7 +288,7 @@ public static class Test5282Runner
             Check(!noOpRestore,
                 "T1.8 RestorePollutedLocalContextBeforeBarrier is no-op when LocalContext already equals hostNetId");
 
-            // T1.9: SyncPlayerDataMessage replies even when spm.player.NetId != hostId, and skips self-echo
+            // T1.9: v1.6.1-PR1: SyncPlayerDataMessage ignores remote human forwarded packets and replies only to Host's own SyncPlayerDataMessage, skipping self-echo
             HybridMultiplayerHostBridge.ResetForCleanRunOrMenu("t1-sync");
             HybridRoomRoster.SetTestHostContextForUnitTests(true);
             HybridRoomRoster.RegisterVirtualBot(bot1, 1, null, fakeHostSvc, false);
@@ -298,8 +298,16 @@ public static class Test5282Runner
             byte[] remoteSyncPkt = HybridVirtualPeerPump.SerializeBotMessagePacket(remoteSyncMsg, remoteSteam);
             bool syncFromRemoteOk = HybridVirtualPeerPump.TryAutoRespondToInterceptedHostPacketWithContext(
                 bot1, remoteSyncPkt, remoteSyncPkt.Length, fakeHostSvc, fakeRun, hostSteam, 10.0);
-            Check(syncFromRemoteOk && HybridVirtualPeerPump.HighPriorityPendingCount == 1,
-                "T1.9 SyncPlayerDataMessage replies even when player.NetId != hostId");
+            Check(!syncFromRemoteOk && HybridVirtualPeerPump.HighPriorityPendingCount == 0,
+                "T1.9a SyncPlayerDataMessage ignores remote human forwarded packet (senderId != hostId)");
+
+            SyncPlayerDataMessage hostSyncMsg = new SyncPlayerDataMessage();
+            hostSyncMsg.player = players[0].ToSerializable();
+            byte[] hostSyncPkt = HybridVirtualPeerPump.SerializeBotMessagePacket(hostSyncMsg, hostSteam);
+            bool syncFromHostOk = HybridVirtualPeerPump.TryAutoRespondToInterceptedHostPacketWithContext(
+                bot1, hostSyncPkt, hostSyncPkt.Length, fakeHostSvc, fakeRun, hostSteam, 10.05);
+            Check(syncFromHostOk && HybridVirtualPeerPump.HighPriorityPendingCount == 1,
+                "T1.9b SyncPlayerDataMessage replies when senderId == hostId and player.NetId == hostId");
 
             byte[] selfEchoPkt = HybridVirtualPeerPump.SerializeBotMessagePacket(remoteSyncMsg, bot1);
             bool selfEchoIgnored = HybridVirtualPeerPump.TryAutoRespondToInterceptedHostPacketWithContext(
