@@ -2017,6 +2017,21 @@ namespace AiTeammate
         private static string _p1LastShopSource;
         private static string[] _p1LastShopCandidates;
         private static readonly HashSet<string> _p1RecordedCardSelectScreens = new HashSet<string>();
+
+        /// <summary>
+        /// v1.6.2 PR-A4: Deduplicate NChooseACardSelectionScreen in_combat_card_select trace/log
+        /// spam per (screenInstanceId, roundNumber, chosenId) so a closing screen logs once.
+        /// </summary>
+        public static bool ShouldLogInCombatChooseCardScreenPure(
+            HashSet<string> seenKeys,
+            ulong screenInstanceId,
+            int roundNumber,
+            string chosenId)
+        {
+            if (seenKeys == null) return true;
+            string key = "in_combat_choose|" + screenInstanceId + "|" + roundNumber + "|" + (chosenId ?? "unknown");
+            return seenKeys.Add(key);
+        }
         private static string _lastShopPurchaseError;
         private const double ShopPendingTimeoutSec = 15.0;
         // #5.188 Task 4: how long a completely frozen play phase must last before the stale
@@ -12666,13 +12681,20 @@ namespace AiTeammate
                         List<string> candIds = CollectCardHolderIds(row);
                         if (csCh != null)
                         {
-                            Player p1Ch = (csCh.Players != null && csCh.Players.Count >= 1) ? csCh.Players[0] : null;
-                            int remEn = (p1Ch != null && p1Ch.PlayerCombatState != null) ? p1Ch.PlayerCombatState.Energy : 0;
-                            int unblk = LearnedValueStore.EstimateUnblockedIncoming(csCh, p1Ch);
-                            BattleTraceRecorder.OnInCombatCardSelect("P1", csCh.RoundNumber, "add_to_hand", remEn, unblk, candIds, chosenId);
-                            LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                                "[AiTeammate][AutoClimb] In-combat NChooseACardSelectionScreen P1 picked card={0} combatScore={1:F1} from {2} candidates",
-                                chosenId, bestScore, totalCount));
+                            GodotObject topGo = top as GodotObject;
+                            ulong screenInstId = (topGo != null)
+                                ? topGo.GetInstanceId()
+                                : (top != null ? (ulong)(uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(top) : 0UL);
+                            if (ShouldLogInCombatChooseCardScreenPure(_p1RecordedCardSelectScreens, screenInstId, csCh.RoundNumber, chosenId))
+                            {
+                                Player p1Ch = (csCh.Players != null && csCh.Players.Count >= 1) ? csCh.Players[0] : null;
+                                int remEn = (p1Ch != null && p1Ch.PlayerCombatState != null) ? p1Ch.PlayerCombatState.Energy : 0;
+                                int unblk = LearnedValueStore.EstimateUnblockedIncoming(csCh, p1Ch);
+                                BattleTraceRecorder.OnInCombatCardSelect("P1", csCh.RoundNumber, "add_to_hand", remEn, unblk, candIds, chosenId);
+                                LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                    "[AiTeammate][AutoClimb] In-combat NChooseACardSelectionScreen P1 picked card={0} combatScore={1:F1} from {2} candidates",
+                                    chosenId, bestScore, totalCount));
+                            }
                         }
                         else
                         {

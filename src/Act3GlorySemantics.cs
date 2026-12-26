@@ -890,9 +890,14 @@ namespace AiTeammate
                 // ---- 2.2(3) EnragePower: every non-essential Skill feeds the boss Strength ----
                 // Board-level: a Skill usually carries no target, but the Enrage tax applies wherever
                 // the EnragePower lives, so read the whole enemy list.
+                // v1.6.2 PR-A4: In 2P+ AI co-op, Enrage is already accounted for by
+                // ComputeEnrageSkillPenalty4PPure + ComputeEnrage4PTerminalPenaltyPure; skip
+                // GloryMechanics.EnrageSkillCost to eliminate triple-stacking (1P unchanged).
+                bool isMpCoopEnrage = !ObserverMode.IsObserverOnlyActive()
+                    && cs != null && cs.Players != null && cs.Players.Count >= 2;
                 int enrage = HighestPowerOnBoard(cs, "ENRAGE_POWER", "EnragePower");
                 if (enrage <= 0) enrage = SafePower(target, "ENRAGE_POWER", "EnragePower");
-                if (enrage > 0 && isSkill && effDamage <= 0.0)
+                if (!isMpCoopEnrage && enrage > 0 && isSkill && effDamage <= 0.0)
                 {
                     bool essential = effBlock > 0.0 && BlockIsLethalPrevention(cs, actor, sim, effBlock);
                     adj += GloryMechanics.EnrageSkillCost(enrage, essential);

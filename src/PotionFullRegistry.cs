@@ -392,6 +392,8 @@ namespace AiTeammate
         public double TeamHpRatio = 1.0;
         public double TeamUnblocked;
         public bool TargetIsAlly;
+        public bool TargetHasArtifact;
+        public int TargetArtifactAmount;
         public bool IsBossRoom;
         public int Turn = 1;
         public int ProjectedHpLoss;
@@ -524,6 +526,30 @@ namespace AiTeammate
             bool conserve = !c.IsBossOrElite && c.ProjectedHpLoss <= 5;
             bool earlyBossTurn = c.IsBossOrElite && c.Turn <= 2;
             bool coopTeamGate = c.IsMpCoopActive && c.PartySize >= 2;
+
+            // v1.6.2 PR-A4: 4P/MP Artifact anti-wall for pure debuff potions.
+            // Prevents T1 debuff potion waste into high-Artifact bosses like AEONGLASS (6 Artifact).
+            if (coopTeamGate)
+            {
+                int artAmt = c.TargetArtifactAmount > 0 ? c.TargetArtifactAmount : (c.TargetHasArtifact ? 1 : 0);
+                if (artAmt > 0)
+                {
+                    bool isPureDebuffPot = (id == "VULNERABLE_POTION" || id == "FEAR_POTION" || id == "WEAK_POTION"
+                        || id == "POISON_POTION" || id == "BEETLE_JUICE" || id == "SHACKLING_POTION"
+                        || id == "POTION_OF_BINDING");
+                    if (isPureDebuffPot)
+                    {
+                        if (artAmt >= 2)
+                        {
+                            return PotionDecision.Deny(-1000.0, id + ": blocked by enemy Artifact >= 2");
+                        }
+                        if (id != "POTION_OF_BINDING")
+                        {
+                            score -= 65.0;
+                        }
+                    }
+                }
+            }
 
             // Never drink the revive / permanent-slot potions in ordinary combat.
             if (id == "FAIRY_IN_A_BOTTLE") return PotionDecision.Deny(-1000.0, "FAIRY: never spend");

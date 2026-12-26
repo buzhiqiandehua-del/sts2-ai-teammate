@@ -322,6 +322,56 @@ namespace AiTeammate
         }
 
         /// <summary>
+        /// v1.6.2 PR-A4: 4P cooperative focus-fire coordination for DECIMILLIPEDE via
+        /// CoopIntentBlackboard5_320 planned damage. Prevents 4 teammates from independently
+        /// splitting damage 13k/14k/13k across 3 segments:
+        /// - In sync-kill window (all alive segments <= 35% MaxHP), reviving window, or emergency
+        ///   survival: reward piling onto a segment teammates are already focusing (until lethal),
+        ///   and redirect off segments already expected-killed by teammates.
+        /// - Zero intrusion for 1P or ObserverMode.
+        /// </summary>
+        public static double EvaluateDecimillipedeCoopFocusPure(
+            int partySize,
+            bool isObserverOnly,
+            int targetHp,
+            int targetMaxHp,
+            double targetTeammatePlannedDmg,
+            double maxOtherTeammatePlannedDmg,
+            bool emergencySurvival,
+            bool anySegmentReviving,
+            bool allSegmentsInSyncKillBand)
+        {
+            if (isObserverOnly || partySize < 2 || targetHp <= 0 || targetMaxHp <= 0) return 0.0;
+            bool focusWindow = emergencySurvival || anySegmentReviving || allSegmentsInSyncKillBand;
+            if (focusWindow)
+            {
+                if (targetTeammatePlannedDmg >= targetHp)
+                {
+                    return -14.0; // teammates already finish this segment; redirect to next segment
+                }
+                if (targetTeammatePlannedDmg > 0.0)
+                {
+                    return 18.0 + Math.Min(16.0, targetTeammatePlannedDmg * 0.25);
+                }
+                if (maxOtherTeammatePlannedDmg > 0.0)
+                {
+                    return -8.0; // avoid splitting off the team's active focus target
+                }
+                return 0.0;
+            }
+
+            // Trimming phase: if teammates already plan heavy damage on this segment, avoid
+            // accidentally pushing it far below the other segments and triggering a solo revive.
+            double projectedHp = Math.Max(0.0, targetHp - targetTeammatePlannedDmg);
+            double projectedRatio = projectedHp / (double)targetMaxHp;
+            if (targetTeammatePlannedDmg > 0.0 && projectedRatio < 0.30)
+            {
+                return -16.0;
+            }
+            return 0.0;
+        }
+
+        /// <summary>
         /// v1.6.0 PR-A1: pure helper checking whether remaining Reattach segments still hold high HP.
         /// Uses ratio threshold in 4P or scaled encounters (totalReattachMaxHp &gt; 180) so two
         /// battered 25/160 HP segments do not trigger the legacy 1P sum &gt; 45 penalty.
@@ -631,16 +681,43 @@ namespace AiTeammate
                         }
                     }
                     double otherMaxHpRatio = 0.0;
+                    bool anyRevivingSeg = false;
+                    bool allInSyncKillBand = true;
+                    double targetMateDmg = 0.0;
+                    double maxOtherMateDmg = 0.0;
+                    bool coopBlackboardActive = !ObserverMode.IsObserverOnlyActive() && partySize >= 2 && actor != null;
                     if (IsDecimillipedeSegment(target))
                     {
+                        if (coopBlackboardActive)
+                        {
+                            targetMateDmg = CoopIntentBlackboard5_320.GetTeammatePlannedDamageForEnemyPure(
+                                actor.NetId, CoopIntentBlackboard5_320.GetEnemyKey(target));
+                        }
+                        if (target.MaxHp > 0 && ((double)target.CurrentHp / target.MaxHp) > 0.35)
+                        {
+                            allInSyncKillBand = false;
+                        }
                         for (int i = 0; i < cs.Enemies.Count; i++)
                         {
                             var e = cs.Enemies[i];
-                            if (e == null || e == target || !IsDecimillipedeSegment(e)) continue;
-                            if (!IsDecimillipedeReviving(e) && e.IsAlive && e.CurrentHp > 0 && e.MaxHp > 0)
+                            if (e == null || !IsDecimillipedeSegment(e)) continue;
+                            if (IsDecimillipedeReviving(e) || !e.IsAlive || e.CurrentHp <= 0)
+                            {
+                                anyRevivingSeg = true;
+                                continue;
+                            }
+                            if (e == target) continue;
+                            if (e.MaxHp > 0)
                             {
                                 double r = (double)e.CurrentHp / e.MaxHp;
                                 if (r > otherMaxHpRatio) otherMaxHpRatio = r;
+                                if (r > 0.35) allInSyncKillBand = false;
+                            }
+                            if (coopBlackboardActive)
+                            {
+                                double om = CoopIntentBlackboard5_320.GetTeammatePlannedDamageForEnemyPure(
+                                    actor.NetId, CoopIntentBlackboard5_320.GetEnemyKey(e));
+                                if (om > maxOtherMateDmg) maxOtherMateDmg = om;
                             }
                         }
                     }
@@ -649,6 +726,19 @@ namespace AiTeammate
                     adj += EvaluateDecimillipedeTargetPure(
                         target.CurrentHp, target.MaxHp, maxAliveHp, otherMaxHpRatio,
                         tgtStr, emergency, isKill, isKill && aliveSegs == 1, partySize);
+                    if (coopBlackboardActive && IsDecimillipedeSegment(target))
+                    {
+                        adj += EvaluateDecimillipedeCoopFocusPure(
+                            partySize,
+                            false,
+                            target.CurrentHp,
+                            target.MaxHp,
+                            targetMateDmg,
+                            maxOtherMateDmg,
+                            emergency,
+                            anyRevivingSeg,
+                            allInSyncKillBand);
+                    }
                     if (isKill && IsDecimillipedeSegment(target))
                     {
                         double killGuardRatio = (tgtStr >= 3 && (partySize >= 2 || target.MaxHp > 70)) ? 0.55 : 0.35;
