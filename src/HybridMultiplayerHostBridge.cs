@@ -661,7 +661,7 @@ namespace AiTeammate
                     return true;
                 }
             }
-            return tag == "combat-sync" || tag == "restsite-skip" || tag == "rewardset-skip"
+            return tag == "combat-sync" || tag == "combat-sync-retry" || tag == "restsite-skip" || tag == "rewardset-skip"
                 || tag == "heartbeat" || tag == "HeartbeatResponse" || tag == "ready-enemy-turn"
                 || tag == "act-vote" || tag == "watchdog-ready-enemy-turn";
         }
@@ -1302,10 +1302,15 @@ namespace AiTeammate
 
                 if (decodedMsg is SyncPlayerDataMessage)
                 {
+                    if (senderId != hostId) return false;
+                    SyncPlayerDataMessage spm = (SyncPlayerDataMessage)decodedMsg;
+                    if (spm.player != null && spm.player.NetId != hostId) return false;
                     if (senderId == botNetId
                         || HybridRoomRoster.IsVirtualBotReservedRange(senderId)
                         || HybridRoomRoster.IsRegisteredVirtualBot(senderId)
-                        || HybridMultiplayerHostBridge.IsVirtualBotSyncedInCombatState(botNetId))
+                        || HybridMultiplayerHostBridge.IsVirtualBotSyncedInCombatState(botNetId)
+                        || HasQueuedPacketWithTag(botNetId, "combat-sync")
+                        || HasQueuedPacketWithTag(botNetId, "combat-sync-retry"))
                     {
                         return false;
                     }
@@ -1440,14 +1445,21 @@ namespace AiTeammate
         private static double _lastHybridCombatTickAt = 0.0;
         private static double _lastLobbySyncCheckAt = 0.0;
 
-        // Directive #5.282: CombatSync & EnemyTurnReady barrier reply state for virtual bots
+        // Directive #5.282 & v1.6.1-PR1: CombatSync & EnemyTurnReady barrier reply state for virtual bots
         private static readonly PendingCombatSyncRetryQueue _pendingCombatSyncRetries = new PendingCombatSyncRetryQueue();
         private static readonly object _barrierReplyLock = new object();
+        private static long _combatSyncRoundId = 0L;
+        private static readonly Dictionary<ulong, long> _lastRepliedCombatSyncRound = new Dictionary<ulong, long>();
         private static readonly HashSet<string> _repliedReadyEnemyTurnKeys = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> _repliedActVoteKeys = new HashSet<string>(StringComparer.Ordinal);
         private static RunLocation _lastEnemyTurnReadyLoc;
         private static bool _hasLastEnemyTurnReadyLoc = false;
         private static int _turnSeq = 0;
+
+        public static long CurrentCombatSyncRoundId
+        {
+            get { return Interlocked.Read(ref _combatSyncRoundId); }
+        }
 
         public static int PendingCombatSyncRetryCount
         {
@@ -1457,7 +1469,9 @@ namespace AiTeammate
         // UI Node names injected on NCharacterSelectScreen / NMultiplayerLoadGameScreen
         private const string HybridLobbyPanelName = "AiTeammateHybridLobbyPanel";
         private const string HybridLoadWarningName = "AiTeammateHybridLoadWarningBanner";
+        private static readonly List<HBoxContainer> _botSlotRows = new List<HBoxContainer>();
         private static readonly List<Button> _botCharButtons = new List<Button>();
+        private static readonly List<LineEdit> _botNameEdits = new List<LineEdit>();
         private static readonly List<ulong> _botCharButtonIds = new List<ulong>();
         private static Button _addBotBtn = null;
         private static Button _removeBotBtn = null;
@@ -1803,8 +1817,10 @@ namespace AiTeammate
         private static void ResetBarrierState()
         {
             _pendingCombatSyncRetries.Clear();
+            Interlocked.Exchange(ref _combatSyncRoundId, 0L);
             lock (_barrierReplyLock)
             {
+                _lastRepliedCombatSyncRound.Clear();
                 _repliedReadyEnemyTurnKeys.Clear();
                 _repliedActVoteKeys.Clear();
                 _hasLastEnemyTurnReadyLoc = false;
@@ -1849,6 +1865,7 @@ namespace AiTeammate
         }
 
         private static readonly FieldInfo _combatSyncDataField = AccessTools.Field(typeof(CombatStateSynchronizer), "_syncData");
+        private static readonly FieldInfo _combatSyncCompletionSourceField = AccessTools.Field(typeof(CombatStateSynchronizer), "_syncCompletionSource");
 
         public static bool RestorePollutedLocalContextBeforeBarrier(
             ulong currentLocalNetId,
@@ -1865,18 +1882,42 @@ namespace AiTeammate
             return false;
         }
 
-        internal static bool IsVirtualBotSyncedInCombatState(ulong botNetId)
+        internal static bool IsVirtualBotSyncedInCombatState(ulong botNetId, CombatStateSynchronizer overrideSynchronizer = null)
         {
             try
             {
-                if (!LocalDuoHost.IsGodotNativeLoaded() || RunManager.Instance == null) return false;
-                CombatStateSynchronizer css = RunManager.Instance.CombatStateSynchronizer;
+                CombatStateSynchronizer css = overrideSynchronizer;
+                if (css == null && LocalDuoHost.IsGodotNativeLoaded() && RunManager.Instance != null)
+                {
+                    css = RunManager.Instance.CombatStateSynchronizer;
+                }
                 if (css == null || _combatSyncDataField == null) return false;
                 IDictionary syncData = _combatSyncDataField.GetValue(css) as IDictionary;
                 return syncData != null && syncData.Contains(botNetId);
             }
-            catch
+            catch (Exception ex)
             {
+                HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] IsVirtualBotSyncedInCombatState error: " + ex.Message);
+                return false;
+            }
+        }
+
+        internal static bool IsCombatSyncCurrentlyCompletedOrInactive(CombatStateSynchronizer overrideSynchronizer = null)
+        {
+            try
+            {
+                CombatStateSynchronizer css = overrideSynchronizer;
+                if (css == null && LocalDuoHost.IsGodotNativeLoaded() && RunManager.Instance != null)
+                {
+                    css = RunManager.Instance.CombatStateSynchronizer;
+                }
+                if (css == null || _combatSyncCompletionSourceField == null) return false;
+                TaskCompletionSource tcs = _combatSyncCompletionSourceField.GetValue(css) as TaskCompletionSource;
+                return tcs == null || tcs.Task.IsCompleted;
+            }
+            catch (Exception ex)
+            {
+                HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] IsCombatSyncCurrentlyCompletedOrInactive error: " + ex.Message);
                 return false;
             }
         }
@@ -1915,8 +1956,39 @@ namespace AiTeammate
                         "[AiTeammate][Hybrid] Restored polluted LocalContext before StartSync ({0} -> {1})",
                         local, hostId));
                 }
+                if (hostId != 0UL)
+                {
+                    long newRoundId = Interlocked.Increment(ref _combatSyncRoundId);
+                    _pendingCombatSyncRetries.Clear();
+                    if (__instance != null && _combatSyncCompletionSourceField != null && _combatSyncDataField != null)
+                    {
+                        object tcsObj = _combatSyncCompletionSourceField.GetValue(__instance);
+                        if (tcsObj == null)
+                        {
+                            IDictionary syncData = _combatSyncDataField.GetValue(__instance) as IDictionary;
+                            if (syncData != null && syncData.Count > 0)
+                            {
+                                List<ulong> bots = HybridRoomRoster.GetRegisteredBotNetIds();
+                                for (int i = 0; i < bots.Count; i++)
+                                {
+                                    ulong botId = bots[i];
+                                    if (syncData.Contains(botId))
+                                    {
+                                        syncData.Remove(botId);
+                                        HybridRoomRoster.LogBridgeInfo(string.Format(
+                                            "[AiTeammate][Hybrid] Warning: Removed stale _syncData entry for virtual Bot {0} before StartSync (round={1})",
+                                            botId, newRoundId));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] CombatStateStartSyncPrefix error: " + ex.Message);
+            }
         }
 
         public static void CombatStateStartSyncPostfix(CombatStateSynchronizer __instance)
@@ -1934,7 +2006,8 @@ namespace AiTeammate
                 {
                     ulong botId = bots[i];
                     if (syncData != null && syncData.Contains(botId)) continue;
-                    if (HybridVirtualPeerPump.HasQueuedPacketWithTag(botId, "combat-sync")) continue;
+                    if (HybridVirtualPeerPump.HasQueuedPacketWithTag(botId, "combat-sync")
+                        || HybridVirtualPeerPump.HasQueuedPacketWithTag(botId, "combat-sync-retry")) continue;
                     TryReplyCombatSyncForVirtualBot(hostSvc, botId, nowSec);
                 }
             }
@@ -1956,8 +2029,9 @@ namespace AiTeammate
         }
 
         /// <summary>
-        /// Directive #5.282 (A): Immediately replies to Host's SyncPlayerDataMessage barrier if botPlayer
-        /// is hydrated in RunState, otherwise schedules a 150ms retry in PendingCombatSyncRetryQueue.
+        /// Directive #5.282 (A) & v1.6.1-PR1: Immediately replies to Host's SyncPlayerDataMessage barrier
+        /// strictly once per _combatSyncRoundId if botPlayer is hydrated in RunState, otherwise schedules
+        /// a 150ms retry in PendingCombatSyncRetryQueue with CapturedSyncRoundId.
         /// </summary>
         public static bool TryReplyCombatSyncForVirtualBot(
             NetHostGameService hostSvc,
@@ -1970,6 +2044,19 @@ namespace AiTeammate
                 if (hostSvc == null) hostSvc = HybridRoomRoster.GetActiveHostService();
                 if (hostSvc == null || !hostSvc.IsConnected) return false;
 
+                long roundId = Interlocked.Read(ref _combatSyncRoundId);
+                if (roundId > 0L)
+                {
+                    lock (_barrierReplyLock)
+                    {
+                        long lastRound;
+                        if (_lastRepliedCombatSyncRound.TryGetValue(botNetId, out lastRound) && lastRound == roundId)
+                        {
+                            return false;
+                        }
+                    }
+                }
+
                 RunState runState = overrideRunState;
                 if (runState == null && RunManager.Instance != null)
                 {
@@ -1981,12 +2068,12 @@ namespace AiTeammate
                     int runGen = ReloadGenerationWatchdog5_262.RunGen;
                     int roomGen = ReloadGenerationWatchdog5_262.RoomGen;
                     bool alreadyPending = _pendingCombatSyncRetries.HasPending(botNetId);
-                    _pendingCombatSyncRetries.EnqueueOrKeep(botNetId, runGen, roomGen, nowSec);
+                    _pendingCombatSyncRetries.EnqueueOrKeep(botNetId, runGen, roomGen, nowSec, roundId);
                     if (!alreadyPending)
                     {
                         HybridRoomRoster.LogBridgeInfo(string.Format(
-                            "[AiTeammate][Hybrid] Queued delayed SyncPlayerDataMessage retry for Bot {0} (runStateNull={1}, runGen={2}, roomGen={3})",
-                            botNetId, runState == null ? 1 : 0, runGen, roomGen));
+                            "[AiTeammate][Hybrid] Queued delayed SyncPlayerDataMessage retry for Bot {0} (runStateNull={1}, runGen={2}, roomGen={3}, round={4})",
+                            botNetId, runState == null ? 1 : 0, runGen, roomGen, roundId));
                     }
                     return false;
                 }
@@ -1997,11 +2084,22 @@ namespace AiTeammate
                 bool queued = HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, botNetId, reply, "combat-sync");
                 if (queued)
                 {
+                    if (roundId > 0L)
+                    {
+                        lock (_barrierReplyLock)
+                        {
+                            _lastRepliedCombatSyncRound[botNetId] = roundId;
+                        }
+                    }
                     int safeFloor = 0;
-                    try { safeFloor = runState.TotalFloor; } catch { }
+                    try { safeFloor = runState.TotalFloor; }
+                    catch (Exception floorEx)
+                    {
+                        HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] TotalFloor read error: " + floorEx.Message);
+                    }
                     HybridRoomRoster.LogBridgeInfo(string.Format(
-                        "[AiTeammate][Hybrid] Bot {0} replied SyncPlayerDataMessage for floor={1}",
-                        botNetId, safeFloor));
+                        "[AiTeammate][Hybrid] Bot {0} replied SyncPlayerDataMessage for floor={1} (round={2})",
+                        botNetId, safeFloor, roundId));
                 }
                 return queued;
             }
@@ -2015,7 +2113,8 @@ namespace AiTeammate
         public static void TryDrainPendingCombatSyncRetries(
             double nowSec,
             RunState overrideRunState = null,
-            NetHostGameService overrideHostSvc = null)
+            NetHostGameService overrideHostSvc = null,
+            CombatStateSynchronizer overrideSynchronizer = null)
         {
             if (_pendingCombatSyncRetries.Count == 0) return;
             try
@@ -2030,6 +2129,8 @@ namespace AiTeammate
                 List<ulong> expiredBotIds;
                 List<ulong> staleRunGenBotIds;
                 int currentRunGen = ReloadGenerationWatchdog5_262.RunGen;
+                int currentRoomGen = ReloadGenerationWatchdog5_262.RoomGen;
+                long currentRoundId = Interlocked.Read(ref _combatSyncRoundId);
                 List<PendingCombatSyncRetryItem> due = _pendingCombatSyncRetries.CollectDueAndPrune(
                     nowSec, currentRunGen, out expiredBotIds, out staleRunGenBotIds);
                 for (int i = 0; i < expiredBotIds.Count; i++)
@@ -2041,22 +2142,72 @@ namespace AiTeammate
                 if (due.Count == 0) return;
 
                 RunState runState = overrideRunState ?? (RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null);
-                if (runState == null) return;
+                bool syncInactive = IsCombatSyncCurrentlyCompletedOrInactive(overrideSynchronizer);
 
                 for (int i = 0; i < due.Count; i++)
                 {
                     PendingCombatSyncRetryItem item = due[i];
+                    if (item.CapturedRoomGen != currentRoomGen)
+                    {
+                        _pendingCombatSyncRetries.Remove(item.BotNetId);
+                        continue;
+                    }
+                    if (item.CapturedSyncRoundId > 0L && item.CapturedSyncRoundId != currentRoundId)
+                    {
+                        _pendingCombatSyncRetries.Remove(item.BotNetId);
+                        continue;
+                    }
+                    if (syncInactive)
+                    {
+                        _pendingCombatSyncRetries.Remove(item.BotNetId);
+                        continue;
+                    }
+                    bool alreadyRepliedThisRound = false;
+                    if (currentRoundId > 0L)
+                    {
+                        lock (_barrierReplyLock)
+                        {
+                            long lastRound;
+                            if (_lastRepliedCombatSyncRound.TryGetValue(item.BotNetId, out lastRound) && lastRound == currentRoundId)
+                            {
+                                alreadyRepliedThisRound = true;
+                            }
+                        }
+                    }
+                    if (alreadyRepliedThisRound
+                        || IsVirtualBotSyncedInCombatState(item.BotNetId, overrideSynchronizer)
+                        || HybridVirtualPeerPump.HasQueuedPacketWithTag(item.BotNetId, "combat-sync")
+                        || HybridVirtualPeerPump.HasQueuedPacketWithTag(item.BotNetId, "combat-sync-retry"))
+                    {
+                        _pendingCombatSyncRetries.Remove(item.BotNetId);
+                        continue;
+                    }
+                    if (runState == null) continue;
                     Player botPlayer = ResolveVirtualBotPlayer(runState, item.BotNetId);
                     if (botPlayer == null) continue;
                     _pendingCombatSyncRetries.Remove(item.BotNetId);
                     SyncPlayerDataMessage reply = new SyncPlayerDataMessage();
                     reply.player = botPlayer.ToSerializable();
-                    HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, item.BotNetId, reply, "combat-sync-retry");
-                    int safeFloor = 0;
-                    try { safeFloor = runState.TotalFloor; } catch { }
-                    HybridRoomRoster.LogBridgeInfo(string.Format(
-                        "[AiTeammate][Hybrid] Bot {0} replied SyncPlayerDataMessage (retry #{1}) for floor={2}",
-                        item.BotNetId, item.AttemptCount, safeFloor));
+                    bool queued = HybridVirtualPeerPump.EnqueueBotMessageToHost(hostSvc, item.BotNetId, reply, "combat-sync-retry");
+                    if (queued)
+                    {
+                        if (currentRoundId > 0L)
+                        {
+                            lock (_barrierReplyLock)
+                            {
+                                _lastRepliedCombatSyncRound[item.BotNetId] = currentRoundId;
+                            }
+                        }
+                        int safeFloor = 0;
+                        try { safeFloor = runState.TotalFloor; }
+                        catch (Exception floorEx)
+                        {
+                            HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] TotalFloor read error: " + floorEx.Message);
+                        }
+                        HybridRoomRoster.LogBridgeInfo(string.Format(
+                            "[AiTeammate][Hybrid] Bot {0} replied SyncPlayerDataMessage (retry #{1}) for floor={2} (round={3})",
+                            item.BotNetId, item.AttemptCount, safeFloor, currentRoundId));
+                    }
                 }
             }
             catch (Exception ex)
@@ -3238,7 +3389,9 @@ namespace AiTeammate
                 existing.QueueFree();
             }
 
+            _botSlotRows.Clear();
             _botCharButtons.Clear();
+            _botNameEdits.Clear();
             _botCharButtonIds.Clear();
 
             PanelContainer panel = new PanelContainer();
@@ -3269,7 +3422,7 @@ namespace AiTeammate
             // Directive #5.282 (B) + Sprint 2 safe-area: Top-right anchor below AI [+] pill, respecting display safe area.
             float rightMargin = 24f + safeInsetRight;
             float topMargin = 108f + safeInsetTop;
-            float panelWidth = 312f;
+            float panelWidth = 368f;
             panel.AnchorLeft = 1f;
             panel.AnchorRight = 1f;
             panel.AnchorTop = 0f;
@@ -3280,7 +3433,7 @@ namespace AiTeammate
             panel.OffsetBottom = topMargin;
             panel.GrowHorizontal = Control.GrowDirection.Begin;
             panel.GrowVertical = Control.GrowDirection.End;
-            panel.CustomMinimumSize = new Vector2(290f, 0f);
+            panel.CustomMinimumSize = new Vector2(340f, 0f);
 
             VBoxContainer vbox = new VBoxContainer();
             vbox.AddThemeConstantOverride("separation", 6);
@@ -3323,16 +3476,48 @@ namespace AiTeammate
             for (int slot = 1; slot <= HybridRoomRoster.MaxVirtualBotSlots; slot++)
             {
                 ulong slotNetId = HybridRoomRoster.GetVirtualBotNetIdForSlot(slot);
+                HBoxContainer slotRow = new HBoxContainer();
+                slotRow.AddThemeConstantOverride("separation", 4);
+                slotRow.Visible = false;
+
                 Button charBtn = new Button();
                 charBtn.Text = string.Format("AI #{0}: -", slot);
-                charBtn.Visible = false;
+                charBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
                 ulong capturedId = slotNetId;
                 charBtn.Pressed += delegate
                 {
                     CycleHybridBotCharacter(capturedId, screen);
                 };
-                vbox.AddChild(charBtn);
+                slotRow.AddChild(charBtn);
+
+                LineEdit nameEdit = new LineEdit();
+                nameEdit.CustomMinimumSize = new Vector2(118f, 0f);
+                nameEdit.MaxLength = BotCustomNameStore.MaxNameLength;
+                nameEdit.PlaceholderText = string.Format("AI #{0}", slot);
+                nameEdit.Text = BotCustomNameStore.GetCustomName(slot);
+                int capturedSlot = slot;
+                LineEdit capturedEdit = nameEdit;
+                Action commitSlotName = delegate
+                {
+                    if (capturedEdit == null || !GodotObject.IsInstanceValid(capturedEdit)) return;
+                    BotNameplateRefresher.CommitCustomNameAndRefresh(capturedSlot, capturedEdit.Text, "hybrid-lobby-name");
+                    capturedEdit.Text = BotCustomNameStore.GetCustomName(capturedSlot);
+                    RefreshHybridLobbyUiControls();
+                };
+                nameEdit.TextSubmitted += delegate(string submittedText)
+                {
+                    commitSlotName();
+                };
+                nameEdit.FocusExited += delegate
+                {
+                    commitSlotName();
+                };
+                slotRow.AddChild(nameEdit);
+
+                vbox.AddChild(slotRow);
+                _botSlotRows.Add(slotRow);
                 _botCharButtons.Add(charBtn);
+                _botNameEdits.Add(nameEdit);
                 _botCharButtonIds.Add(slotNetId);
             }
 
@@ -3369,21 +3554,33 @@ namespace AiTeammate
                 for (int i = 0; i < _botCharButtons.Count; i++)
                 {
                     Button btn = _botCharButtons[i];
+                    HBoxContainer slotRow = i < _botSlotRows.Count ? _botSlotRows[i] : null;
+                    LineEdit nameEdit = i < _botNameEdits.Count ? _botNameEdits[i] : null;
                     if (btn == null || !GodotObject.IsInstanceValid(btn)) continue;
                     ulong netId = _botCharButtonIds[i];
-                    if (HybridRoomRoster.IsRegisteredVirtualBot(netId))
+                    bool registered = HybridRoomRoster.IsRegisteredVirtualBot(netId);
+                    if (registered)
                     {
                         CharacterModel ch = ResolveHybridUiDisplayCharacter(netId, lobby);
                         btn.Text = LocalDuoHost.GetBotCharacterButtonLabel(netId, ch);
                         btn.Visible = true;
+                        if (slotRow != null && GodotObject.IsInstanceValid(slotRow)) slotRow.Visible = true;
+                        if (nameEdit != null && GodotObject.IsInstanceValid(nameEdit) && !nameEdit.HasFocus())
+                        {
+                            nameEdit.Text = BotCustomNameStore.GetCustomName(i + 1);
+                        }
                     }
                     else
                     {
                         btn.Visible = false;
+                        if (slotRow != null && GodotObject.IsInstanceValid(slotRow)) slotRow.Visible = false;
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] RefreshHybridLobbyUiControls error: " + ex.Message);
+            }
         }
 
         public static void LoadRunLobbyCleanUpPostfix(bool disconnectSession)
