@@ -206,6 +206,64 @@ public static class TestV161BotCustomNamesRunner
             Check(defaultJson.IndexOf("\"botCustomNames\"", StringComparison.Ordinal) >= 0,
                 "T3.3 ModEntry.GetDefaultSettingsJson includes botCustomNames field");
 
+            // 4. Directive v1.6.1-PR3-LocalDuoStateReset runtime tests
+            // Use FormatterServices.GetUninitializedObject so offline tests never invoke Godot native OS/Logger cctors.
+            BotCustomNameStore.ResetAllForTests();
+            LocalDuoHost.DeactivateForRealMultiplayerOrMenu("t4-preclean");
+            FieldInfo fActiveHost = typeof(LocalDuoHost).GetField("_activeHost", BindingFlags.Static | BindingFlags.NonPublic);
+            FieldInfo fActiveService = typeof(LocalDuoHost).GetField("_activeService", BindingFlags.Static | BindingFlags.NonPublic);
+            FieldInfo fNetHost = typeof(MegaCrit.Sts2.Core.Multiplayer.NetHostGameService).GetField("_netHost", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            FieldInfo fIsConn = typeof(LocalLoopbackTestNetHost).GetField("_isConnected", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            MegaCrit.Sts2.Core.Multiplayer.NetHostGameService loopSvc = MakeUninitializedHostService();
+            LocalLoopbackTestNetHost loopHost = MakeUninitializedLoopbackHost(loopSvc, true);
+            fNetHost.SetValue(loopSvc, loopHost);
+            fActiveHost.SetValue(null, loopHost);
+            fActiveService.SetValue(null, loopSvc);
+            Check(LocalDuoHost.IsLocalDuoHostActive && loopHost.IsConnected,
+                "T4.1 Simulated stale LocalDuoHost residue reports IsLocalDuoHostActive=true");
+            Check(LocalDuoHost.IsLocalLoopbackNetService(loopSvc),
+                "T4.2 LocalDuo loopback NetHostGameService is recognized as loopback");
+
+            MegaCrit.Sts2.Core.Multiplayer.NetHostGameService realSvc = MakeUninitializedHostService();
+            Check(!LocalDuoHost.IsLocalLoopbackNetService(realSvc),
+                "T4.3 Real non-loopback NetHostGameService is NOT misclassified as LocalDuo loopback");
+
+            LocalDuoHost.DeactivateForRealMultiplayerOrMenu("t4-real-mp-entry");
+            Check(!LocalDuoHost.IsLocalDuoHostActive && !loopHost.IsConnected && fActiveHost.GetValue(null) == null && fActiveService.GetValue(null) == null,
+                "T4.4 DeactivateForRealMultiplayerOrMenu clears _activeHost, _activeService, stops loopback host, and resets IsLocalDuoHostActive=false");
+
+            bool secondCallOk = true;
+            try { LocalDuoHost.DeactivateForRealMultiplayerOrMenu("t4-idempotent"); }
+            catch { secondCallOk = false; }
+            Check(secondCallOk && !LocalDuoHost.IsLocalDuoHostActive,
+                "T4.5 DeactivateForRealMultiplayerOrMenu is idempotent on repeated calls");
+
+            // Simulate residue cleared by MainMenuOrGameReadyPostfix
+            FieldInfo fTicker = typeof(LocalDuoHost).GetField("_tickerAttached", BindingFlags.Static | BindingFlags.NonPublic);
+            bool prevTicker = (bool)fTicker.GetValue(null);
+            fTicker.SetValue(null, true);
+            MegaCrit.Sts2.Core.Multiplayer.NetHostGameService loopSvc2 = MakeUninitializedHostService();
+            LocalLoopbackTestNetHost loopHost2 = MakeUninitializedLoopbackHost(loopSvc2, true);
+            fNetHost.SetValue(loopSvc2, loopHost2);
+            fActiveHost.SetValue(null, loopHost2);
+            fActiveService.SetValue(null, loopSvc2);
+            LocalDuoHost.MainMenuOrGameReadyPostfix();
+            fTicker.SetValue(null, prevTicker);
+            Check(!LocalDuoHost.IsLocalDuoHostActive && !loopHost2.IsConnected && fActiveHost.GetValue(null) == null,
+                "T4.6 MainMenuOrGameReadyPostfix clears lingering LocalDuoHost state when no run is in progress");
+
+            // Simulate residue cleared by RunCleanUpPostfix
+            MegaCrit.Sts2.Core.Multiplayer.NetHostGameService loopSvc3 = MakeUninitializedHostService();
+            LocalLoopbackTestNetHost loopHost3 = MakeUninitializedLoopbackHost(loopSvc3, true);
+            fNetHost.SetValue(loopSvc3, loopHost3);
+            fActiveHost.SetValue(null, loopHost3);
+            fActiveService.SetValue(null, loopSvc3);
+            LocalDuoHost.RunCleanUpPostfix();
+            Check(!LocalDuoHost.IsLocalDuoHostActive && !loopHost3.IsConnected && fActiveHost.GetValue(null) == null,
+                "T4.7 RunCleanUpPostfix clears lingering LocalDuoHost state");
+
+            LocalDuoHost.DeactivateForRealMultiplayerOrMenu("t4-postclean");
             BotCustomNameStore.ResetAllForTests();
             Console.WriteLine(string.Format("SUMMARY: pass={0} fail={1}", _p, _f));
             return _f == 0 ? 0 : 1;
@@ -215,6 +273,34 @@ public static class TestV161BotCustomNamesRunner
             Console.WriteLine("FATAL: " + ex);
             return 2;
         }
+    }
+
+    private static MegaCrit.Sts2.Core.Multiplayer.NetHostGameService MakeUninitializedHostService()
+    {
+        return (MegaCrit.Sts2.Core.Multiplayer.NetHostGameService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
+            typeof(MegaCrit.Sts2.Core.Multiplayer.NetHostGameService));
+    }
+
+    private static LocalLoopbackTestNetHost MakeUninitializedLoopbackHost(MegaCrit.Sts2.Core.Multiplayer.NetHostGameService svc, bool connected)
+    {
+        LocalLoopbackTestNetHost host = (LocalLoopbackTestNetHost)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
+            typeof(LocalLoopbackTestNetHost));
+        BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        Type t = typeof(LocalLoopbackTestNetHost);
+        t.GetField("_service", bf).SetValue(host, svc);
+        t.GetField("_isConnected", bf).SetValue(host, connected);
+        t.GetField("_hostNetId", bf).SetValue(host, 1UL);
+        t.GetField("_peerIds", bf).SetValue(host, new System.Collections.Generic.List<ulong>());
+        t.GetField("_botNetIds", bf).SetValue(host, new System.Collections.Generic.List<ulong> { 2UL });
+        t.GetField("_queueLock", bf).SetValue(host, new object());
+        t.GetField("_pendingCombatSyncRetries", bf).SetValue(host, Activator.CreateInstance(t.GetField("_pendingCombatSyncRetries", bf).FieldType));
+        t.GetField("_repliedReadyEnemyTurnKeys", bf).SetValue(host, new System.Collections.Generic.HashSet<string>());
+        t.GetField("_repliedActVoteKeys", bf).SetValue(host, new System.Collections.Generic.HashSet<string>());
+        t.GetField("_filteredUnknownFirstBytes", bf).SetValue(host, new System.Collections.Generic.HashSet<byte>());
+        // Initialize outbound queue field regardless of element type
+        FieldInfo fOut = t.GetField("_outboundBotToHost", bf);
+        if (fOut != null) fOut.SetValue(host, Activator.CreateInstance(fOut.FieldType));
+        return host;
     }
 }
 """
@@ -253,6 +339,32 @@ def main() -> int:
         check("?." not in txt and "?[" not in txt and "??=" not in txt
               and "$(" not in txt and "out var " not in txt and "out _" not in txt,
               f"Strict C# 5 clean in {p.name}")
+
+    # 2b. PR3 LocalDuoStateReset static contract checks
+    local_cs = (REPO / "src" / "LocalDuoHost.cs").read_text(encoding="utf-8")
+    hybrid_cs = (REPO / "src" / "HybridMultiplayerHostBridge.cs").read_text(encoding="utf-8")
+    check("public static void DeactivateForRealMultiplayerOrMenu(string reason)" in local_cs,
+          "LocalDuoHost.cs defines public DeactivateForRealMultiplayerOrMenu(string reason)")
+    idx_cs_start = hybrid_cs.find("public static void OnCharacterSelectInitMultiplayerAsHostPostfix(")
+    idx_cs_end = hybrid_cs.find("private static void RefreshHybridLobbyUiDeferred()")
+    cs_body = hybrid_cs[idx_cs_start:idx_cs_end] if idx_cs_start >= 0 and idx_cs_end > idx_cs_start else ""
+    check(
+        "NetHostGameService hostSvc = gameService as NetHostGameService;" in cs_body
+        and "LocalDuoHost.IsLocalLoopbackNetService(hostSvc)" in cs_body
+        and 'LocalDuoHost.DeactivateForRealMultiplayerOrMenu("OnCharacterSelectInitMultiplayerAsHostPostfix")' in cs_body
+        and cs_body.find("IsLocalLoopbackNetService(hostSvc)") < cs_body.find("DeactivateForRealMultiplayerOrMenu("),
+        "OnCharacterSelectInitMultiplayerAsHostPostfix checks NetHostGameService + !IsLocalLoopbackNetService before self-healing")
+    idx_ld_start = hybrid_cs.find("public static void TryReconnectVirtualBotsInLoadLobby(")
+    idx_ld_end = hybrid_cs.find("public sealed class", idx_ld_start) if idx_ld_start >= 0 else -1
+    ld_body = hybrid_cs[idx_ld_start:idx_ld_end] if idx_ld_start >= 0 and idx_ld_end > idx_ld_start else hybrid_cs[idx_ld_start:]
+    check(
+        "LocalDuoHost.IsLocalLoopbackNetService(hostSvc)" in ld_body
+        and 'LocalDuoHost.DeactivateForRealMultiplayerOrMenu("TryReconnectVirtualBotsInLoadLobby")' in ld_body
+        and ld_body.find("IsLocalLoopbackNetService(hostSvc)") < ld_body.find("DeactivateForRealMultiplayerOrMenu("),
+        "TryReconnectVirtualBotsInLoadLobby checks NetHostGameService + !IsLocalLoopbackNetService before self-healing")
+    check('LocalDuoHost.DeactivateForRealMultiplayerOrMenu("StartRunLobby.CleanUp(disconnectSession=true)")' in hybrid_cs
+          and 'LocalDuoHost.DeactivateForRealMultiplayerOrMenu("LoadRunLobby.CleanUp(disconnectSession=true)")' in hybrid_cs,
+          "StartRunLobby and LoadRunLobby cleanup hooks deactivate LocalDuoHost on disconnect")
 
     # 3. Compile & run C# offline suite
     bin_dir = REPO / "scratch" / "bin"
