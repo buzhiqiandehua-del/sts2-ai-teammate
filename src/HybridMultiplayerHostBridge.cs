@@ -1694,11 +1694,18 @@ namespace AiTeammate
 
         public static void StartRunLobbyCleanUpPostfix(StartRunLobby __instance, bool disconnectSession)
         {
-            if (disconnectSession && HybridRoomRoster.HasHybridRealMultiplayerBots())
+            if (disconnectSession)
             {
-                ResetBarrierState();
-                HybridVirtualPeerPump.Clear();
-                HybridRoomRoster.Clear("StartRunLobby.CleanUp(disconnectSession=true)");
+                if (LocalDuoHost.IsActiveLocalDuoLobby(__instance))
+                {
+                    LocalDuoHost.DeactivateForRealMultiplayerOrMenu("StartRunLobby.CleanUp(disconnectSession=true)");
+                }
+                if (HybridRoomRoster.HasHybridRealMultiplayerBots())
+                {
+                    ResetBarrierState();
+                    HybridVirtualPeerPump.Clear();
+                    HybridRoomRoster.Clear("StartRunLobby.CleanUp(disconnectSession=true)");
+                }
             }
         }
 
@@ -3339,17 +3346,21 @@ namespace AiTeammate
                     LogHybridLobbySkipThrottled("NetGameType=" + gameService.Type.ToString());
                     return;
                 }
-                if (LocalDuoHost.IsLocalDuoHostActive)
-                {
-                    LogHybridLobbySkipThrottled("IsLocalDuoHostActive=true");
-                    return;
-                }
-
                 NetHostGameService hostSvc = gameService as NetHostGameService;
                 if (hostSvc == null)
                 {
                     LogHybridLobbySkipThrottled("gameService-not-NetHostGameService:" + gameService.GetType().Name);
                     return;
+                }
+                if (LocalDuoHost.IsLocalLoopbackNetService(hostSvc))
+                {
+                    LogHybridLobbySkipThrottled("local-loopback-net-service");
+                    return;
+                }
+                if (LocalDuoHost.IsLocalDuoHostActive)
+                {
+                    BattleTraceRecorder.SafePrint("[AiTeammate][Hybrid] Stale LocalDuoHost state detected on real NetHostGameService lobby entry -> self-healing deactivation.");
+                    LocalDuoHost.DeactivateForRealMultiplayerOrMenu("OnCharacterSelectInitMultiplayerAsHostPostfix");
                 }
 
                 LocalDuoHost.EnsureTickerAttached();
@@ -3589,6 +3600,10 @@ namespace AiTeammate
             {
                 if (disconnectSession)
                 {
+                    if (LocalDuoHost.HasLingeringHostWithoutRun())
+                    {
+                        LocalDuoHost.DeactivateForRealMultiplayerOrMenu("LoadRunLobby.CleanUp(disconnectSession=true)");
+                    }
                     if (HybridRoomRoster.HasHybridRealMultiplayerBots())
                     {
                         ResetForCleanRunOrMenu("LoadRunLobby.CleanUp(disconnectSession=true)");
@@ -3622,13 +3637,18 @@ namespace AiTeammate
             try
             {
                 if (screen == null || gameService == null || gameService.Type != NetGameType.Host) return;
-                if (LocalDuoHost.IsLocalDuoHostActive) return;
-
-                List<SerializablePlayer> botSaves = HybridRoomRoster.ExtractVirtualBotPlayersFromSave(run);
-                if (botSaves.Count == 0) return;
 
                 NetHostGameService hostSvc = gameService as NetHostGameService;
                 if (hostSvc == null || !hostSvc.IsConnected) return;
+                if (LocalDuoHost.IsLocalLoopbackNetService(hostSvc)) return;
+                if (LocalDuoHost.IsLocalDuoHostActive)
+                {
+                    HybridRoomRoster.LogBridgeInfo("[AiTeammate][Hybrid] Stale LocalDuoHost state detected on real NetHostGameService LoadRunLobby entry -> self-healing deactivation.");
+                    LocalDuoHost.DeactivateForRealMultiplayerOrMenu("TryReconnectVirtualBotsInLoadLobby");
+                }
+
+                List<SerializablePlayer> botSaves = HybridRoomRoster.ExtractVirtualBotPlayersFromSave(run);
+                if (botSaves.Count == 0) return;
 
                 ResetBarrierState();
                 HybridVirtualPeerPump.Clear();

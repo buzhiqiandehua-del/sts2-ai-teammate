@@ -1199,6 +1199,7 @@ namespace AiTeammate
         public const ulong DefaultHostNetId = 1UL;
         public const ulong DefaultBotNetId = 2UL;
 
+        private static readonly object _stateResetLock = new object();
         private static LocalLoopbackTestNetHost _activeHost;
         private static NetHostGameService _activeService;
         private static StartRunLobby _activeLobby;
@@ -13519,7 +13520,16 @@ namespace AiTeammate
         }
 
         public static void MainMenuOrGameReadyPostfix()
-        {            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
+        {
+            // Directive v1.6.1-PR3-LocalDuoStateReset:
+            // Clean up any lingering LocalDuo loopback host state when returning to the main menu
+            // (zero intrusion when _activeHost is null, i.e. 1P / pure multiplayer / observer mode).
+            if (_activeHost != null && (RunManager.Instance == null || !RunManager.Instance.IsInProgress))
+            {
+                DeactivateForRealMultiplayerOrMenu("MainMenuOrGameReady");
+            }
+
+            if (ObserverMode.IsObserverOnlyActive()) return;  // #5.184 P0 zero-intrusion
 
             if (_tickerAttached) return;
             try
@@ -13553,14 +13563,107 @@ namespace AiTeammate
             }
         }
 
-        internal static void NotifyHostStopped(LocalLoopbackTestNetHost host)
+        internal static bool IsActiveLocalDuoLobby(StartRunLobby lobby)
         {
-            if (object.ReferenceEquals(_activeHost, host))
+            if (lobby == null) return false;
+            lock (_stateResetLock)
             {
+                return _activeLobby != null && object.ReferenceEquals(_activeLobby, lobby);
+            }
+        }
+
+        internal static bool HasLingeringHostWithoutRun()
+        {
+            lock (_stateResetLock)
+            {
+                if (_activeHost == null) return false;
+            }
+            return RunManager.Instance == null || !RunManager.Instance.IsInProgress;
+        }
+
+        /// <summary>
+        /// Directive v1.6.1-PR3-LocalDuoStateReset:
+        /// Idempotent, thread-safe cleanup of LocalDuo loopback host state when leaving a LocalDuo
+        /// lobby/run back to the main menu or entering a real Steam/ENet NetHostGameService.
+        /// Never touches an active LocalDuo run unless the caller confirms exit or real-MP entry.
+        /// </summary>
+        public static void DeactivateForRealMultiplayerOrMenu(string reason)
+        {
+            LocalLoopbackTestNetHost hostToStop = null;
+            bool hadState = false;
+            lock (_stateResetLock)
+            {
+                if (_activeHost != null)
+                {
+                    hostToStop = _activeHost;
+                    hadState = true;
+                }
+                if (_activeService != null || _activeLobby != null || _currentSenderId != DefaultHostNetId)
+                {
+                    hadState = true;
+                }
                 _activeHost = null;
                 _activeService = null;
                 _activeLobby = null;
                 _currentSenderId = DefaultHostNetId;
+                _resolvedChoiceIds.Clear();
+                _resolvedChoiceKeys.Clear();
+                _handledRewardsSetIds.Clear();
+                _cachedEnemyTurnAction = null;
+                _cachedEnemyTurnRound = -1;
+            }
+
+            if (!hadState)
+            {
+                return;
+            }
+
+            if (hostToStop != null)
+            {
+                try
+                {
+                    hostToStop.StopHost(NetError.Quit, true);
+                }
+                catch (Exception ex)
+                {
+                    BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] DeactivateForRealMultiplayerOrMenu StopHost error (" + (reason ?? "unknown") + "): " + ex.Message);
+                }
+            }
+
+            try
+            {
+                ClearP2PendingChoices("DeactivateForRealMultiplayerOrMenu:" + (reason ?? "unknown"));
+            }
+            catch (Exception exClear)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] DeactivateForRealMultiplayerOrMenu ClearP2PendingChoices error: " + exClear.Message);
+            }
+
+            try
+            {
+                LocalSquadManager5_209.ResetCombatTurnPipeline();
+            }
+            catch (Exception exSquad)
+            {
+                BattleTraceRecorder.SafePrintErr("[AiTeammate][LocalDuo] DeactivateForRealMultiplayerOrMenu ResetCombatTurnPipeline error: " + exSquad.Message);
+            }
+
+            ObserverMode.InvalidateCache();
+
+            BattleTraceRecorder.SafePrint("[AiTeammate][LocalDuo] Deactivated LocalDuo host state reason=" + (reason ?? "unknown") + " stoppedHost=" + (hostToStop != null));
+        }
+
+        internal static void NotifyHostStopped(LocalLoopbackTestNetHost host)
+        {
+            lock (_stateResetLock)
+            {
+                if (object.ReferenceEquals(_activeHost, host))
+                {
+                    _activeHost = null;
+                    _activeService = null;
+                    _activeLobby = null;
+                    _currentSenderId = DefaultHostNetId;
+                }
             }
         }
 
@@ -16229,6 +16332,10 @@ namespace AiTeammate
         public static void RunCleanUpPostfix()
         {
             ObserverMode.InvalidateCache();
+            if (_activeHost != null && (RunManager.Instance == null || RunManager.Instance.NetService == null || object.ReferenceEquals(RunManager.Instance.NetService, _activeService)))
+            {
+                DeactivateForRealMultiplayerOrMenu("RunManager.CleanUp");
+            }
             ClearP2PendingChoices("RunManager.CleanUp");
             bool wasHybrid = HybridRoomRoster.HasHybridRealMultiplayerBots();
             HybridMultiplayerHostBridge.ResetForCleanRunOrMenu("RunManager.CleanUp");
