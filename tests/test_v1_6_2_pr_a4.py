@@ -13,10 +13,12 @@ Covers all 4 PR-A4 tasks + engineering redlines:
      penalizes TargetArtifactAmount == 1, and leaves 1P untouched.
    - P2DecisionEngine.SimulatePotionDebuffAgainstArtifactPure consumes Artifact without
      falsely landing debuffs when Artifact >= 1.
-3. DECIMILLIPEDE 4P potion relaxation & cooperative focus-fire:
-   - IsDecimillipedeHighPressure4PPure + PotionRoomPolicy5_190 allow ENERGY/ATTACK/SKILL/SWIFT
-     potions under 4P high-pressure Decimillipede (while FAIRY/FOUL and 1P stay gated).
-   - ComputeDecimillipedePotionBoostPure boosts tempo potions in 4P high-pressure (0 in 1P).
+3. DECIMILLIPEDE PR-A4.1 negative guardrail (potion unlock reverted) & cooperative focus-fire:
+   - PotionRoomPolicy5_190 enforces IsBossApproach hold lock for 4P non-lethal ENERGY/ATTACK/SKILL/SWIFT
+     potions (no Decimillipede relaxation), and FAIRY_IN_A_BOTTLE remains denied.
+   - Source guardrails verify removal of IsDecimillipedeHighPressure4P*,
+     IsDecimillipedeTempoPotionToken, ComputeDecimillipedePotionBoostPure, the 0.25x opportunity-cost
+     discount, and the non-Boss terminal potion tempo bonus.
    - Act2BossTactics5_200.EvaluateDecimillipedeCoopFocusPure coordinates 4P focus-fire and
      overkill redirect via blackboard planned damage (0 in 1P/ObserverMode).
 4. Non-model log & polling noise reduction:
@@ -211,16 +213,8 @@ public static class RunnerBody
         Check(remArt == 0 && landed == 1, "T2: Sim Artifact=0, 1 debuff -> rem=0, landed=1");
 
         // ====================================================================
-        // Task 3: DECIMILLIPEDE 4P potion relaxation & cooperative focus-fire
+        // Task 3 (PR-A4.1): DECIMILLIPEDE potion unlock reverted (negative guardrail) & coop focus-fire
         // ====================================================================
-        bool hp4P = PotionRoomPolicy5_190.IsDecimillipedeHighPressure4PPure(
-            4, false, true, 2, false, 0.68, false, 35.0, 16, 60);
-        bool hp1P = PotionRoomPolicy5_190.IsDecimillipedeHighPressure4PPure(
-            1, false, true, 2, true, 0.40, true, 50.0, 30, 60);
-        bool hpObs = PotionRoomPolicy5_190.IsDecimillipedeHighPressure4PPure(
-            4, true, true, 2, true, 0.40, true, 50.0, 30, 60);
-        Check(hp4P && !hp1P && !hpObs, "T3: IsDecimillipedeHighPressure4PPure active only in 4P non-observer");
-
         string[] decPotions = new string[] { "ENERGY_POTION", "ATTACK_POTION", "SKILL_POTION", "SWIFT_POTION" };
         for (int i = 0; i < decPotions.Length; i++)
         {
@@ -228,38 +222,32 @@ public static class RunnerBody
             g4.Room = PotionRoomKind5_190.Normal;
             g4.IsBossApproach = true;
             g4.PartySize = 4;
-            g4.IsDecimillipedeHighPressure4P = true;
+            g4.TeamHpRatio = 0.68;
+            g4.TeamUnblocked = 35.0;
             g4.PotionToken = decPotions[i];
             g4.ActorHp = 50;
             g4.TotalIncoming = 18.0;
-            Check(PotionRoomPolicy5_190.Allows(g4),
-                "T3: 4P high-pressure Decimillipede allows " + decPotions[i]);
+            Check(!PotionRoomPolicy5_190.Allows(g4),
+                "T3-revert: 4P BossApproach strictly denies " + decPotions[i] + " (no Decimillipede unlock)");
 
             var g1 = new PotionGateInput5_190();
             g1.Room = PotionRoomKind5_190.Normal;
             g1.IsBossApproach = true;
             g1.PartySize = 1;
-            g1.IsDecimillipedeHighPressure4P = true;
             g1.PotionToken = decPotions[i];
             g1.ActorHp = 50;
             g1.TotalIncoming = 18.0;
             Check(!PotionRoomPolicy5_190.Allows(g1),
-                "T3: 1P still denies " + decPotions[i] + " under Normal/BossApproach");
+                "T3-revert: 1P still denies " + decPotions[i] + " under Normal/BossApproach");
         }
 
-        // FAIRY_IN_A_BOTTLE remains Denied even in high-pressure Decimillipede
+        // FAIRY_IN_A_BOTTLE remains Denied even in Elite
         var gFairy = new PotionGateInput5_190();
         gFairy.Room = PotionRoomKind5_190.Elite;
         gFairy.PartySize = 4;
-        gFairy.IsDecimillipedeHighPressure4P = true;
         gFairy.PotionToken = "FAIRY_IN_A_BOTTLE";
         gFairy.PotionIsRevive = true;
-        Check(!PotionRoomPolicy5_190.Allows(gFairy), "T3: FAIRY_IN_A_BOTTLE still Denied in Decimillipede");
-
-        double decBoost4P = PotionRoomPolicy5_190.ComputeDecimillipedePotionBoostPure(4, false, true, "ENERGY_POTION", 15);
-        double decBoost1P = PotionRoomPolicy5_190.ComputeDecimillipedePotionBoostPure(1, false, true, "ENERGY_POTION", 15);
-        Check(decBoost4P >= 32.0 && decBoost1P == 0.0,
-            "T3: ComputeDecimillipedePotionBoostPure 4P=" + decBoost4P + ", 1P=" + decBoost1P);
+        Check(!PotionRoomPolicy5_190.Allows(gFairy), "T3: FAIRY_IN_A_BOTTLE still Denied in Elite");
 
         // 3B. Decimillipede 4P cooperative focus-fire via blackboard
         double focusPile = Act2BossTactics5_200.EvaluateDecimillipedeCoopFocusPure(
@@ -404,6 +392,30 @@ def run_source_and_binary_guardrails() -> None:
     check(
         "act = rs.CurrentActIndex;" in btr_src and 'GetProperty("Act")' not in btr_src,
         "BattleTraceRecorder turn_end_state reads rs.CurrentActIndex directly (zero reflection)",
+    )
+
+    # 6. PR-A4.1 negative guardrails: DECIMILLIPEDE potion unlock completely removed
+    prp_src = (REPO / "src" / "PotionRoomPolicy5_190.cs").read_text(encoding="utf-8")
+    p2_src = (REPO / "src" / "P2DecisionEngine.cs").read_text(encoding="utf-8")
+    removed_symbols = [
+        "IsDecimillipedeHighPressure4P",
+        "IsDecimillipedeHighPressure4PPure",
+        "IsDecimillipedeTempoPotionToken",
+        "ComputeDecimillipedePotionBoostPure",
+        "decHighPressure4P",
+    ]
+    for sym in removed_symbols:
+        check(
+            sym not in prp_src and sym not in btr_src and sym not in p2_src,
+            f"PR-A4.1: removed {sym} from PotionRoomPolicy/BattleTraceRecorder/P2DecisionEngine",
+        )
+    check(
+        "potOppCost *= 0.25" not in p2_src,
+        "PR-A4.1: P2DecisionEngine no longer applies 0.25x potion opportunity cost discount",
+    )
+    check(
+        "Math.Min(18.0, node.Sim.SimPotionsUsedCount * 10.0)" not in p2_src,
+        "PR-A4.1: P2DecisionEngine no longer applies non-Boss Decimillipede terminal potion bonus",
     )
 
 

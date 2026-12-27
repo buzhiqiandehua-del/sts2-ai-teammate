@@ -932,14 +932,8 @@ namespace AiTeammate
             int emptySlots = LearnedValueStore.CountEmptyPotionSlots(actor);
 
             next.SimPotionsUsedCount++;
-            double potOppCost = PotionClassifier.GetPotionOpportunityCost(
+            next.SimPotionOpportunityCost += PotionClassifier.GetPotionOpportunityCost(
                 pot, potBoss, potElite, hpRatio, emptySlots, false);
-            if (!ObserverMode.IsObserverOnlyActive() && cs != null && cs.Players != null && cs.Players.Count >= 2
-                && LearnedValueStore.IsDecimillipedeHighPressure4P(cs, actor, next))
-            {
-                potOppCost *= 0.25;
-            }
-            next.SimPotionOpportunityCost += potOppCost;
 
             // ---------------- offense ----------------
             if (info.Damage > 0)
@@ -5635,11 +5629,6 @@ namespace AiTeammate
                             netHpLoss,
                             effectiveHp,
                             lethalIncomingPenalty);
-                    }
-                    else if (lethalIncomingPenalty <= 0.0 && (effectiveHp <= 0 || netHpLoss < effectiveHp)
-                        && LearnedValueStore.IsDecimillipedeHighPressure4P(cs, actor, node.Sim))
-                    {
-                        potionTempoTerm += Math.Min(18.0, node.Sim.SimPotionsUsedCount * 10.0);
                     }
                 }
             }

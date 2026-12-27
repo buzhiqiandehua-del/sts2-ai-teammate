@@ -68,7 +68,6 @@ namespace AiTeammate
         public double TeamHpRatio = 1.0;     // v1.6.0 PR-A1: sum(living hp) / sum(living maxHp)
         public double TeamUnblocked;         // v1.6.0 PR-A1: sum of unblocked incoming across living teammates
         public bool PotionIsEliteCombatValue;// v1.6.0 PR-A1: true for core scaling/buff/debuff/tempo combat potions
-        public bool IsDecimillipedeHighPressure4P; // v1.6.2 PR-A4: relax 4P potion hold in high-pressure Decimillipede
     }
 
     public static class PotionRoomPolicy5_190
@@ -166,19 +165,6 @@ namespace AiTeammate
 
             // 1. 防暴毙: without the potion this turn kills the actor.
             if (IsLethalNow(g)) return PotionNormalReason5_190.LethalPrevention;
-
-            // v1.6.2 PR-A4: 4P high-pressure Decimillipede relaxes potion hold even if room is Normal/BossApproach.
-            if (g.PartySize >= 2 && g.IsDecimillipedeHighPressure4P)
-            {
-                if (IsDecimillipedeTempoPotionToken(g.PotionToken)
-                    || IsEliteCombatValueAllowedForMp(g)
-                    || g.PotionBlock > 0
-                    || g.PotionDamage > 0
-                    || g.PotionIsIntangible)
-                {
-                    return PotionNormalReason5_190.BeltFullValue;
-                }
-            }
 
             // #5.239 Task 3.2: Boss-approach potion protection lock on last 3 normal floors before Boss.
             if (g.IsBossApproach)
@@ -278,11 +264,6 @@ namespace AiTeammate
                 if (unblockedElite >= MassiveHpSwingThreshold && (g.PotionDamage > 0 || g.PotionKillsAllRemaining))
                     return PotionNormalReason5_190.MassiveHpSwing;
                 if (g.PotionAllowsEliteSetup) return PotionNormalReason5_190.BeltFullValue;
-                if (g.PartySize >= 2 && g.IsDecimillipedeHighPressure4P
-                    && (IsDecimillipedeTempoPotionToken(g.PotionToken) || g.PotionBlock > 0 || g.PotionDamage > 0 || g.PotionIsIntangible))
-                {
-                    return PotionNormalReason5_190.BeltFullValue;
-                }
                 if (g.PartySize >= 2 && IsEliteCombatValueAllowedForMp(g)) return PotionNormalReason5_190.BeltFullValue;
                 return PotionNormalReason5_190.Denied;
             }
@@ -388,62 +369,6 @@ namespace AiTeammate
                 return Math.Min(16.0, potionsUsedCount * (urgent ? 9.0 : 5.0));
             }
             return 0.0;
-        }
-
-        public static bool IsDecimillipedeTempoPotionToken(string potionToken)
-        {
-            if (string.IsNullOrEmpty(potionToken)) return false;
-            string tok = potionToken.Trim().ToUpperInvariant();
-            return tok == "ENERGY_POTION" || tok == "ATTACK_POTION" || tok == "SKILL_POTION" || tok == "SWIFT_POTION"
-                || tok.IndexOf("ENERGY", StringComparison.Ordinal) >= 0
-                || tok.IndexOf("ATTACK_POTION", StringComparison.Ordinal) >= 0
-                || tok.IndexOf("SKILL_POTION", StringComparison.Ordinal) >= 0
-                || tok.IndexOf("SWIFT", StringComparison.Ordinal) >= 0;
-        }
-
-        public static bool IsDecimillipedeHighPressure4PPure(
-            int partySize,
-            bool isObserverOnly,
-            bool hasDecimillipede,
-            int attackingSegments,
-            bool anySegmentRevivingOrRevived,
-            double teamHpRatio,
-            bool anyAllyLethal,
-            double teamUnblocked,
-            int actorUnblocked,
-            int actorHp)
-        {
-            if (isObserverOnly || partySize < 2 || !hasDecimillipede) return false;
-            if (anyAllyLethal) return true;
-            if (anySegmentRevivingOrRevived) return true;
-            if (teamHpRatio < 0.72) return true;
-            if (actorHp > 0 && actorUnblocked >= actorHp * 0.40) return true;
-            if (attackingSegments >= 2 && (teamUnblocked >= 25.0 || (actorHp > 0 && actorUnblocked >= actorHp * 0.25)))
-            {
-                return true;
-            }
-            return false;
-        }
-
-        public static double ComputeDecimillipedePotionBoostPure(
-            int partySize,
-            bool isObserverOnly,
-            bool isDecimillipedeHighPressure,
-            string potionToken,
-            int unblockedDamage)
-        {
-            if (isObserverOnly || partySize < 2 || !isDecimillipedeHighPressure) return 0.0;
-            string tok = (potionToken ?? "").Trim().ToUpperInvariant();
-            if (tok == "FAIRY_IN_A_BOTTLE" || tok.IndexOf("FAIRY", StringComparison.Ordinal) >= 0
-                || tok.IndexOf("FOUL_POTION", StringComparison.Ordinal) >= 0)
-            {
-                return 0.0;
-            }
-            if (IsDecimillipedeTempoPotionToken(tok))
-            {
-                return 32.0 + (unblockedDamage > 0 ? 8.0 : 0.0);
-            }
-            return 18.0 + (unblockedDamage > 0 ? 6.0 : 0.0);
         }
 
         public static string ReasonName(PotionNormalReason5_190 r)

@@ -3579,65 +3579,6 @@ namespace AiTeammate
             return c;
         }
 
-        public static bool IsDecimillipedeHighPressure4P(CombatState cs, Player actor, SimCombatOverlay sim)
-        {
-            if (ObserverMode.IsObserverOnlyActive() || cs == null || cs.Players == null || cs.Players.Count < 2 || cs.Enemies == null)
-            {
-                return false;
-            }
-            bool anyAllyLethal;
-            double teamHpRatio;
-            double teamUnblocked;
-            ComputeTeamVitalityForPotion(cs, actor, sim, out anyAllyLethal, out teamHpRatio, out teamUnblocked);
-            int actorUnblocked = EstimateUnblockedIncoming(cs, actor);
-            return IsDecimillipedeHighPressure4P(cs, actor, sim, teamHpRatio, anyAllyLethal, teamUnblocked, actorUnblocked);
-        }
-
-        public static bool IsDecimillipedeHighPressure4P(
-            CombatState cs,
-            Player actor,
-            SimCombatOverlay sim,
-            double teamHpRatio,
-            bool anyAllyLethal,
-            double teamUnblocked,
-            int actorUnblocked)
-        {
-            if (ObserverMode.IsObserverOnlyActive() || cs == null || cs.Players == null || cs.Players.Count < 2 || cs.Enemies == null)
-            {
-                return false;
-            }
-            bool hasDec = false;
-            int attackingSegs = 0;
-            bool anyRevivingOrDead = false;
-            for (int i = 0; i < cs.Enemies.Count; i++)
-            {
-                Creature e = cs.Enemies[i];
-                if (e == null) continue;
-                if (!Act2BossTactics5_200.IsDecimillipedeSegment(e)) continue;
-                hasDec = true;
-                if (Act2BossTactics5_200.IsDecimillipedeReviving(e) || !e.IsAlive || e.CurrentHp <= 0)
-                {
-                    anyRevivingOrDead = true;
-                    continue;
-                }
-                if (sim != null && sim.SimEnemyStunned.Contains(e)) continue;
-                if (IsEnemyAttacking(e)) attackingSegs++;
-            }
-            if (!hasDec) return false;
-            int actorHp = (actor != null && actor.Creature != null) ? actor.Creature.CurrentHp : 50;
-            return PotionRoomPolicy5_190.IsDecimillipedeHighPressure4PPure(
-                cs.Players.Count,
-                false,
-                hasDec,
-                attackingSegs,
-                anyRevivingOrDead,
-                teamHpRatio,
-                anyAllyLethal,
-                teamUnblocked,
-                actorUnblocked,
-                actorHp);
-        }
-
         public static double ScoreCombatPotionUse(CombatState cs, Player actor, PotionModel potion, int slot, Creature target)
         {
             return ScoreCombatPotionUse(cs, actor, potion, slot, target, null);
@@ -3784,8 +3725,6 @@ namespace AiTeammate
             bool isTeamMitigationPotion = pid == "WEAK_POTION" || pid == "SHACKLING_POTION"
                 || pid == "BEETLE_JUICE" || pid == "POTION_OF_BINDING";
             PotionRoomKind5_190 potionRoomKind = PotionRoomPolicy5_190.Resolve(isBossRoom, isEliteRoom);
-            bool decHighPressure4P = mpCoopPot && IsDecimillipedeHighPressure4P(
-                cs, actor, sim, teamHpRatio, anyAllyLethal, teamUnblocked, unblockedDamage);
             int actIdxPotForBoss = 0;
             {
                 PotionSemanticInfo gateInfo = null;
@@ -3794,7 +3733,6 @@ namespace AiTeammate
                 gate.Room = potionRoomKind;
                 gate.PotionToken = pid;
                 gate.AllowFruitJuiceInCombat = mpCoopPot;
-                gate.IsDecimillipedeHighPressure4P = decHighPressure4P;
                 gate.ActorHp = actorHp;
                 gate.ActorMaxHp = actorMaxHp;
                 gate.ActorBlock = actorBlock;
@@ -4202,15 +4140,6 @@ namespace AiTeammate
                     pid,
                     teamAvgHpRatio,
                     bossHpRatio,
-                    unblockedDamage);
-            }
-            else if (decHighPressure4P)
-            {
-                score += PotionRoomPolicy5_190.ComputeDecimillipedePotionBoostPure(
-                    cs.Players.Count,
-                    false,
-                    true,
-                    pid,
                     unblockedDamage);
             }
 
