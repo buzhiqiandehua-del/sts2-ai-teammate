@@ -710,7 +710,8 @@ namespace AiTeammate
             {
                 if (KnownKinds[i] == lower) return lower;
             }
-            // Type names are "<Kind>RestSiteOption"; match the prefix, never a Contains() on "rest".
+            // Type names are "<Kind>RestSiteOption"; match exact prefix before "restsiteoption" only,
+            // never broad StartsWith (which misclassifies e.g. SmithForgeRestSiteOption as vanilla "smith").
             if (lower.EndsWith("restsiteoption", StringComparison.Ordinal))
             {
                 string core = lower.Substring(0, lower.Length - "restsiteoption".Length);
@@ -718,10 +719,6 @@ namespace AiTeammate
                 {
                     if (KnownKinds[i] == core) return core;
                 }
-            }
-            for (int i = 0; i < KnownKinds.Length; i++)
-            {
-                if (lower.StartsWith(KnownKinds[i], StringComparison.Ordinal)) return KnownKinds[i];
             }
             return "unknown";
         }
@@ -957,7 +954,24 @@ namespace AiTeammate
                     }
                     else if (isCoopParty)
                     {
-                        s = Math.Max(s, 86.0);
+                        // PR-A5: smooth missing-HP co-op transition instead of an unconditional 86.0 floor.
+                        // At hpRatio >= 0.55 high-value Smith (78~95) wins naturally; at hpRatio <= 0.45
+                        // survival Heal remains high priority (and <= 0.40 cleanly outscores Smith).
+                        double coopSmoothFloor;
+                        if (selfHpRatio <= 0.45)
+                        {
+                            coopSmoothFloor = 94.0 + (0.45 - selfHpRatio) * 140.0;
+                        }
+                        else if (selfHpRatio < 0.55)
+                        {
+                            double t = (0.55 - selfHpRatio) / 0.10;
+                            coopSmoothFloor = 76.0 + t * 18.0;
+                        }
+                        else
+                        {
+                            coopSmoothFloor = Math.Max(48.0, 76.0 - (selfHpRatio - 0.55) * 90.0);
+                        }
+                        s = Math.Max(s, coopSmoothFloor);
                     }
                     break;
 

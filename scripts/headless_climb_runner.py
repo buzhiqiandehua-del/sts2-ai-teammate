@@ -1031,6 +1031,21 @@ def _spawn_worker_slot(slot, exe, sts2_root, args, max_runs_budget, curriculum, 
     slot["attempt_mono_start"] = time.monotonic()
     slot["last_activity"] = now
     slot["saw_run"] = False
+    slot["budget"] = max_runs_budget
+    slot["attempt_runs"] = 0
+    slot["batch_complete"] = False
+
+
+def _should_restart_exited_worker(code, attempt_runs, budget, batch_complete, has_snapshot_tasks, has_more_snapshot_tasks):
+    """PR-A5: Do not restart a worker that exited cleanly (code == 0) after finishing
+    its assigned per-worker runs or printing 'Batch complete'. Prevents duplicate seed_base
+    runs and premature truncation of sibling workers still executing."""
+    finished_normally = (code == 0) and (bool(batch_complete) or (budget > 0 and attempt_runs >= budget))
+    if finished_normally:
+        if has_snapshot_tasks:
+            return bool(has_more_snapshot_tasks)
+        return False
+    return True
 
 
 def _close_slot_log(slot):
@@ -1086,6 +1101,9 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
             "attempt_start": 0.0,
             "last_activity": 0.0,
             "saw_run": False,
+            "budget": 0,
+            "attempt_runs": 0,
+            "batch_complete": False,
         })
 
     snapshot_tasks = list(getattr(args, "snapshot_tasks", None) or [])
@@ -1124,12 +1142,15 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                     for line in slot["out_tailer"].poll():
                         if "[Headless]" in line:
                             print("    [{0}] {1}".format(slot["worker_id"], line))
+                            if "Batch complete" in line:
+                                slot["batch_complete"] = True
                             if "run_start idx=" in line and slot["clock"] is not None:
                                 slot["clock"].on_run_start(time.time())
                                 slot["last_activity"] = slot["clock"].run_started_at
 
                 for rec in slot["tailer"].poll():
                     slot["saw_run"] = True
+                    slot["attempt_runs"] = slot.get("attempt_runs", 0) + 1
                     slot["last_activity"] = time.time()
                     if slot["clock"] is not None:
                         slot["clock"].on_run_record(slot["last_activity"])
@@ -1169,12 +1190,59 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                     print("[runner][{0}] process exited code={1} after {2:.1f}s".format(
                         slot["worker_id"], code, now - slot["attempt_start"]))
                     _close_slot_log(slot)
+                    # Final drain of stdout tailer after process exit so we never miss "Batch complete".
+                    if slot["out_tailer"] is not None:
+                        for line in slot["out_tailer"].poll():
+                            if "[Headless]" in line:
+                                print("    [{0}] {1}".format(slot["worker_id"], line))
+                                if "Batch complete" in line:
+                                    slot["batch_complete"] = True
+                    # Final drain of worker summary JSONL in case final run flushed right before exit.
+                    for rec in slot["tailer"].poll():
+                        slot["saw_run"] = True
+                        slot["attempt_runs"] = slot.get("attempt_runs", 0) + 1
+                        slot["last_activity"] = time.time()
+                        if slot["clock"] is not None:
+                            slot["clock"].on_run_record(slot["last_activity"])
+                        consecutive_empty_exits = 0
+                        rec = dict(rec)
+                        rec["worker_id"] = slot["worker_id"]
+                        rec["run_idx"] = len(records) + 1
+                        wall_sec = max(0.0, time.monotonic() - slot.get("attempt_mono_start", time.monotonic()))
+                        jump_delta = abs((time.time() - slot.get("attempt_start", time.time())) - wall_sec)
+                        contam = jump_delta > 30.0
+                        _apply_task_metadata(
+                            rec,
+                            slot.get("current_task"),
+                            wall_sec=wall_sec,
+                            contaminated=contam,
+                            contam_reason=("wall_clock_jump" if contam else None),
+                        )
+                        if snapshot_tasks:
+                            slot["current_task"] = None
+                        records.append(rec)
+                        append_jsonl_record(summary_path, rec)
+                        print("  [{0}] {1}".format(slot["worker_id"], format_run_line(rec)))
+                        s = summarize(records, time.time() - batch_start)
+                        print("    progress: {0}/{1} runs  win={2:.0f}%  floors/min={3:.2f}  stall={4}".format(
+                            len(records), total_target, s["win_rate"], s["floors_per_min"], s["stalls"]))
                     slot["proc"] = None
                     if slot["saw_run"]:
                         consecutive_empty_exits = 0
                     else:
                         consecutive_empty_exits += 1
-                    need_restart = True
+                    has_more_snap = bool(snapshot_tasks) and (slot.get("current_task") is not None or task_cursor < len(snapshot_tasks))
+                    need_restart = _should_restart_exited_worker(
+                        code,
+                        slot.get("attempt_runs", 0),
+                        slot.get("budget", 0),
+                        slot.get("batch_complete", False),
+                        bool(snapshot_tasks),
+                        has_more_snap,
+                    )
+                    if not need_restart:
+                        print("[runner][{0}] worker completed assigned runs ({1}/{2}, batch_complete={3}) -> retired cleanly".format(
+                            slot["worker_id"], slot.get("attempt_runs", 0), slot.get("budget", 0), slot.get("batch_complete", False)))
                 elif slot["clock"] is not None and slot["clock"].idle_exceeded(now):
                     print("[runner][{0}] startup patience exhausted ({1:.0f}s) -> restarting worker".format(
                         slot["worker_id"], slot["clock"].idle_elapsed(now)))

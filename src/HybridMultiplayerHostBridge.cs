@@ -485,6 +485,8 @@ namespace AiTeammate
             public int RunGen;
             public int TotalFloor;
             public double EnqueuedAtSec;
+            public string ExpectedSemantic;
+            public Action OnFlushed;
         }
 
         private static readonly object _queueLock = new object();
@@ -595,6 +597,127 @@ namespace AiTeammate
                 }
             }
             return false;
+        }
+
+        public static bool HasLocationSettledPacketWithTag(ulong botNetId, string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return false;
+            lock (_queueLock)
+            {
+                for (int i = 0; i < _locationSettledQueue.Count; i++)
+                {
+                    PendingLocationSettledMessage item = _locationSettledQueue[i];
+                    if (item != null && item.BotNetId == botNetId && item.Tag == tag) return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool HasQueuedPlayerChoicePacket(ulong botNetId)
+        {
+            lock (_queueLock)
+            {
+                foreach (QueuedBotPacket p in _highPriorityQueue)
+                {
+                    if (p != null && p.BotNetId == botNetId && (p.IsPlayerChoice || p.Tag == "HybridCardSelectChoice")) return true;
+                }
+                foreach (QueuedBotPacket p in _outboundQueue)
+                {
+                    if (p != null && p.BotNetId == botNetId && (p.IsPlayerChoice || p.Tag == "HybridCardSelectChoice")) return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool ShouldExpireLocationSettledItemPure(string tag, int itemRunGen, int curRunGen, int itemFloor, int curFloor, double ageSec)
+        {
+            if (itemRunGen != curRunGen || itemFloor != curFloor) return true;
+            if (string.Equals(tag, "RestSiteOptionChosen", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            return ageSec > 15.0;
+        }
+
+        public static int ResolveLiveRestSiteOptionIndex(IList liveOptions, string targetSemantic, int fallbackIndex)
+        {
+            if (liveOptions == null || liveOptions.Count == 0 || string.IsNullOrEmpty(targetSemantic))
+            {
+                return fallbackIndex;
+            }
+            string exactVanillaType = null;
+            if (string.Equals(targetSemantic, "smith", StringComparison.OrdinalIgnoreCase)) exactVanillaType = "SmithRestSiteOption";
+            else if (string.Equals(targetSemantic, "heal", StringComparison.OrdinalIgnoreCase)) exactVanillaType = "HealRestSiteOption";
+            else if (string.Equals(targetSemantic, "mend", StringComparison.OrdinalIgnoreCase)) exactVanillaType = "MendRestSiteOption";
+            else if (string.Equals(targetSemantic, "dig", StringComparison.OrdinalIgnoreCase)) exactVanillaType = "DigRestSiteOption";
+
+            int semanticMatchIdx = -1;
+            for (int i = 0; i < liveOptions.Count; i++)
+            {
+                object opt = liveOptions[i];
+                if (opt == null) continue;
+                bool enabled = true;
+                try
+                {
+                    PropertyInfo pEn = AccessTools.Property(opt.GetType(), "IsEnabled");
+                    if (pEn != null) enabled = Convert.ToBoolean(pEn.GetValue(opt, null));
+                }
+                catch { }
+                if (!enabled) continue;
+
+                string tName = opt.GetType().Name;
+                if (exactVanillaType != null && string.Equals(tName, exactVanillaType, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+                if (semanticMatchIdx < 0 && string.Equals(FlowCoordinator.GetRestOptionSemantic(opt), targetSemantic, StringComparison.OrdinalIgnoreCase))
+                {
+                    semanticMatchIdx = i;
+                }
+            }
+            return semanticMatchIdx >= 0 ? semanticMatchIdx : fallbackIndex;
+        }
+
+        private static INetMessage RefreshRestSiteOptionIndexIfNeeded(ulong botNetId, INetMessage msg, string expectedSemantic)
+        {
+            if (msg == null || string.IsNullOrEmpty(expectedSemantic)) return msg;
+            if (!(msg is MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexChosenMessage)) return msg;
+            MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexChosenMessage optMsg =
+                (MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexChosenMessage)msg;
+            if (optMsg.type != MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexType.RestSite) return msg;
+            if (!LocalDuoHost.IsGodotNativeLoaded() || RunManager.Instance == null) return msg;
+            try
+            {
+                RestSiteSynchronizer sync = RunManager.Instance.RestSiteSynchronizer;
+                RunState rs = RunManager.Instance.DebugOnlyGetState();
+                if (sync == null || rs == null || rs.Players == null) return msg;
+                Player bot = null;
+                for (int pi = 0; pi < rs.Players.Count; pi++)
+                {
+                    if (rs.Players[pi] != null && rs.Players[pi].NetId == botNetId)
+                    {
+                        bot = rs.Players[pi];
+                        break;
+                    }
+                }
+                if (bot == null) return msg;
+                MethodInfo mGetOpts = AccessTools.Method(sync.GetType(), "GetOptionsForPlayer", new Type[] { typeof(Player) });
+                if (mGetOpts == null) return msg;
+                IList liveOptions = mGetOpts.Invoke(sync, new object[] { bot }) as IList;
+                if (liveOptions == null || liveOptions.Count == 0) return msg;
+                int oldIdx = (int)optMsg.optionIndex;
+                int newIdx = ResolveLiveRestSiteOptionIndex(liveOptions, expectedSemantic, oldIdx);
+                if (newIdx >= 0 && newIdx != oldIdx)
+                {
+                    optMsg.optionIndex = (uint)newIdx;
+                    HybridRoomRoster.LogBridgeInfo(string.Format(
+                        "[AiTeammate][Hybrid] Refreshed RestSiteOptionChosen index bot=P{0} sem={1} oldIdx={2} newIdx={3} optCount={4}",
+                        botNetId, expectedSemantic, oldIdx, newIdx, liveOptions.Count));
+                    return optMsg;
+                }
+            }
+            catch { }
+            return msg;
         }
 
         private static void AppendBoundedLog(List<string> list, string entry, int maxItems)
@@ -793,7 +916,9 @@ namespace AiTeammate
             RunLocation? overrideStateLoc = null,
             int? overrideRunGen = null,
             int? overrideFloor = null,
-            double? overrideNowSec = null)
+            double? overrideNowSec = null,
+            string expectedSemantic = null,
+            Action onFlushed = null)
         {
             if (message == null) return false;
             bool isChanging = overrideIsChangingRooms.HasValue
@@ -805,7 +930,14 @@ namespace AiTeammate
             if (IsRunLocationSettledForRoomAction(isChanging, bufLoc, stLoc))
             {
                 INetMessage finalMsg = refreshLocationFn != null ? refreshLocationFn(bufLoc) : message;
-                return EnqueueBotMessageToHost(hostSvc, botNetId, finalMsg ?? message, tag);
+                if (finalMsg == null) finalMsg = message;
+                finalMsg = RefreshRestSiteOptionIndexIfNeeded(botNetId, finalMsg, expectedSemantic);
+                bool sent = EnqueueBotMessageToHost(hostSvc, botNetId, finalMsg, tag);
+                if (sent && onFlushed != null)
+                {
+                    try { onFlushed(); } catch { }
+                }
+                return sent;
             }
 
             if (hostSvc == null) hostSvc = HybridRoomRoster.GetActiveHostService();
@@ -834,7 +966,9 @@ namespace AiTeammate
                     Tag = tag ?? message.GetType().Name,
                     RunGen = runGen,
                     TotalFloor = floor,
-                    EnqueuedAtSec = nowSec
+                    EnqueuedAtSec = nowSec,
+                    ExpectedSemantic = expectedSemantic,
+                    OnFlushed = onFlushed
                 });
             }
             if ((nowSec - _lastDeferredLocationLogSec) >= 1.0)
@@ -881,7 +1015,7 @@ namespace AiTeammate
                 for (int i = _locationSettledQueue.Count - 1; i >= 0; i--)
                 {
                     PendingLocationSettledMessage item = _locationSettledQueue[i];
-                    if (item == null || item.RunGen != curRunGen || item.TotalFloor != curFloor || (nowSec - item.EnqueuedAtSec) > 15.0)
+                    if (item == null || ShouldExpireLocationSettledItemPure(item.Tag, item.RunGen, curRunGen, item.TotalFloor, curFloor, nowSec - item.EnqueuedAtSec))
                     {
                         _locationSettledQueue.RemoveAt(i);
                     }
@@ -901,9 +1035,14 @@ namespace AiTeammate
                 if (item == null || item.Message == null) continue;
                 INetMessage finalMsg = item.RefreshLocationFn != null ? item.RefreshLocationFn(bufLoc) : item.Message;
                 if (finalMsg == null) finalMsg = item.Message;
+                finalMsg = RefreshRestSiteOptionIndexIfNeeded(item.BotNetId, finalMsg, item.ExpectedSemantic);
                 if (EnqueueBotMessageToHost(item.HostService, item.BotNetId, finalMsg, item.Tag))
                 {
                     flushed++;
+                    if (item.OnFlushed != null)
+                    {
+                        try { item.OnFlushed(); } catch { }
+                    }
                     HybridRoomRoster.LogBridgeInfo(string.Format(
                         "[AiTeammate][Hybrid] Flushed location-settled msg={0} bot=P{1} loc={2}",
                         finalMsg.GetType().Name, item.BotNetId, bufLoc));
@@ -993,7 +1132,7 @@ namespace AiTeammate
             for (int i = 0; i < count; i++)
             {
                 QueuedBotPacket pkt = normalQueue.Dequeue();
-                if (pkt != null && pkt.IsPlayerChoice && extracted.Count < maxItems)
+                if (pkt != null && (pkt.IsPlayerChoice || pkt.Tag == "RestSiteOptionChosen") && extracted.Count < maxItems)
                 {
                     extracted.Add(pkt);
                 }
@@ -2279,6 +2418,15 @@ namespace AiTeammate
             }
         }
 
+        public static bool HasInFlightRestSiteWorkForBot(ulong botNetId)
+        {
+            if (botNetId == 0UL) return false;
+            return HybridVirtualPeerPump.HasLocationSettledPacketWithTag(botNetId, "RestSiteOptionChosen")
+                || HybridVirtualPeerPump.HasQueuedPacketWithTag(botNetId, "RestSiteOptionChosen")
+                || HybridVirtualPeerPump.HasQueuedPlayerChoicePacket(botNetId)
+                || LocalDuoHost.HasPendingChoiceForBotWithSourcePrefix(botNetId, "FromDeckForUpgrade");
+        }
+
         public static bool TryReplyRestSiteSkippedForVirtualBot(
             NetHostGameService hostSvc,
             ulong botNetId,
@@ -2288,6 +2436,17 @@ namespace AiTeammate
             {
                 if (hostSvc == null) hostSvc = HybridRoomRoster.GetActiveHostService();
                 if (hostSvc == null || !hostSvc.IsConnected) return false;
+
+                if (HasInFlightRestSiteWorkForBot(botNetId))
+                {
+                    int settled = HybridVirtualPeerPump.FlushLocationSettledMessages();
+                    int choices = HybridVirtualPeerPump.FlushPendingNormalChoicesBeforeBarrier(16, "restsite-inflight-before-skip");
+                    int barriers = HybridVirtualPeerPump.FlushHighPriorityBarrierMessagesNow(16, "restsite-inflight-before-skip");
+                    HybridRoomRoster.LogBridgeInfo(string.Format(
+                        "[AiTeammate][Hybrid] Deferred RestSiteSkippedMessage for bot=P{0}: in-flight rest/upgrade choice active (settled={1}, choices={2}, barriers={3})",
+                        botNetId, settled, choices, barriers));
+                    return false;
+                }
 
                 if (LocalDuoHost.IsGodotNativeLoaded() && RunManager.Instance != null && RunManager.Instance.RestSiteSynchronizer != null)
                 {
@@ -2328,6 +2487,13 @@ namespace AiTeammate
                 for (int i = 0; i < bots.Count; i++)
                 {
                     ulong botId = bots[i];
+                    if (HasInFlightRestSiteWorkForBot(botId))
+                    {
+                        HybridVirtualPeerPump.FlushLocationSettledMessages();
+                        HybridVirtualPeerPump.FlushPendingNormalChoicesBeforeBarrier(16, "restsite-before-exit");
+                        HybridVirtualPeerPump.FlushHighPriorityBarrierMessagesNow(16, "restsite-before-exit");
+                        continue;
+                    }
                     if (IsPlayerRestSiteIncomplete(__instance, botId))
                     {
                         TryReplyRestSiteSkippedForVirtualBot(hostSvc, botId, loc);

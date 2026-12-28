@@ -22139,8 +22139,8 @@ namespace AiTeammate
                 return -9999.0;
             }
 
-            // 1. Strict CanEnchant filter check
-            bool canEnchant = true;
+            // 1. Strict CanEnchant filter check (PR-A5 Fail-Closed)
+            bool canEnchant = false;
             try
             {
                 canEnchant = enchantment.CanEnchant(card);
@@ -22405,9 +22405,10 @@ namespace AiTeammate
             return DeckSynergyEvaluator.ScoreCardDraft(card, owner, rs);
         }
 
-        private static bool CanEnchantCardFallback(CardModel card, EnchantmentModel enchantment)
+        public static bool CanEnchantCardFallback(CardModel card, EnchantmentModel enchantment)
         {
-            if (card == null || enchantment == null) return false;
+            if (card == null || enchantment == null || card.Enchantment != null) return false;
+            if (enchantment.GetType().Assembly != typeof(EnchantmentModel).Assembly) return false;
             if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Curse
                 || card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Status
                 || card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Quest) return false;
@@ -22445,7 +22446,7 @@ namespace AiTeammate
                 if (card.EnergyCost != null && card.EnergyCost.CostsX) return false;
                 return true;
             }
-            return true;
+            return false;
         }
     }
 
