@@ -2017,6 +2017,21 @@ namespace AiTeammate
         private static string _p1LastShopSource;
         private static string[] _p1LastShopCandidates;
         private static readonly HashSet<string> _p1RecordedCardSelectScreens = new HashSet<string>();
+
+        /// <summary>
+        /// v1.6.2 PR-A4: Deduplicate NChooseACardSelectionScreen in_combat_card_select trace/log
+        /// spam per (screenInstanceId, roundNumber, chosenId) so a closing screen logs once.
+        /// </summary>
+        public static bool ShouldLogInCombatChooseCardScreenPure(
+            HashSet<string> seenKeys,
+            ulong screenInstanceId,
+            int roundNumber,
+            string chosenId)
+        {
+            if (seenKeys == null) return true;
+            string key = "in_combat_choose|" + screenInstanceId + "|" + roundNumber + "|" + (chosenId ?? "unknown");
+            return seenKeys.Add(key);
+        }
         private static string _lastShopPurchaseError;
         private const double ShopPendingTimeoutSec = 15.0;
         // #5.188 Task 4: how long a completely frozen play phase must last before the stale
@@ -12200,6 +12215,70 @@ namespace AiTeammate
             return false;
         }
 
+        public static bool TryCancelGridSelection(object screen, bool cancelable)
+        {
+            if (screen == null) return false;
+            try
+            {
+                Type t = screen.GetType();
+                string[] cancelFieldNames = new string[] { "_closeButton", "_cancelButton", "_backButton" };
+                NButton foundBtn = null;
+                bool btnUsable = false;
+                for (int i = 0; i < cancelFieldNames.Length; i++)
+                {
+                    FieldInfo fBtn = AccessTools.Field(t, cancelFieldNames[i]);
+                    if (fBtn == null) continue;
+                    object btnObj = fBtn.GetValue(screen);
+                    NButton nb = btnObj as NButton;
+                    if (nb != null)
+                    {
+                        bool valid = true;
+                        try
+                        {
+                            GodotObject go = nb as GodotObject;
+                            if (go != null) valid = GodotObject.IsInstanceValid(go);
+                        }
+                        catch { }
+                        if (valid && nb.Visible && nb.IsEnabled)
+                        {
+                            foundBtn = nb;
+                            btnUsable = true;
+                            break;
+                        }
+                    }
+                }
+                if (!cancelable && !btnUsable)
+                {
+                    return false;
+                }
+                MethodInfo mClose = AccessTools.Method(t, "CloseSelection", new Type[] { typeof(NButton) })
+                    ?? AccessTools.Method(t, "CancelSelection", new Type[] { typeof(NButton) });
+                if (mClose != null)
+                {
+                    mClose.Invoke(screen, new object[] { foundBtn });
+                    return true;
+                }
+                MethodInfo mClose0 = AccessTools.Method(t, "CloseSelection", Type.EmptyTypes)
+                    ?? AccessTools.Method(t, "CancelSelection", Type.EmptyTypes);
+                if (mClose0 != null)
+                {
+                    mClose0.Invoke(screen, null);
+                    return true;
+                }
+                if (foundBtn != null)
+                {
+                    MethodInfo mRel = AccessTools.Method(foundBtn.GetType(), "OnRelease", Type.EmptyTypes);
+                    if (mRel != null)
+                    {
+                        mRel.Invoke(foundBtn, null);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         // #5.137: named overlay tick (directive terminology). This is the frame-driven owner of
         // NDeckCardSelectScreen selection + confirm; a pending async shop purchase relies on it to finish
         // on later frames instead of being awaited inline on the Godot main thread.
@@ -12403,7 +12482,9 @@ namespace AiTeammate
                         }
                         else if (isEnchant)
                         {
+                            if (screenEnch == null) continue;
                             sc = DeckSynergyEvaluator.ScoreCardForEnchantment(cm, screenEnch, p1Grid, rsGrid);
+                            if (sc <= -9998.0) continue;
                             if (chosen == null || sc > bestVal) { bestVal = sc; chosen = cm; }
                         }
                         else
@@ -12494,6 +12575,19 @@ namespace AiTeammate
                         {
                             HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] p1-removal evaluate fallback: " + exAdRem.GetType().Name + ": " + exAdRem.Message);
                         }
+                    }
+
+                    if (isEnchant && chosen == null)
+                    {
+                        bool canceled = TryCancelGridSelection(top, selCancelable);
+                        nextActionAt = now + ActionDelay(0.8);
+                        LogInfo(string.Format(
+                            "[AiTeammate][AutoClimb] Grid enchant screen ({0}) has no legal target (screenEnch={1}, cancelable={2}, canceled={3}) -> refusing to force-click",
+                            t.Name,
+                            screenEnch != null ? screenEnch.GetType().Name : "null",
+                            selCancelable,
+                            canceled));
+                        return true;
                     }
 
                     MethodInfo mClick = AccessTools.Method(t, "OnCardClicked", new Type[] { typeof(CardModel) });
@@ -12666,13 +12760,20 @@ namespace AiTeammate
                         List<string> candIds = CollectCardHolderIds(row);
                         if (csCh != null)
                         {
-                            Player p1Ch = (csCh.Players != null && csCh.Players.Count >= 1) ? csCh.Players[0] : null;
-                            int remEn = (p1Ch != null && p1Ch.PlayerCombatState != null) ? p1Ch.PlayerCombatState.Energy : 0;
-                            int unblk = LearnedValueStore.EstimateUnblockedIncoming(csCh, p1Ch);
-                            BattleTraceRecorder.OnInCombatCardSelect("P1", csCh.RoundNumber, "add_to_hand", remEn, unblk, candIds, chosenId);
-                            LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                                "[AiTeammate][AutoClimb] In-combat NChooseACardSelectionScreen P1 picked card={0} combatScore={1:F1} from {2} candidates",
-                                chosenId, bestScore, totalCount));
+                            GodotObject topGo = top as GodotObject;
+                            ulong screenInstId = (topGo != null)
+                                ? topGo.GetInstanceId()
+                                : (top != null ? (ulong)(uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(top) : 0UL);
+                            if (ShouldLogInCombatChooseCardScreenPure(_p1RecordedCardSelectScreens, screenInstId, csCh.RoundNumber, chosenId))
+                            {
+                                Player p1Ch = (csCh.Players != null && csCh.Players.Count >= 1) ? csCh.Players[0] : null;
+                                int remEn = (p1Ch != null && p1Ch.PlayerCombatState != null) ? p1Ch.PlayerCombatState.Energy : 0;
+                                int unblk = LearnedValueStore.EstimateUnblockedIncoming(csCh, p1Ch);
+                                BattleTraceRecorder.OnInCombatCardSelect("P1", csCh.RoundNumber, "add_to_hand", remEn, unblk, candIds, chosenId);
+                                LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                    "[AiTeammate][AutoClimb] In-combat NChooseACardSelectionScreen P1 picked card={0} combatScore={1:F1} from {2} candidates",
+                                    chosenId, bestScore, totalCount));
+                            }
                         }
                         else
                         {
@@ -15119,6 +15220,42 @@ namespace AiTeammate
                 || choiceStack.IndexOf("CardReward", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        public static string ExtractCardSelectSourceFamilyFromStack(string choiceStack)
+        {
+            if (string.IsNullOrEmpty(choiceStack)) return null;
+            if (choiceStack.IndexOf("FromDeckForUpgrade", StringComparison.OrdinalIgnoreCase) >= 0) return "FromDeckForUpgrade";
+            if (choiceStack.IndexOf("FromDeckForEnchantment", StringComparison.OrdinalIgnoreCase) >= 0) return "FromDeckForEnchantment";
+            if (choiceStack.IndexOf("FromDeckForRemoval", StringComparison.OrdinalIgnoreCase) >= 0) return "FromDeckForRemoval";
+            if (choiceStack.IndexOf("FromDeckForTransformation", StringComparison.OrdinalIgnoreCase) >= 0) return "FromDeckForTransformation";
+            if (choiceStack.IndexOf("FromDeckGeneric", StringComparison.OrdinalIgnoreCase) >= 0) return "FromDeckGeneric";
+            if (choiceStack.IndexOf("FromSimpleGridForRewards", StringComparison.OrdinalIgnoreCase) >= 0) return "FromSimpleGridForRewards";
+            if (choiceStack.IndexOf("FromSimpleGrid", StringComparison.OrdinalIgnoreCase) >= 0) return "FromSimpleGrid";
+            if (choiceStack.IndexOf("FromChooseACardScreen", StringComparison.OrdinalIgnoreCase) >= 0) return "FromChooseACardScreen";
+            if (choiceStack.IndexOf("FromChooseABundleScreen", StringComparison.OrdinalIgnoreCase) >= 0) return "FromChooseABundleScreen";
+            if (choiceStack.IndexOf("FromCombatPile", StringComparison.OrdinalIgnoreCase) >= 0) return "FromCombatPile";
+            if (choiceStack.IndexOf("FromHand", StringComparison.OrdinalIgnoreCase) >= 0) return "FromHand";
+            return null;
+        }
+
+        private static string ExtractKnownSourceFamily(string candidateSource)
+        {
+            if (string.IsNullOrEmpty(candidateSource)) return null;
+            string canonical = FlowPatches.HybridCardSelectBridge.CanonicalChoiceSourceFamily(candidateSource);
+            return ExtractCardSelectSourceFamilyFromStack(canonical);
+        }
+
+        public static bool DoesPendingSourceMatchFamily(string candidateSource, string expectedSourceFamily)
+        {
+            if (string.IsNullOrEmpty(expectedSourceFamily) || string.IsNullOrEmpty(candidateSource)) return false;
+            string candidateFamily = ExtractKnownSourceFamily(candidateSource);
+            if (!string.IsNullOrEmpty(candidateFamily))
+            {
+                return string.Equals(candidateFamily, expectedSourceFamily, StringComparison.OrdinalIgnoreCase);
+            }
+            return string.Equals(candidateSource, expectedSourceFamily, StringComparison.OrdinalIgnoreCase)
+                || candidateSource.StartsWith(expectedSourceFamily + ":", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static bool WaitForRemoteChoicePrefix(PlayerChoiceSynchronizer __instance, Player player, uint choiceId)
         {
             if (ObserverMode.IsObserverOnlyActive()) return true;  // #5.184 P0 zero-intrusion
@@ -15128,18 +15265,20 @@ namespace AiTeammate
                 if (!IsActive || __instance == null || player == null) return true;
                 if (!TurnCoordinator.IsManagedBotNetId(player.NetId)) return true;
 
-                // #5.213 + v1.2.5: identify card-select choices at the call site (including both
+                // #5.213 + v1.2.5 + PR-A5: identify card-select choices at the call site (including both
                 // CardSelectCmd.FromCombatPile / CardSelectCmd.FromHand and async state-machine frames
-                // like CardSelectCmd.<FromCombatPile>d__6.MoveNext / <FromHand>d__).
+                // like CardSelectCmd.<FromDeckForUpgrade>d__...).
                 bool preferCombatCardChoice = false;
                 bool isBundleChoice = false;
                 bool isExplicitIndexScreen = false;
+                string expectedSourceFamily = null;
                 try
                 {
                     string choiceStack = System.Environment.StackTrace ?? "";
                     preferCombatCardChoice = IsCombatCardChoiceStack(choiceStack, out isBundleChoice)
                         || (!isBundleChoice && choiceStack.IndexOf("CardSelectCmd.FromCombatPile", StringComparison.OrdinalIgnoreCase) >= 0);
                     isExplicitIndexScreen = IsExplicitIndexChoiceStack(choiceStack);
+                    expectedSourceFamily = ExtractCardSelectSourceFamilyFromStack(choiceStack);
                 }
                 catch { }
 
@@ -15166,7 +15305,7 @@ namespace AiTeammate
                             inCombatChoice = choiceCm != null && choiceCm.IsInProgress && !choiceCm.IsOverOrEnding;
                         }
                         catch { }
-                        if (TryTakeP2PendingChoice(out pending, player.NetId, preferCombatCardChoice) && pending != null)
+                        if (TryTakeP2PendingChoice(out pending, player.NetId, preferCombatCardChoice, expectedSourceFamily) && pending != null)
                         {
                             bool isCombatCardResult = pending.UseCardResult ||
                                 (pending.HasExactNetResult && pending.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
@@ -15774,13 +15913,49 @@ namespace AiTeammate
             return TryTakeHybridPrecomputedChoiceForTests(botNetId, false, out netRes, out token, out source);
         }
 
+        public static bool HasPendingChoiceForBotWithSourcePrefix(ulong ownerNetId, string sourcePrefix)
+        {
+            if (ownerNetId == 0UL || string.IsNullOrEmpty(sourcePrefix)) return false;
+            try
+            {
+                long now = SafeNowMsec();
+                int curCombatGen, curRound;
+                CaptureHeadlessChoiceScope(out curCombatGen, out curRound);
+                bool isHeadless = HeadlessClimbRuntime.IsHeadlessActive;
+                lock (_p2PendingChoiceLock)
+                {
+                    for (int i = 0; i < _p2PendingChoices.Count; i++)
+                    {
+                        P2PendingChoice c = _p2PendingChoices[i];
+                        if (c == null) continue;
+                        if (c.OwnerNetId != 0UL && c.OwnerNetId != ownerNetId) continue;
+                        bool isCombatCard = c.UseCardResult ||
+                            (c.HasExactNetResult && c.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                        if (!IsHeadlessPendingChoiceValid(isHeadless, now, c.RegisteredAtMsec, P2PendingChoiceMaxAgeMsec, c.CombatGen, c.RoundNumber, isCombatCard, curCombatGen, curRound)) continue;
+                        string src = c.ExpectedSource ?? c.Source ?? "";
+                        if (DoesPendingSourceMatchFamily(src, sourcePrefix) || src.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static bool TryTakeHybridPrecomputedChoiceForTests(ulong botNetId, bool preferCombatCard, out NetPlayerChoiceResult netRes, out int token, out string source)
+        {
+            return TryTakeHybridPrecomputedChoiceForTests(botNetId, preferCombatCard, null, out netRes, out token, out source);
+        }
+
+        public static bool TryTakeHybridPrecomputedChoiceForTests(ulong botNetId, bool preferCombatCard, string expectedSourceFamily, out NetPlayerChoiceResult netRes, out int token, out string source)
         {
             netRes = default(NetPlayerChoiceResult);
             token = 0;
             source = null;
             P2PendingChoice p;
-            if (TryTakeP2PendingChoice(out p, botNetId, preferCombatCard) && p != null && p.HasExactNetResult)
+            if (TryTakeP2PendingChoice(out p, botNetId, preferCombatCard, expectedSourceFamily) && p != null && p.HasExactNetResult)
             {
                 netRes = p.ExactNetResult;
                 token = p.PrecomputedToken;
@@ -15864,14 +16039,20 @@ namespace AiTeammate
 
         private static bool TryTakeP2PendingChoice(out P2PendingChoice choice)
         {
-            return TryTakeP2PendingChoice(out choice, 0UL, false);
+            return TryTakeP2PendingChoice(out choice, 0UL, false, null);
+        }
+
+        private static bool TryTakeP2PendingChoice(out P2PendingChoice choice, ulong ownerNetId, bool preferCombatCard)
+        {
+            return TryTakeP2PendingChoice(out choice, ownerNetId, preferCombatCard, null);
         }
 
         /// <summary>
-        /// #5.213: prefer the entry that belongs to this owner and to the current choice shape.
-        /// A stale reward-screen index must never be fed into an in-combat card selection.
+        /// #5.213 + PR-A5: prefer the entry that belongs to this owner, choice shape, and CardSelectCmd
+        /// source family (expectedSourceFamily). Prevents stale non-combat entries from Hextech/events
+        /// from stealing a FromDeckForUpgrade payload via raw FIFO order.
         /// </summary>
-        private static bool TryTakeP2PendingChoice(out P2PendingChoice choice, ulong ownerNetId, bool preferCombatCard)
+        private static bool TryTakeP2PendingChoice(out P2PendingChoice choice, ulong ownerNetId, bool preferCombatCard, string expectedSourceFamily)
         {
             choice = null;
             try
@@ -15882,6 +16063,29 @@ namespace AiTeammate
                 bool isHeadless = HeadlessClimbRuntime.IsHeadlessActive;
                 lock (_p2PendingChoiceLock)
                 {
+                    // Pass 1: if caller identified a CardSelectCmd method family, match ExpectedSource family first.
+                    if (!string.IsNullOrEmpty(expectedSourceFamily))
+                    {
+                        for (int i = 0; i < _p2PendingChoices.Count; i++)
+                        {
+                            P2PendingChoice candidate = _p2PendingChoices[i];
+                            if (candidate == null) continue;
+                            bool candidateIsCombatCard = candidate.UseCardResult ||
+                                (candidate.HasExactNetResult && candidate.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
+                            if (!IsHeadlessPendingChoiceValid(isHeadless, now, candidate.RegisteredAtMsec, P2PendingChoiceMaxAgeMsec, candidate.CombatGen, candidate.RoundNumber, candidateIsCombatCard, curCombatGen, curRound)) continue;
+                            if (ownerNetId != 0UL && candidate.OwnerNetId != 0UL && candidate.OwnerNetId != ownerNetId) continue;
+                            if (candidateIsCombatCard != preferCombatCard) continue;
+                            string candSrc = candidate.ExpectedSource ?? candidate.Source;
+                            if (DoesPendingSourceMatchFamily(candSrc, expectedSourceFamily))
+                            {
+                                choice = candidate;
+                                _p2PendingChoices.RemoveAt(i);
+                                return true;
+                            }
+                        }
+                    }
+
+                    // Pass 2: general match (skipping entries explicitly tagged for a DIFFERENT CardSelectCmd family).
                     for (int i = 0; i < _p2PendingChoices.Count; i++)
                     {
                         P2PendingChoice candidate = _p2PendingChoices[i];
@@ -15890,12 +16094,18 @@ namespace AiTeammate
                             (candidate.HasExactNetResult && candidate.ExactNetResult.type == MegaCrit.Sts2.Core.Entities.Models.PlayerChoiceType.CombatCard);
                         if (!IsHeadlessPendingChoiceValid(isHeadless, now, candidate.RegisteredAtMsec, P2PendingChoiceMaxAgeMsec, candidate.CombatGen, candidate.RoundNumber, candidateIsCombatCard, curCombatGen, curRound)) continue;
                         if (ownerNetId != 0UL && candidate.OwnerNetId != 0UL && candidate.OwnerNetId != ownerNetId) continue;
-                        if (candidateIsCombatCard == preferCombatCard)
+                        if (candidateIsCombatCard != preferCombatCard) continue;
+                        if (!string.IsNullOrEmpty(expectedSourceFamily))
                         {
-                            choice = candidate;
-                            _p2PendingChoices.RemoveAt(i);
-                            return true;
+                            string candFamily = ExtractKnownSourceFamily(candidate.ExpectedSource ?? candidate.Source);
+                            if (!string.IsNullOrEmpty(candFamily) && !string.Equals(candFamily, expectedSourceFamily, StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
                         }
+                        choice = candidate;
+                        _p2PendingChoices.RemoveAt(i);
+                        return true;
                     }
                     // Drop stale entries so they cannot poison a later choice.
                     for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)

@@ -9976,6 +9976,12 @@ namespace AiTeammate
 					RestProbeSkipped(text2, "already-resolved");
 					return true;
 				}
+				if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(p2)
+					&& HybridVirtualPeerPump.HasLocationSettledPacketWithTag(p2.NetId, "RestSiteOptionChosen"))
+				{
+					RestProbeSkipped(text2, "already-queued-location-settled");
+					return true;
+				}
 				MethodInfo methodInfo = AccessTools.Method(synchronizer.GetType(), "GetOptionsForPlayer", new Type[1] { typeof(Player) });
 				try
 				{
@@ -10063,6 +10069,10 @@ namespace AiTeammate
 				int num7 = -1;
 				int num8 = -1;
 				int num9 = -1;
+				bool healIsExactVanilla = false;
+				bool smithIsExactVanilla = false;
+				bool mendIsExactVanilla = false;
+				bool digIsExactVanilla = false;
 				List<RestSiteOptionCandidate> list3 = new List<RestSiteOptionCandidate>();
 				Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 				for (int i = 0; i < list2.Count; i++)
@@ -10077,6 +10087,11 @@ namespace AiTeammate
 					if (flag3)
 					{
 						string restOptionSemantic = GetRestOptionSemantic(obj2);
+						string optTypeName = obj2.GetType().Name;
+						bool isExactVanillaHeal = string.Equals(optTypeName, "HealRestSiteOption", StringComparison.Ordinal);
+						bool isExactVanillaSmith = string.Equals(optTypeName, "SmithRestSiteOption", StringComparison.Ordinal);
+						bool isExactVanillaMend = string.Equals(optTypeName, "MendRestSiteOption", StringComparison.Ordinal);
+						bool isExactVanillaDig = string.Equals(optTypeName, "DigRestSiteOption", StringComparison.Ordinal);
 						if (!dictionary.ContainsKey(restOptionSemantic))
 						{
 							dictionary[restOptionSemantic] = i;
@@ -10088,16 +10103,32 @@ namespace AiTeammate
 						switch (restOptionSemantic)
 						{
 						case "heal":
-							num6 = i;
+							if (num6 < 0 || (isExactVanillaHeal && !healIsExactVanilla))
+							{
+								num6 = i;
+								healIsExactVanilla = isExactVanillaHeal;
+							}
 							break;
 						case "smith":
-							num7 = i;
+							if (num7 < 0 || (isExactVanillaSmith && !smithIsExactVanilla))
+							{
+								num7 = i;
+								smithIsExactVanilla = isExactVanillaSmith;
+							}
 							break;
 						case "mend":
-							num8 = i;
+							if (num8 < 0 || (isExactVanillaMend && !mendIsExactVanilla))
+							{
+								num8 = i;
+								mendIsExactVanilla = isExactVanillaMend;
+							}
 							break;
 						case "dig":
-							num9 = i;
+							if (num9 < 0 || (isExactVanillaDig && !digIsExactVanilla))
+							{
+								num9 = i;
+								digIsExactVanilla = isExactVanillaDig;
+							}
 							break;
 						}
 					}
@@ -10514,17 +10545,24 @@ namespace AiTeammate
 							optMsg.type = MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync.OptionIndexType.RestSite;
 							optMsg.optionIndex = (uint)num10;
 							optMsg.location = HybridVirtualPeerPump.GetSafeCurrentRunLocation();
-							HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(hostSvc, p2.NetId, optMsg, delegate(RunLocation settledLoc)
+							string capturedFingerprint = fingerprint;
+							string capturedSiteKey = text2;
+							bool routed = HybridVirtualPeerPump.EnqueueLocationSettledBotMessage(hostSvc, p2.NetId, optMsg, delegate(RunLocation settledLoc)
 							{
 								optMsg.location = settledLoc;
 								return optMsg;
-							}, "RestSiteOptionChosen");
-							flag6 = true;
-							AutopilotFuse.MarkResolved("rest", fingerprint);
-							LastResolvedRestSiteKey = text2;
-							ResolvedRestSiteKeys.Add(text2);
-							GD.Print(string.Format("[AiTeammate][Hybrid] Bot P{0} routed RestSite OptionIndexChosenMessage idx={1} sem={2}", p2.NetId, num10, text4));
-							break;
+							}, "RestSiteOptionChosen", null, null, null, null, null, null, text4, delegate()
+							{
+								AutopilotFuse.MarkResolved("rest", capturedFingerprint);
+								LastResolvedRestSiteKey = capturedSiteKey;
+								ResolvedRestSiteKeys.Add(capturedSiteKey);
+							});
+							if (routed)
+							{
+								flag6 = true;
+								GD.Print(string.Format("[AiTeammate][Hybrid] Bot P{0} routed RestSite OptionIndexChosenMessage idx={1} sem={2}", p2.NetId, num10, text4));
+								break;
+							}
 						}
 					}
 					MethodInfo methodInfo4 = AccessTools.Method(synchronizer.GetType(), "ChooseOption", new Type[2]
@@ -14724,6 +14762,36 @@ namespace AiTeammate
 				{
 					return "FromCombatPile";
 				}
+				if (string.Equals(source, "FromDeckForUpgrade", StringComparison.Ordinal)
+					|| source.StartsWith("FromDeckForUpgrade:", StringComparison.Ordinal))
+				{
+					return "FromDeckForUpgrade";
+				}
+				if (string.Equals(source, "FromDeckForEnchantment", StringComparison.Ordinal)
+					|| source.StartsWith("FromDeckForEnchantment:", StringComparison.Ordinal))
+				{
+					return "FromDeckForEnchantment";
+				}
+				if (string.Equals(source, "FromDeckForRemoval", StringComparison.Ordinal)
+					|| source.StartsWith("FromDeckForRemoval:", StringComparison.Ordinal))
+				{
+					return "FromDeckForRemoval";
+				}
+				if (string.Equals(source, "FromDeckForTransformation", StringComparison.Ordinal)
+					|| source.StartsWith("FromDeckForTransformation:", StringComparison.Ordinal))
+				{
+					return "FromDeckForTransformation";
+				}
+				if (string.Equals(source, "FromDeckGeneric", StringComparison.Ordinal)
+					|| source.StartsWith("FromDeckGeneric:", StringComparison.Ordinal))
+				{
+					return "FromDeckGeneric";
+				}
+				if (string.Equals(source, "FromChooseABundleScreen", StringComparison.Ordinal)
+					|| source.StartsWith("FromChooseABundleScreen:", StringComparison.Ordinal))
+				{
+					return "FromChooseABundleScreen";
+				}
 				return source;
 			}
 
@@ -17688,6 +17756,85 @@ namespace AiTeammate
 				return ScoreEnchantmentAdjustmentForSpecs(enchantKey, cost, hasCostGe2, isAttack, gainsBlock, isPower, exhausts, hitCount);
 			}
 
+			public static bool IsThirdPartyEnchantment(object enchantment)
+			{
+				if (enchantment == null)
+				{
+					return false;
+				}
+				try
+				{
+					return enchantment.GetType().Assembly != typeof(MegaCrit.Sts2.Core.Models.EnchantmentModel).Assembly;
+				}
+				catch
+				{
+					return true;
+				}
+			}
+
+			public static bool CanEnchantTargetStrict(object enchantment, CardModel card)
+			{
+				if (card == null || enchantment == null)
+				{
+					return false;
+				}
+				try
+				{
+					if (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Curse
+						|| card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Status
+						|| card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Quest)
+					{
+						return false;
+					}
+				}
+				catch
+				{
+					return false;
+				}
+				MegaCrit.Sts2.Core.Models.EnchantmentModel em = enchantment as MegaCrit.Sts2.Core.Models.EnchantmentModel;
+				if (em != null)
+				{
+					try
+					{
+						return em.CanEnchant(card);
+					}
+					catch
+					{
+						return false;
+					}
+				}
+				try
+				{
+					MethodInfo mCan = AccessTools.Method(enchantment.GetType(), "CanEnchant", new Type[1] { typeof(CardModel) });
+					if (mCan == null)
+					{
+						return false;
+					}
+					object res = mCan.Invoke(enchantment, new object[1] { card });
+					return (res is bool) && (bool)res;
+				}
+				catch
+				{
+					return false;
+				}
+			}
+
+			private static bool SettleZeroLegalEnchantmentTargets(Player player2, string enchantTypeName, string fuseKey, ref Task<IEnumerable<CardModel>> __result)
+			{
+				AutopilotFuse.MarkResolved("enchant", fuseKey);
+				FlowCoordinator.LastChildCardChoiceCompleted = true;
+				if (HybridRoomRoster.HasHybridRealMultiplayerBotForPlayer(player2))
+				{
+					GD.Print(string.Format("[AiTeammate][Flow] enchant zero-legal-targets owner=P{0} type={1} hybrid=true -> passthrough-native-empty",
+						(player2 != null) ? player2.NetId : 0UL, enchantTypeName ?? "unknown"));
+					return true;
+				}
+				GD.Print(string.Format("[AiTeammate][Flow] enchant zero-legal-targets owner=P{0} type={1} hybrid=false -> return-empty",
+					(player2 != null) ? player2.NetId : 0UL, enchantTypeName ?? "unknown"));
+				__result = Task.FromResult((IEnumerable<CardModel>)new List<CardModel>());
+				return false;
+			}
+
 			private static bool SolveEnchantment(Player player, IReadOnlyList<CardModel> cards, object enchantment, int amount, object additionalFilter, object prefs, ref Task<IEnumerable<CardModel>> __result)
 			{
 				DateTime utcNow = DateTime.UtcNow;
@@ -17726,6 +17873,7 @@ namespace AiTeammate
 					{
 						enumerable = player2.Deck.Cards;
 					}
+					bool isThirdPartyEnchant = IsThirdPartyEnchantment(enchantment);
 					List<CardModel> list = new List<CardModel>();
 					List<CardModel> list2 = new List<CardModel>();
 					List<CardModel> list3 = new List<CardModel>();
@@ -17734,19 +17882,60 @@ namespace AiTeammate
 						Func<CardModel, bool> func = additionalFilter as Func<CardModel, bool>;
 						foreach (CardModel item in enumerable)
 						{
-							if (item != null && (func == null || func(item)) && InCombatHandSelectPatch.IsCardOwnedByPlayer(player2, item))
+							if (item == null)
 							{
-								list.Add(item);
-								if (item.Type.ToString().IndexOf("attack", StringComparison.OrdinalIgnoreCase) >= 0)
+								continue;
+							}
+							if (!InCombatHandSelectPatch.IsCardOwnedByPlayer(player2, item))
+							{
+								continue;
+							}
+							if (!CanEnchantTargetStrict(enchantment, item))
+							{
+								continue;
+							}
+							bool filterOk = true;
+							if (func != null)
+							{
+								try
 								{
-									list2.Add(item);
+									filterOk = func(item);
 								}
-								else
+								catch
 								{
-									list3.Add(item);
+									filterOk = false;
 								}
 							}
+							if (!filterOk)
+							{
+								continue;
+							}
+							list.Add(item);
+							if (item.Type.ToString().IndexOf("attack", StringComparison.OrdinalIgnoreCase) >= 0)
+							{
+								list2.Add(item);
+							}
+							else
+							{
+								list3.Add(item);
+							}
 						}
+					}
+					if (isThirdPartyEnchant && enchantment != null)
+					{
+						string modAsmName = "unknown";
+						try
+						{
+							modAsmName = enchantment.GetType().Assembly.GetName().Name ?? "unknown";
+						}
+						catch
+						{
+						}
+						GD.Print(string.Format("[AiTeammate][ModCompat] third-party-enchant asm={0} type={1} legalCount={2}", modAsmName, arg, list.Count));
+					}
+					if (list.Count == 0)
+					{
+						return SettleZeroLegalEnchantmentTargets(player2, text, text2, ref __result);
 					}
 					int num2 = 1;
 					try
@@ -17763,7 +17952,7 @@ namespace AiTeammate
 					catch
 					{
 					}
-					string text3 = MapEnchantmentToCoreKey(enchantment);
+					string text3 = isThirdPartyEnchant ? null : MapEnchantmentToCoreKey(enchantment);
 					bool hasCostGe2 = false;
 					for (int ci = 0; ci < list.Count; ci++)
 					{
@@ -17778,7 +17967,11 @@ namespace AiTeammate
 					List<CardModel> list4 = new List<CardModel>();
 					List<string> list5 = new List<string>();
 					List<string> list6 = new List<string>();
-					if (string.IsNullOrEmpty(text3))
+					if (isThirdPartyEnchant)
+					{
+						text4 = "third-party-enchant type=" + text;
+					}
+					else if (string.IsNullOrEmpty(text3))
 					{
 						text4 = "unknown-enchant-type type=" + text;
 					}
@@ -17954,20 +18147,19 @@ namespace AiTeammate
 						}
 						list4.Clear();
 						list5.Clear();
-						bool attackOnlyEnch = text3 == "SHARP" || text3 == "VIGOROUS" || text3 == "CORRUPTED" || text3 == "SPIRAL" || text3 == "MOMENTUM";
-						List<CardModel> list7 = (attackOnlyEnch && list2.Count > 0) ? list2 : (list.Count > 0 ? list : ((list2.Count > 0) ? list2 : list3));
+						bool attackOnlyEnch = !isThirdPartyEnchant && (text3 == "SHARP" || text3 == "VIGOROUS" || text3 == "CORRUPTED" || text3 == "SPIRAL" || text3 == "MOMENTUM");
+						List<CardModel> list7 = isThirdPartyEnchant
+							? new List<CardModel>(list)
+							: ((attackOnlyEnch && list2.Count > 0) ? new List<CardModel>(list2) : new List<CardModel>(list));
 						list7.Sort(delegate(CardModel a, CardModel b)
 						{
-							double scoreA = FlowCoordinator.GetDynamicCardValue(a, player2) + ScoreEnchantmentCandidateAdjustment(a, text3, hasCostGe2);
-							double scoreB = FlowCoordinator.GetDynamicCardValue(b, player2) + ScoreEnchantmentCandidateAdjustment(b, text3, hasCostGe2);
+							double scoreA = FlowCoordinator.GetDynamicCardValue(a, player2) + (isThirdPartyEnchant ? 0.0 : ScoreEnchantmentCandidateAdjustment(a, text3, hasCostGe2));
+							double scoreB = FlowCoordinator.GetDynamicCardValue(b, player2) + (isThirdPartyEnchant ? 0.0 : ScoreEnchantmentCandidateAdjustment(b, text3, hasCostGe2));
 							return scoreB.CompareTo(scoreA);
 						});
-						double totalSeconds = (DateTime.UtcNow - utcNow).TotalSeconds;
-						if (totalSeconds > 3.0 || list7.Count == 0)
+						if (list7.Count == 0)
 						{
-							GD.Print(string.Format("[AiTeammate][Flow] enchant sub-choice timed out or unresolvable ({0:F2}s), tripping to manual", totalSeconds));
-							FlowCoordinator.TripSubPageAndHandover(player2, "enchant", text2, "enchant-timeout");
-							return true;
+							return SettleZeroLegalEnchantmentTargets(player2, text, text2, ref __result);
 						}
 						for (int j = 0; j < list7.Count; j++)
 						{
@@ -17975,12 +18167,19 @@ namespace AiTeammate
 							{
 								break;
 							}
-							list4.Add(list7[j]);
-							list5.Add(list7[j].Id.ToString());
+							if (CanEnchantTargetStrict(enchantment, list7[j]))
+							{
+								list4.Add(list7[j]);
+								list5.Add(list7[j].Id.ToString());
+							}
+						}
+						if (list4.Count == 0)
+						{
+							return SettleZeroLegalEnchantmentTargets(player2, text, text2, ref __result);
 						}
 						string arg2 = string.Join(",", list5.ToArray());
 						AutopilotFuse.MarkResolved("enchant", text2);
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant target={0} pick={0} reason=card-score-highest source=card_scores", arg2));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant target={0} pick={0} reason=card-score-highest source={1}", arg2, isThirdPartyEnchant ? "mod_compat_legal_subset" : "card_scores"));
 						FlowCoordinator.LastChildCardChoiceCompleted = true;
 						if (HybridCardSelectBridge.TryPassThrough(player2, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list4).ToNetData(); }, "FromDeckForEnchantment:fallback", arg2))
 						{
@@ -17988,6 +18187,23 @@ namespace AiTeammate
 						}
 						__result = Task.FromResult((IEnumerable<CardModel>)list4);
 						return false;
+					}
+					// PR-A5 secondary legality assertion before final commit
+					for (int vi = list4.Count - 1; vi >= 0; vi--)
+					{
+						if (!CanEnchantTargetStrict(enchantment, list4[vi]))
+						{
+							list4.RemoveAt(vi);
+						}
+					}
+					if (list4.Count == 0)
+					{
+						return SettleZeroLegalEnchantmentTargets(player2, text, text2, ref __result);
+					}
+					list5.Clear();
+					for (int vi = 0; vi < list4.Count; vi++)
+					{
+						list5.Add(list4[vi].Id.ToString());
 					}
 					string arg3 = string.Join(",", list5.ToArray());
 					string arg4 = string.Join(",", list6.ToArray());

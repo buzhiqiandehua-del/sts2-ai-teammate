@@ -1028,10 +1028,15 @@ namespace AiTeammate
                     next.SimPowerInvestmentValue += 28.0;
                 }
             }
+            bool mpCoopArt = !ObserverMode.IsObserverOnlyActive()
+                && cs != null && cs.Players != null && cs.Players.Count >= 2;
             if (info.Poison > 0 && tgt != null)
             {
-                int prevPz = next.SimPoisonAdded.ContainsKey(tgt) ? next.SimPoisonAdded[tgt] : 0;
-                next.SimPoisonAdded[tgt] = prevPz + info.Poison;
+                if (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(tgt, next))
+                {
+                    int prevPz = next.SimPoisonAdded.ContainsKey(tgt) ? next.SimPoisonAdded[tgt] : 0;
+                    next.SimPoisonAdded[tgt] = prevPz + info.Poison;
+                }
             }
             if (info.EnemyStrengthLoss > 0 && cs != null && cs.Enemies != null)
             {
@@ -1039,8 +1044,11 @@ namespace AiTeammate
                 {
                     Creature en = cs.Enemies[i];
                     if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
-                    int prevS = next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
-                    next.SimEnemyStrengthDelta[en] = prevS - info.EnemyStrengthLoss;
+                    if (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(en, next))
+                    {
+                        int prevS = next.SimEnemyStrengthDelta.ContainsKey(en) ? next.SimEnemyStrengthDelta[en] : 0;
+                        next.SimEnemyStrengthDelta[en] = prevS - info.EnemyStrengthLoss;
+                    }
                 }
             }
             if (info.EnemyDamageDecreasePercent > 0 && cs != null && cs.Enemies != null)
@@ -1049,28 +1057,51 @@ namespace AiTeammate
                 {
                     Creature en = cs.Enemies[i];
                     if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
-                    next.SimEnemyShrunk.Add(en);
+                    if (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(en, next))
+                    {
+                        next.SimEnemyShrunk.Add(en);
+                    }
                 }
             }
             if (info.WeakStacks > 0)
             {
-                if (tgt != null) next.SimAddedWeak.Add(tgt);
+                if (tgt != null)
+                {
+                    if (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(tgt, next))
+                    {
+                        next.SimAddedWeak.Add(tgt);
+                    }
+                }
                 else if (cs != null && cs.Enemies != null)
                 {
                     for (int i = 0; i < cs.Enemies.Count; i++)
                     {
-                        if (cs.Enemies[i] != null && cs.Enemies[i].IsAlive) next.SimAddedWeak.Add(cs.Enemies[i]);
+                        Creature en = cs.Enemies[i];
+                        if (en != null && en.IsAlive && (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(en, next)))
+                        {
+                            next.SimAddedWeak.Add(en);
+                        }
                     }
                 }
             }
             if (info.VulnerableStacks > 0)
             {
-                if (tgt != null) next.SimAddedVulnerable.Add(tgt);
+                if (tgt != null)
+                {
+                    if (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(tgt, next))
+                    {
+                        next.SimAddedVulnerable.Add(tgt);
+                    }
+                }
                 else if (cs != null && cs.Enemies != null)
                 {
                     for (int i = 0; i < cs.Enemies.Count; i++)
                     {
-                        if (cs.Enemies[i] != null && cs.Enemies[i].IsAlive) next.SimAddedVulnerable.Add(cs.Enemies[i]);
+                        Creature en = cs.Enemies[i];
+                        if (en != null && en.IsAlive && (!mpCoopArt || TryApplyPotionDebuffRespectingArtifact(en, next)))
+                        {
+                            next.SimAddedVulnerable.Add(en);
+                        }
                     }
                 }
             }
@@ -1078,6 +1109,40 @@ namespace AiTeammate
             // ---------------- ally / special ----------------
             if (info.Summon > 0) ApplyOstySummonSim(next, info.Summon);
             if (info.GrantsExtraTurn) next.SimExtraTurn = true;
+        }
+
+        /// <summary>
+        /// v1.6.2 PR-A4: Consume 1 Artifact stack in Beam potion simulation when Artifact remains;
+        /// returns false when Artifact ate the debuff so no fake Weak/Vulnerable/Poison/StrLoss is added.
+        /// </summary>
+        private static bool TryApplyPotionDebuffRespectingArtifact(Creature en, LearnedValueStore.SimCombatOverlay next)
+        {
+            if (en == null || next == null) return false;
+            int art = LearnedValueStore.GetArtifactStacks(en);
+            int remArt = Math.Max(0, art - next.GetSimArtifactSpent(en));
+            if (remArt > 0)
+            {
+                next.SpendSimArtifact(en, 1);
+                next.SimArtifactWastedDebuffCount++;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Pure unit-testable mirror of TryApplyPotionDebuffRespectingArtifact.
+        /// </summary>
+        public static void SimulatePotionDebuffAgainstArtifactPure(
+            int initialArtifact,
+            int debuffApplications,
+            out int remainingArtifact,
+            out int landedApplications)
+        {
+            int art = Math.Max(0, initialArtifact);
+            int apps = Math.Max(0, debuffApplications);
+            int consumed = Math.Min(art, apps);
+            remainingArtifact = art - consumed;
+            landedApplications = apps - consumed;
         }
 
         /// <summary>
@@ -2577,6 +2642,7 @@ namespace AiTeammate
                             if (en.CurrentHp + Math.Max(0, en.Block) - extraHere > 0)
                             {
                                 triggeredAliveEnrage = true;
+                                next.SimEnrageStrGainedTotal += enrageAmt;
                             }
                         }
                         int vsAmt = Act2EliteTactics5_204.GetEnemyVitalSparkAmount(en);
@@ -2585,6 +2651,11 @@ namespace AiTeammate
                     if (triggeredAliveEnrage && !ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
                     {
                         next.SimEnrageSkillsPlayedThisTurn++;
+                        int blkGainEnr = (next.SimActorBlock - curSim.SimActorBlock) + (next.SimTeamBlockGained - curSim.SimTeamBlockGained);
+                        if (blkGainEnr <= 0)
+                        {
+                            next.SimEnrageFillerSkillsPlayedThisTurn++;
+                        }
                     }
                 }
                 if (hasTaintedAffliction && taintedCardAmt > 0)
@@ -2616,6 +2687,7 @@ namespace AiTeammate
                     || u.Contains("SNAKEBITE") || u.Contains("BOUNCING_FLASK")))
                 {
                     next.SpendSimArtifact(chosen.TargetCreature, 1);
+                    next.SimArtifactWastedDebuffCount++;
                 }
             }
             // #5.143 RAVENOUS_POWER: a CorpseSlug that survives a packmate's death gains +Amount
@@ -5929,16 +6001,25 @@ namespace AiTeammate
                         }
                     }
                     bool savesLethalEnr = (totalBlk > baseBlk && remainingIncoming >= effectiveHp && netHpLoss < effectiveHp);
+                    double blockedGainEnr = Math.Max(0.0, Math.Min(remainingIncoming, (double)totalBlk) - Math.Min(remainingIncoming, (double)baseBlk));
+                    double preBlkUnblockedEnr = Math.Max(0.0, remainingIncoming - (double)baseBlk);
+                    int actorHpEnr = (actor != null && actor.Creature != null) ? actor.Creature.CurrentHp : 0;
+                    bool actorVulnEnr = (actor != null && actor.Creature != null) && LearnedValueStore.HasPowerEntry(actor.Creature, "VULNERABLE");
                     enrage4PPenalty = CrossTurnBossPredictor5_325.ComputeEnrage4PTerminalPenaltyPure(
                         cs.Players.Count,
                         false,
                         node.Sim.SimEnrageSkillsPlayedThisTurn,
+                        node.Sim.SimEnrageFillerSkillsPlayedThisTurn,
                         aliveEnrageAmt,
                         livingPlayersEnr,
                         enrageAttackingHits,
                         crossTurnIsBossOrElite5325,
                         savesLethalEnr,
-                        aliveEnrageAmt <= 0);
+                        aliveEnrageAmt <= 0,
+                        blockedGainEnr,
+                        preBlkUnblockedEnr,
+                        actorHpEnr,
+                        actorVulnEnr);
                 }
             }
             node.LastEvalCrossTurnAdj = crossTurnTtkAdj5325;
@@ -7005,6 +7086,7 @@ namespace AiTeammate
                 if (remArt > 0)
                 {
                     next.SpendSimArtifact(target, 1);
+                    next.SimArtifactWastedDebuffCount++;
                     remArt--;
                 }
                 else
@@ -7017,6 +7099,7 @@ namespace AiTeammate
                 if (remArt > 0)
                 {
                     next.SpendSimArtifact(target, 1);
+                    next.SimArtifactWastedDebuffCount++;
                     remArt--;
                 }
                 else
@@ -9940,6 +10023,7 @@ namespace AiTeammate
 
             float[] ctxFeat = new float[PostSimCandidateFeatures5_313.CtxFeatureDim];
             PostSimCandidateFeatures5_313.ExtractContextFeatures(cs, actor, ctxFeat);
+            bool baselineAnyAllyLethal = PostSimCandidateFeatures5_313.ComputeBaselineAnyAllyLethal(cs, actor);
 
             for (int i = 0; i < cap; i++)
             {
@@ -9948,7 +10032,8 @@ namespace AiTeammate
 
                 float[] candFeat = new float[PostSimCandidateFeatures5_313.CandFeatureDim];
                 PostSimCandidateFeatures5_313.PostSimCandidateSummary psSummary;
-                PostSimCandidateFeatures5_313.ExtractCandidateFeatures(cs, actor, cand, candFeat, out psSummary);
+                PostSimCandidateFeatures5_313.ExtractCandidateFeatures(
+                    cs, actor, cand, candFeat, out psSummary, startEnergy, baselineAnyAllyLethal);
 
                 double preTotalScore = (scores != null && i < scores.Count) ? scores[i] : GetCachedTerminalBeamScore(cs, actor, startEnergy, cand);
                 double nnueRaw = 0.0;

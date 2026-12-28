@@ -1417,14 +1417,86 @@ namespace AiTeammate
             bool savesImminentLethal,
             bool allEnrageEnemiesDead)
         {
+            return ComputeEnrage4PTerminalPenaltyPure(
+                partySize,
+                isObserverOnly,
+                enrageSkillsPlayed,
+                enrageSkillsPlayed,
+                totalAliveEnrageAmt,
+                livingPlayers,
+                enemyAttackingHitsThisTurn,
+                isBossOrElite,
+                savesImminentLethal,
+                allEnrageEnemiesDead,
+                0.0,
+                0.0,
+                0,
+                false);
+        }
+
+        /// <summary>
+        /// v1.6.2 PR-A4: 4P Beam Leaf Enrage penalty with defensive survival attenuation.
+        /// Filler (non-blocking) Skills pay the full 4P Enrage tax; defensive Skills that block
+        /// real incoming damage attenuate strongly (and drop to 0 under high crisis / Vulnerable)
+        /// so 4P bots defend against TEST_SUBJECT instead of passing with unspent Energy.
+        /// </summary>
+        public static double ComputeEnrage4PTerminalPenaltyPure(
+            int partySize,
+            bool isObserverOnly,
+            int enrageSkillsPlayed,
+            int enrageFillerSkillsPlayed,
+            int totalAliveEnrageAmt,
+            int livingPlayers,
+            int enemyAttackingHitsThisTurn,
+            bool isBossOrElite,
+            bool savesImminentLethal,
+            bool allEnrageEnemiesDead,
+            double blockedDamageGain,
+            double preBlockUnblockedDamage,
+            int actorHp,
+            bool actorVulnerable)
+        {
             if (isObserverOnly || partySize < 2) return 0.0;
             if (enrageSkillsPlayed <= 0 || totalAliveEnrageAmt <= 0 || savesImminentLethal || allEnrageEnemiesDead)
             {
                 return 0.0;
             }
             int effPlayers = Math.Max(2, livingPlayers);
-            double perSkill = totalAliveEnrageAmt * (effPlayers * 4.5 + Math.Max(0, enemyAttackingHitsThisTurn) * 3.0 + (isBossOrElite ? 8.0 : 4.0));
-            return Math.Min(350.0, enrageSkillsPlayed * perSkill);
+            double perSkill = totalAliveEnrageAmt * (effPlayers * 3.5 + Math.Max(0, enemyAttackingHitsThisTurn) * 2.5 + (isBossOrElite ? 6.0 : 3.0));
+
+            int fillerSkills = Math.Max(0, Math.Min(enrageSkillsPlayed, enrageFillerSkillsPlayed));
+            int defSkills = Math.Max(0, enrageSkillsPlayed - fillerSkills);
+
+            double fillerPen = fillerSkills * perSkill;
+            double defPen = 0.0;
+            if (defSkills > 0)
+            {
+                if (preBlockUnblockedDamage <= 0.0 || blockedDamageGain <= 0.0)
+                {
+                    defPen = defSkills * perSkill;
+                }
+                else
+                {
+                    double blockCoverage = Math.Min(1.0, blockedDamageGain / Math.Max(1.0, preBlockUnblockedDamage));
+                    bool highCrisis = (actorHp > 0 && preBlockUnblockedDamage >= actorHp * 0.30) || actorVulnerable;
+                    if (highCrisis)
+                    {
+                        if (blockedDamageGain >= 8.0 || blockCoverage >= 0.40)
+                        {
+                            defPen = 0.0;
+                        }
+                        else
+                        {
+                            defPen = defSkills * perSkill * 0.15 * (1.0 - blockCoverage);
+                        }
+                    }
+                    else
+                    {
+                        defPen = defSkills * perSkill * 0.60 * Math.Max(0.15, 1.0 - 0.75 * blockCoverage);
+                    }
+                }
+            }
+            return Math.Min(300.0, fillerPen + defPen);
         }
 
         public static double ApplySplitSafetyRedlineAndClampPure(

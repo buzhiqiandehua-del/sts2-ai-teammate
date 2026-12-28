@@ -30,8 +30,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-SCHEMA_VER = "postsim_v1"
-CAND_DIM = 39
+SCHEMA_VER = "postsim_v2"
+CAND_DIM = 47
 CTX_DIM = 12
 CLIP_VAL = 5.0
 STD_EPS = 1e-4
@@ -82,6 +82,15 @@ CAND_FEATURE_NAMES: List[str] = [
     "ally_mean_block_post_norm",
     "team_block_gained_norm",
     "shared_debuff_burst_potential",
+    # (a5) v1.6.2 postsim_v2 tactical & anti-trap post-sim (8)
+    "effective_block_ratio",
+    "overblock_waste_norm",
+    "self_vulnerable_incoming_risk",
+    "multi_hit_incoming_ratio",
+    "artifact_wasted_debuff_cnt",
+    "enrage_triggered_str_gain",
+    "unspent_energy_ratio",
+    "teammate_lethal_saved_flag",
 ]
 
 CTX_FEATURE_NAMES: List[str] = [
@@ -426,6 +435,18 @@ class TrainConfig:
     alpha_train: float = 10.0
     temperature: float = 5.0
     seed: int = 42
+    device: str = "auto"
+
+
+def resolve_device(device_arg: str = "auto") -> torch.device:
+    arg = (device_arg or "auto").strip().lower()
+    if arg == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("--device cuda requested but CUDA is not available")
+        return torch.device("cuda")
+    if arg == "cpu":
+        return torch.device("cpu")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def _train_single_model(
@@ -440,24 +461,25 @@ def _train_single_model(
     fixed_epochs: Optional[int] = None,
     seed_offset: int = 0,
 ) -> Tuple[nn.Module, int]:
-    """Train a model on already-standardized arrays. Returns (model, best_epoch)."""
+    """Train a model on already-standardized arrays. Returns (model on CPU, best_epoch)."""
     set_seed(cfg.seed + seed_offset)
-    model = build_model(cfg.model_type, dropout=cfg.dropout)
+    dev = resolve_device(cfg.device)
+    model = build_model(cfg.model_type, dropout=cfg.dropout).to(dev)
 
-    t_cfa = torch.from_numpy(cf_a_tr)
-    t_cfb = torch.from_numpy(cf_b_tr)
-    t_ctx = torch.from_numpy(ctx_tr)
-    t_bdiff = torch.from_numpy(base_diff_tr.astype(np.float32))
-    t_y = torch.from_numpy(y_tr.astype(np.float32))
-    t_w = torch.from_numpy(w_tr.astype(np.float32))
+    t_cfa = torch.from_numpy(cf_a_tr).to(dev)
+    t_cfb = torch.from_numpy(cf_b_tr).to(dev)
+    t_ctx = torch.from_numpy(ctx_tr).to(dev)
+    t_bdiff = torch.from_numpy(base_diff_tr.astype(np.float32)).to(dev)
+    t_y = torch.from_numpy(y_tr.astype(np.float32)).to(dev)
+    t_w = torch.from_numpy(w_tr.astype(np.float32)).to(dev)
 
     if val_bundle is not None:
-        v_cfa = torch.from_numpy(val_bundle[0])
-        v_cfb = torch.from_numpy(val_bundle[1])
-        v_ctx = torch.from_numpy(val_bundle[2])
-        v_bdiff = torch.from_numpy(val_bundle[3].astype(np.float32))
-        v_y = torch.from_numpy(val_bundle[4].astype(np.float32))
-        v_w = torch.from_numpy(val_bundle[5].astype(np.float32))
+        v_cfa = torch.from_numpy(val_bundle[0]).to(dev)
+        v_cfb = torch.from_numpy(val_bundle[1]).to(dev)
+        v_ctx = torch.from_numpy(val_bundle[2]).to(dev)
+        v_bdiff = torch.from_numpy(val_bundle[3].astype(np.float32)).to(dev)
+        v_y = torch.from_numpy(val_bundle[4].astype(np.float32)).to(dev)
+        v_w = torch.from_numpy(val_bundle[5].astype(np.float32)).to(dev)
 
     if cfg.model_type == "linear_diff":
         # Strictly convex L2-regularized objective: solve to exact global optimum via L-BFGS
@@ -476,7 +498,7 @@ def _train_single_model(
                 raise ValueError(f"Unknown loss_mode: {cfg.loss_mode}")
             loss_vec = F.binary_cross_entropy_with_logits(logit, t_y, reduction="none")
             data_loss = torch.mean(loss_vec * t_w)
-            l2_pen = torch.tensor(0.0, dtype=torch.float32)
+            l2_pen = torch.tensor(0.0, dtype=torch.float32, device=dev)
             for name, param in model.named_parameters():
                 if "bias" not in name:
                     l2_pen = l2_pen + torch.sum(param * param)
@@ -486,7 +508,7 @@ def _train_single_model(
 
         optimizer.step(closure)
         model.eval()
-        return model, 1
+        return model.cpu(), 1
 
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
 
@@ -511,7 +533,7 @@ def _train_single_model(
 
         loss_vec = F.binary_cross_entropy_with_logits(logit, t_y, reduction="none")
         data_loss = torch.mean(loss_vec * t_w)
-        l2_pen = torch.tensor(0.0, dtype=torch.float32)
+        l2_pen = torch.tensor(0.0, dtype=torch.float32, device=dev)
         for name, param in model.named_parameters():
             if "bias" not in name:
                 l2_pen = l2_pen + torch.sum(param * param)
@@ -535,13 +557,14 @@ def _train_single_model(
             if vloss < best_val_loss - 1e-5:
                 best_val_loss = vloss
                 best_epoch = ep
-                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 no_improve = 0
             else:
                 no_improve += 1
                 if no_improve >= cfg.patience:
                     break
 
+    model = model.cpu()
     if best_state is not None:
         model.load_state_dict(best_state)
     model.eval()
@@ -1034,7 +1057,10 @@ def main() -> None:
         help="Output directory for candidate JSON and CV report",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     args = parser.parse_args()
+    dev_resolved = resolve_device(args.device)
+    print(f"Using device: {dev_resolved} (requested={args.device})")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1054,17 +1080,17 @@ def main() -> None:
     # Fair same-fold comparison matrix across 3 capacities x 2 loss modes x 2 weight schemes
     configs: List[Tuple[str, TrainConfig]] = [
         # Primary: Residual Pairwise Bradley-Terry Loss + clipped_linear weight
-        ("A_Linear_ResBT_clip", TrainConfig("linear_diff", "residual_bt", "clipped_linear", lr=5e-3, l2_reg=0.8, dropout=0.0, alpha_train=10.0, temperature=5.0, seed=args.seed)),
-        ("B_MLP16_ResBT_clip", TrainConfig("siamese_mlp_16", "residual_bt", "clipped_linear", lr=5e-3, l2_reg=0.15, dropout=0.25, alpha_train=10.0, temperature=5.0, seed=args.seed)),
-        ("C_MLP32_16_ResBT_clip", TrainConfig("siamese_mlp_32_16", "residual_bt", "clipped_linear", lr=5e-3, l2_reg=0.15, dropout=0.30, alpha_train=10.0, temperature=5.0, seed=args.seed)),
+        ("A_Linear_ResBT_clip", TrainConfig("linear_diff", "residual_bt", "clipped_linear", lr=5e-3, l2_reg=0.8, dropout=0.0, alpha_train=10.0, temperature=5.0, seed=args.seed, device=args.device)),
+        ("B_MLP16_ResBT_clip", TrainConfig("siamese_mlp_16", "residual_bt", "clipped_linear", lr=5e-3, l2_reg=0.15, dropout=0.25, alpha_train=10.0, temperature=5.0, seed=args.seed, device=args.device)),
+        ("C_MLP32_16_ResBT_clip", TrainConfig("siamese_mlp_32_16", "residual_bt", "clipped_linear", lr=5e-3, l2_reg=0.15, dropout=0.30, alpha_train=10.0, temperature=5.0, seed=args.seed, device=args.device)),
         # Control 1: Pure Pairwise Loss + Inner-CV Alpha Search (clipped_linear)
-        ("A_Linear_PurePW_clip", TrainConfig("linear_diff", "pure_pairwise", "clipped_linear", lr=5e-3, l2_reg=0.25, dropout=0.0, seed=args.seed)),
-        ("B_MLP16_PurePW_clip", TrainConfig("siamese_mlp_16", "pure_pairwise", "clipped_linear", lr=5e-3, l2_reg=0.10, dropout=0.25, seed=args.seed)),
-        ("C_MLP32_16_PurePW_clip", TrainConfig("siamese_mlp_32_16", "pure_pairwise", "clipped_linear", lr=5e-3, l2_reg=0.10, dropout=0.30, seed=args.seed)),
+        ("A_Linear_PurePW_clip", TrainConfig("linear_diff", "pure_pairwise", "clipped_linear", lr=5e-3, l2_reg=0.25, dropout=0.0, seed=args.seed, device=args.device)),
+        ("B_MLP16_PurePW_clip", TrainConfig("siamese_mlp_16", "pure_pairwise", "clipped_linear", lr=5e-3, l2_reg=0.10, dropout=0.25, seed=args.seed, device=args.device)),
+        ("C_MLP32_16_PurePW_clip", TrainConfig("siamese_mlp_32_16", "pure_pairwise", "clipped_linear", lr=5e-3, l2_reg=0.10, dropout=0.30, seed=args.seed, device=args.device)),
         # Control 2: Residual BT with log1p(|delta_cost|) weights
-        ("A_Linear_ResBT_log1p", TrainConfig("linear_diff", "residual_bt", "log1p", lr=5e-3, l2_reg=0.8, dropout=0.0, alpha_train=10.0, temperature=5.0, seed=args.seed)),
-        ("B_MLP16_ResBT_log1p", TrainConfig("siamese_mlp_16", "residual_bt", "log1p", lr=5e-3, l2_reg=0.15, dropout=0.25, alpha_train=10.0, temperature=5.0, seed=args.seed)),
-        ("C_MLP32_16_ResBT_log1p", TrainConfig("siamese_mlp_32_16", "residual_bt", "log1p", lr=5e-3, l2_reg=0.15, dropout=0.30, alpha_train=10.0, temperature=5.0, seed=args.seed)),
+        ("A_Linear_ResBT_log1p", TrainConfig("linear_diff", "residual_bt", "log1p", lr=5e-3, l2_reg=0.8, dropout=0.0, alpha_train=10.0, temperature=5.0, seed=args.seed, device=args.device)),
+        ("B_MLP16_ResBT_log1p", TrainConfig("siamese_mlp_16", "residual_bt", "log1p", lr=5e-3, l2_reg=0.15, dropout=0.25, alpha_train=10.0, temperature=5.0, seed=args.seed, device=args.device)),
+        ("C_MLP32_16_ResBT_log1p", TrainConfig("siamese_mlp_32_16", "residual_bt", "log1p", lr=5e-3, l2_reg=0.15, dropout=0.30, alpha_train=10.0, temperature=5.0, seed=args.seed, device=args.device)),
     ]
 
     results: Dict[str, Any] = {}

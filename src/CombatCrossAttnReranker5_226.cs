@@ -1297,7 +1297,7 @@ namespace AiTeammate
             return top0StrictlyBetter && candTotalBlock > top0TotalBlock;
         }
 
-        private static double ComputeNodeNonBlockUtilityValue(LearnedValueStore.SimCombatOverlay sim)
+        internal static double ComputeNodeNonBlockUtilityValue(LearnedValueStore.SimCombatOverlay sim)
         {
             if (sim == null) return 0.0;
             return sim.SimAllySupportValue
