@@ -11,7 +11,7 @@
 
 ## v1.6.2 更新说明（4P 战术修复 + 附魔/火堆/海克斯联机屏障 + postsim_v2 底层设施）
 
-本次更新为**稳定性与 4 人联机战术修复版本**（适配游戏版本 `0.113.0`）；全部 5 份 `mod/*.json` 冻结权重与 `v1.6.1` **100% 比特一致**。
+本次更新为**稳定性与 4 人联机战术修复版本**（适配游戏版本 `0.113.0` 及以上）；全部 5 份 `mod/*.json` 冻结权重与 `v1.6.1` **100% 比特一致**。
 
 1. **4P 联机战术优化（PR-A4 / PR-A4.1）**
    - 优化激怒（Enrage）场景下危机防御技能与填充技能的惩罚判定；
@@ -411,7 +411,7 @@
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
 
 ### What's New in v1.6.2 (4P Tactical Fixes + Enchantment/Rest-Site/Hextech Barriers + postsim_v2 Infrastructure)
-Stability and 4-player co-op tactical update (game version `0.113.0`); all 5 frozen `mod/*.json` weight/score files remain **100% bit-identical** to `v1.6.1`.
+Stability and 4-player co-op tactical update (game version `0.113.0+`); all 5 frozen `mod/*.json` weight/score files remain **100% bit-identical** to `v1.6.1`.
 1. **4P Tactical Fixes (PR-A4 / PR-A4.1)**:
    - Refined Enrage penalties for crisis defensive vs. filler skills, enforced Artifact debuff-potion veto checks, improved Decimillipede focus-fire scoring, and reverted the over-aggressive potion unlock to prevent Act 2 Boss potion drain.
 2. **Enchantment, Rest-Site & Hextech Co-op Fixes (PR-A5)**:
