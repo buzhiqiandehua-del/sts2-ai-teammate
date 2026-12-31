@@ -5552,12 +5552,39 @@ namespace AiTeammate
             double p1HpRatio = (p1 != null && p1.Creature != null && p1.Creature.MaxHp > 0)
                 ? ((double)p1.Creature.CurrentHp / p1.Creature.MaxHp)
                 : 1.0;
-            double p2HpRatio = (p2 != null && p2.Creature != null && p2.Creature.MaxHp > 0)
-                ? ((double)p2.Creature.CurrentHp / p2.Creature.MaxHp)
-                : 1.0;
-            double teamMinHpRatio = p2 != null ? Math.Min(p1HpRatio, p2HpRatio) : p1HpRatio;
-            double teamAvgHpRatio = p2 != null ? 0.5 * (p1HpRatio + p2HpRatio) : p1HpRatio;
-            int teamGold = (p1 != null ? p1.Gold : 0) + (p2 != null ? p2.Gold : 0);
+            double teamMinHpRatio = 1.0;
+            double teamAvgHpRatio = 1.0;
+            int teamGold = 0;
+            int alivePartyCount = 0;
+            double hpRatioSum = 0.0;
+            if (rs.Players != null)
+            {
+                for (int pi = 0; pi < rs.Players.Count; pi++)
+                {
+                    Player pl = rs.Players[pi];
+                    if (pl == null) continue;
+                    teamGold += pl.Gold;
+                    if (pl.Creature != null && pl.Creature.IsAlive && pl.Creature.MaxHp > 0)
+                    {
+                        double ratio = (double)pl.Creature.CurrentHp / (double)pl.Creature.MaxHp;
+                        if (alivePartyCount == 0 || ratio < teamMinHpRatio)
+                        {
+                            teamMinHpRatio = ratio;
+                        }
+                        hpRatioSum += ratio;
+                        alivePartyCount++;
+                    }
+                }
+            }
+            if (alivePartyCount > 0)
+            {
+                teamAvgHpRatio = hpRatioSum / (double)alivePartyCount;
+            }
+            else
+            {
+                teamMinHpRatio = p1HpRatio;
+                teamAvgHpRatio = p1HpRatio;
+            }
             int relicCount = 0;
             int upgradedOrAddedCount = 0;
             if (rs.Players != null)
@@ -5639,14 +5666,41 @@ namespace AiTeammate
                         questCtx.SpoilsJustCollected = !anyoneSpoils && p1 != null && p1.Gold >= 500;
                     }
                     catch { questCtx = null; }
+                    int partyCount = (rs.Players != null) ? rs.Players.Count : 1;
+                    bool vetoEliteByGuard = AlphaDefectMacroEngine.ShouldVetoEliteRoutePure(
+                        actIdx, teamAvgHpRatio, teamMinHpRatio, partyCount);
+                    bool hasNonEliteChild = false;
+                    if (vetoEliteByGuard)
+                    {
+                        for (int ci = 0; ci < travelableList.Count; ci++)
+                        {
+                            if (travelableList[ci] != null && travelableList[ci].PointType != MapPointType.Elite)
+                            {
+                                hasNonEliteChild = true;
+                                break;
+                            }
+                        }
+                    }
+                    int skippedElites = 0;
                     foreach (MapPoint child in travelableList)
                     {
+                        if (vetoEliteByGuard && hasNonEliteChild && child.PointType == MapPointType.Elite)
+                        {
+                            skippedElites++;
+                            continue;
+                        }
                         GlobalMapNodeSpec spec = BuildGlobalMapSubgraph(child, graphCache, questCtx);
                         if (spec != null)
                         {
                             specToPoint[spec] = child;
                             firstSpecs.Add(spec);
                         }
+                    }
+                    if (skippedElites > 0)
+                    {
+                        LogInfo(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "[AiTeammate][AutoClimb] low-hp-elite-veto act={0} floor={1} party={2} avgHp={3:F2} minHp={4:F2} skippedElites={5}",
+                            actIdx, rs.TotalFloor, partyCount, teamAvgHpRatio, teamMinHpRatio, skippedElites));
                     }
                     if (firstSpecs.Count > 0)
                     {

@@ -4900,37 +4900,123 @@ namespace AiTeammate
 
                 if (MatchesAnyCardId(idUpper, CoopEnergyDrawCards))
                 {
-                    int mateHand = (aliveTeammate.PlayerCombatState != null && aliveTeammate.PlayerCombatState.Hand != null && aliveTeammate.PlayerCombatState.Hand.Cards != null)
-                        ? aliveTeammate.PlayerCombatState.Hand.Cards.Count : 0;
+                    Player bestDrawMate = aliveTeammate;
+                    int bestDrawHand = -1;
+                    bool bestDrawNotEnded = false;
+                    int bestDrawHp = -1;
+                    if (cs.Players != null)
+                    {
+                        CombatManager cmInst = null;
+                        try { cmInst = CombatManager.Instance; } catch { cmInst = null; }
+                        for (int pi = 0; pi < cs.Players.Count; pi++)
+                        {
+                            Player pl = cs.Players[pi];
+                            if (pl == null || pl == actor || pl.Creature == null || !pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                            int plHand = (pl.PlayerCombatState != null && pl.PlayerCombatState.Hand != null && pl.PlayerCombatState.Hand.Cards != null)
+                                ? pl.PlayerCombatState.Hand.Cards.Count : 0;
+                            bool plNotEnded = true;
+                            if (cmInst != null)
+                            {
+                                try { plNotEnded = !cmInst.IsPlayerReadyToEndTurn(pl); } catch { plNotEnded = true; }
+                            }
+                            int plHp = pl.Creature.CurrentHp;
+                            if (bestDrawHand < 0
+                                || plHand > bestDrawHand
+                                || (plHand == bestDrawHand && (plNotEnded && !bestDrawNotEnded))
+                                || (plHand == bestDrawHand && plNotEnded == bestDrawNotEnded && plHp > bestDrawHp))
+                            {
+                                bestDrawMate = pl;
+                                bestDrawHand = plHand;
+                                bestDrawNotEnded = plNotEnded;
+                                bestDrawHp = plHp;
+                            }
+                        }
+                    }
+                    int mateHand = bestDrawHand >= 0 ? bestDrawHand : 0;
                     int selfHand = (actor != null && actor.PlayerCombatState != null && actor.PlayerCombatState.Hand != null && actor.PlayerCombatState.Hand.Cards != null)
                         ? actor.PlayerCombatState.Hand.Cards.Count : 0;
-                    if (mateHand > 0 && (mateHand >= selfHand || isMpOnly))
+                    if (bestDrawMate != null && bestDrawMate.Creature != null && mateHand > 0 && (mateHand >= selfHand || isMpOnly))
                     {
                         coopTargetBonus += 22.0 + (isMpOnly ? 16.0 : 0.0);
-                        return aliveTeammate.Creature;
+                        return bestDrawMate.Creature;
                     }
-                    return selfCr ?? aliveTeammate.Creature;
+                    return selfCr ?? (bestDrawMate != null && bestDrawMate.Creature != null ? bestDrawMate.Creature : aliveTeammate.Creature);
+                }
+
+                // Scan all living teammates to find the most endangered ally (for CoopBlockHealCards and fallback)
+                Player bestDefMate = aliveTeammate;
+                bool bestDefDying = false;
+                double bestDefMargin = double.MaxValue;
+                if (cs.Players != null)
+                {
+                    for (int pi = 0; pi < cs.Players.Count; pi++)
+                    {
+                        Player pl = cs.Players[pi];
+                        if (pl == null || pl == actor || pl.Creature == null || !pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                        double incomingToPl = 0.0;
+                        if (cs.Enemies != null)
+                        {
+                            for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                            {
+                                Creature en = cs.Enemies[ei];
+                                if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                                incomingToPl += Math.Max(0.0, LearnedValueStore.GetEnemyIntentIncoming(cs, en, pl));
+                            }
+                        }
+                        int plBlk = Math.Max(0, pl.Creature.Block);
+                        double unblockedThreat = Math.Max(0.0, incomingToPl - plBlk);
+                        bool plDying = unblockedThreat >= pl.Creature.CurrentHp;
+                        double plMargin = pl.Creature.CurrentHp + plBlk - unblockedThreat;
+                        if (bestDefMargin == double.MaxValue
+                            || (plDying && !bestDefDying)
+                            || (plDying == bestDefDying && plMargin < bestDefMargin))
+                        {
+                            bestDefMate = pl;
+                            bestDefDying = plDying;
+                            bestDefMargin = plMargin;
+                        }
+                    }
                 }
 
                 if (MatchesAnyCardId(idUpper, CoopBlockHealCards))
                 {
-                    int selfEff = selfCr != null ? (selfCr.CurrentHp + Math.Max(0, selfCr.Block)) : int.MaxValue;
-                    int mateEff = aliveTeammate.Creature.CurrentHp + Math.Max(0, aliveTeammate.Creature.Block);
-                    if (mateEff < selfEff)
+                    bool selfDying = false;
+                    double selfMargin = double.MaxValue;
+                    if (selfCr != null && actor != null)
+                    {
+                        double incomingToSelf = 0.0;
+                        if (cs.Enemies != null)
+                        {
+                            for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                            {
+                                Creature en = cs.Enemies[ei];
+                                if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                                incomingToSelf += Math.Max(0.0, LearnedValueStore.GetEnemyIntentIncoming(cs, en, actor));
+                            }
+                        }
+                        int selfBlk = Math.Max(0, selfCr.Block);
+                        double selfUnblocked = Math.Max(0.0, incomingToSelf - selfBlk);
+                        selfDying = selfUnblocked >= selfCr.CurrentHp;
+                        selfMargin = selfCr.CurrentHp + selfBlk - selfUnblocked;
+                    }
+                    bool mateMoreCritical = (selfCr == null)
+                        || (bestDefDying && !selfDying)
+                        || (bestDefDying == selfDying && bestDefMargin < selfMargin);
+                    if (mateMoreCritical && bestDefMate != null && bestDefMate.Creature != null)
                     {
                         coopTargetBonus += 14.0 + (isMpOnly ? 16.0 : 0.0);
-                        return aliveTeammate.Creature;
+                        return bestDefMate.Creature;
                     }
                     if (isMpOnly) coopTargetBonus += 16.0;
-                    return selfCr ?? aliveTeammate.Creature;
+                    return selfCr ?? (bestDefMate != null && bestDefMate.Creature != null ? bestDefMate.Creature : aliveTeammate.Creature);
                 }
 
                 if (isMpOnly)
                 {
                     coopTargetBonus += 16.0;
-                    return aliveTeammate.Creature;
+                    return (bestDefMate != null && bestDefMate.Creature != null) ? bestDefMate.Creature : aliveTeammate.Creature;
                 }
-                return aliveTeammate.Creature;
+                return (bestDefMate != null && bestDefMate.Creature != null) ? bestDefMate.Creature : aliveTeammate.Creature;
             }
 
             return null;

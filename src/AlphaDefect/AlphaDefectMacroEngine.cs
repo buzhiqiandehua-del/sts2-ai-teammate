@@ -357,6 +357,7 @@ namespace AiTeammate.AlphaDefect
                         totalCardBonus *= 0.50;
                     }
                     double foolGuard = 0.0;
+                    double foolFocus = 0.0;
                     if (isFoolDraft)
                     {
                         string foolTok = FoolSemantics5_196.NormalizeCardToken(
@@ -366,18 +367,30 @@ namespace AiTeammate.AlphaDefect
                             totalCardBonus = ComputeCoopFoolSupportBonusCapPure(totalCardBonus, draftScale, ownedCopies);
                         }
                         foolGuard = ComputeCoopFoolDraftGuardPure(foolTok, foolHasConverter, draftScale);
-                        totalCardBonus += foolGuard;
+                        double policyEvalScore = FoolDraftPolicy5_199.EvaluateLive(candCard, player, runState);
+                        double rawFoolFocus = ComputeCoopFoolFocusLogitBiasPure(policyEvalScore, draftScale);
+                        if (foolGuard < 0.0 && policyEvalScore < 0.0)
+                        {
+                            double combinedNeg = (rawFoolFocus < foolGuard) ? rawFoolFocus : foolGuard;
+                            foolFocus = combinedNeg - foolGuard;
+                            totalCardBonus += combinedNeg;
+                        }
+                        else
+                        {
+                            foolFocus = rawFoolFocus;
+                            totalCardBonus += foolGuard + foolFocus;
+                        }
                     }
                     if (Math.Abs(totalCardBonus) > 1e-6)
                     {
                         double adjLg = lg + totalCardBonus;
                         BattleTraceRecorder.SafePrint(string.Format(
                             System.Globalization.CultureInfo.InvariantCulture,
-                            "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} char={1} card={2} owned={3} raw={4:F2} std={5:F2} scale={6:F2} bonus={7:+0.00;-0.00;0.00} profile=+{8:F2} foolGuard={9:+0.00;-0.00;0.00} adj={10:F2}",
+                            "[AiTeammate][AlphaDefect] coop-draft-bonus P{0} char={1} card={2} owned={3} raw={4:F2} std={5:F2} scale={6:F2} bonus={7:+0.00;-0.00;0.00} profile=+{8:F2} foolGuard={9:+0.00;-0.00;0.00} foolFocus={10:+0.00;-0.00;0.00} adj={11:F2}",
                             player != null ? player.NetId : 0UL,
                             draftCharId,
                             candCard != null && candCard.Id != null ? candCard.Id.Entry : "unknown",
-                            ownedCopies, lg, draftStd, draftScale, totalCardBonus, profileBonus, foolGuard, adjLg));
+                            ownedCopies, lg, draftStd, draftScale, totalCardBonus, profileBonus, foolGuard, foolFocus, adjLg));
                         if (profileBonus > 0.0)
                         {
                             BattleTraceRecorder.SafePrint(string.Format(
@@ -1381,6 +1394,8 @@ namespace AiTeammate.AlphaDefect
 
                 bool hasHighValueOffer = false;
                 bool hasDirectResidualOffer = false;
+                bool hasAffordableRelicInShop = false;
+                int minAffordableRelicCost = int.MaxValue;
                 for (int c = 0; c < affordableOrig.Count && c < raw.AllLogits.Length; c++)
                 {
                     AlphaDefectMacroObs.ShopOfferItem it = offers[affordableOrig[c]];
@@ -1392,6 +1407,15 @@ namespace AiTeammate.AlphaDefect
                     }
                     else if (it.Category == 2 && it.Relic != null)
                     {
+                        if (it.Cost > 0 && it.Cost <= gold)
+                        {
+                            hasAffordableRelicInShop = true;
+                            if (it.Cost < minAffordableRelicCost) minAffordableRelicCost = it.Cost;
+                            if (ComputeCoopShopRelicLogitBonusPure(it.Cost, gold, shopActIdx, shopScale) > 0.0)
+                            {
+                                hasDirectResidualOffer = true;
+                            }
+                        }
                         if (raw.AllLogits[c] >= leaveRawLogit - 1.60 * shopScale)
                         {
                             hasHighValueOffer = true;
@@ -1442,6 +1466,11 @@ namespace AiTeammate.AlphaDefect
                             {
                                 lg += removalBonus;
                             }
+                            else if (it.Category == 2 && it.Relic != null)
+                            {
+                                double relicBonus = ComputeCoopShopRelicLogitBonusPure(it.Cost, gold, shopActIdx, shopScale);
+                                if (relicBonus > 0.0) lg += relicBonus;
+                            }
                             else if (it.Category == 3 && it.Potion != null && hasOpenPot)
                             {
                                 string pTok = (it.Potion.Id != null && !string.IsNullOrEmpty(it.Potion.Id.Entry))
@@ -1450,12 +1479,24 @@ namespace AiTeammate.AlphaDefect
                                 double potBonus = ComputeCoopShopBossPotionLogitBonusPure(pTok, shopActIdx, hasOpenPot, shopScale);
                                 if (potBonus > 0.0) lg += potBonus;
                             }
-                            else if (applyLeavePenalty && it.Category == 1 && it.Card != null)
+                            else if (it.Category == 1 && it.Card != null)
                             {
                                 int ownedShopCopies;
                                 double cb = ComputeCoopDraftLogitBonus(player, runState, it.Card, out ownedShopCopies) * shopScale;
                                 double pb = ComputeTeamProfileDraftBonus(shopProfile, runState, it.Card, shopScale);
-                                if (cb > 0.0 || pb > 0.0) lg += Math.Min(1.20 * shopScale, (cb + pb) * 0.40);
+                                bool cardHasCoopOrProfileBonus = (cb > 0.0 || pb > 0.0);
+                                if (applyLeavePenalty && cardHasCoopOrProfileBonus)
+                                {
+                                    lg += Math.Min(1.20 * shopScale, (cb + pb) * 0.40);
+                                }
+                                double antiSiphon = ComputeCoopShopCardAntiSiphonPenaltyPure(
+                                    hasAffordableRelicInShop,
+                                    cardHasCoopOrProfileBonus,
+                                    gold,
+                                    it.Cost,
+                                    minAffordableRelicCost,
+                                    shopScale);
+                                if (antiSiphon < 0.0) lg += antiSiphon;
                             }
                         }
                         if (lg > bestShopLogit)
@@ -1470,9 +1511,9 @@ namespace AiTeammate.AlphaDefect
                         : "LEAVE";
                     BattleTraceRecorder.SafePrint(string.Format(
                         System.Globalization.CultureInfo.InvariantCulture,
-                        "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} act={2} deck={3} curse={4} remBonus=+{5:F2} std={6:F2} scale={7:F2} leaveRaw={8:F2} leaveAdj={9:F2} flipped={10} picked={11}",
+                        "[AiTeammate][AlphaDefect] coop-shop-leave-bias P{0} gold={1} act={2} deck={3} curse={4} remBonus=+{5:F2} std={6:F2} scale={7:F2} leaveRaw={8:F2} leaveAdj={9:F2} flipped={10} picked={11} hasRelic={12}",
                         player != null ? player.NetId : 0UL,
-                        gold, shopActIdx, shopDeckSize, shopHasCurse, removalBonus, shopStd, shopScale, leaveRawLogit, adjLeaveLogit, flipped, pickedDbg ?? "unknown"));
+                        gold, shopActIdx, shopDeckSize, shopHasCurse, removalBonus, shopStd, shopScale, leaveRawLogit, adjLeaveLogit, flipped, pickedDbg ?? "unknown", hasAffordableRelicInShop));
                     chosenCandIdx = bestShopCand;
                     chosenCandLogit = bestShopLogit;
                 }
@@ -1822,26 +1863,32 @@ namespace AiTeammate.AlphaDefect
 
             if (voterCount == 0) return Fail("no-active-ai-voters");
 
-            // #5.252 Task 3: Act 1 Low-HP 2P+ Elite Guard (< 58% team avg HP) when a non-Elite path exists
+            // #5.252 + v1.7.0-alpha5a M3: Act 1/2/3 Low-HP 2P+ Elite Guard when a non-Elite path exists
             bool vetoElites = false;
             double teamAvgHpRatio = 1.0;
-            if (runState != null && runState.CurrentActIndex == 0 && runState.Players != null && runState.Players.Count >= 2)
+            double teamMinHpRatio = 1.0;
+            int mapActIndex = (runState != null) ? runState.CurrentActIndex : 0;
+            if (runState != null && runState.Players != null && runState.Players.Count >= 2)
             {
                 double hpSum = 0.0;
+                double minRatio = 1.0;
                 int aliveCnt = 0;
                 for (int pi = 0; pi < runState.Players.Count; pi++)
                 {
                     Player pl = runState.Players[pi];
                     if (pl != null && pl.Creature != null && pl.Creature.IsAlive && pl.Creature.MaxHp > 0)
                     {
-                        hpSum += (double)pl.Creature.CurrentHp / (double)pl.Creature.MaxHp;
+                        double ratio = (double)pl.Creature.CurrentHp / (double)pl.Creature.MaxHp;
+                        hpSum += ratio;
+                        if (ratio < minRatio) minRatio = ratio;
                         aliveCnt++;
                     }
                 }
                 if (aliveCnt > 0)
                 {
                     teamAvgHpRatio = hpSum / aliveCnt;
-                    if (teamAvgHpRatio < 0.58)
+                    teamMinHpRatio = minRatio;
+                    if (ShouldVetoEliteRoutePure(mapActIndex, teamAvgHpRatio, teamMinHpRatio, runState.Players.Count))
                     {
                         for (int i = 0; i < n; i++)
                         {
@@ -1886,7 +1933,7 @@ namespace AiTeammate.AlphaDefect
             consensus.ChosenLabel = travelableNodes[bestNode] != null ? travelableNodes[bestNode].PointType.ToString() : "unknown";
             consensusSummary = string.Format(CultureInfo.InvariantCulture, "voters={0}{1} [{2}]",
                 voterCount,
-                vetoElites ? string.Format(CultureInfo.InvariantCulture, " act1_low_hp_elite_guard(hp={0:F2})", teamAvgHpRatio) : "",
+                vetoElites ? string.Format(CultureInfo.InvariantCulture, " act{0}_low_hp_elite_guard(avg={1:F2},min={2:F2})", mapActIndex + 1, teamAvgHpRatio, teamMinHpRatio) : "",
                 string.Join(", ", voterLogs.ToArray()));
             if (firstVoter != null) SetLastAttribution(firstVoter, consensus);
             return consensus;
@@ -2245,6 +2292,57 @@ namespace AiTeammate.AlphaDefect
             if (FoolDraftPolicy5_199.IsDualSadnessJoyGenerator(u))
             {
                 return -0.90 * draftScale;
+            }
+            return 0.0;
+        }
+
+        public static double ComputeCoopFoolFocusLogitBiasPure(double policyEvalScore, double draftScale)
+        {
+            if (draftScale <= 0.0 || Math.Abs(policyEvalScore) < 1e-6) return 0.0;
+            double rawBias = (policyEvalScore / 22.0) * draftScale;
+            double cap = 1.20 * draftScale;
+            if (rawBias > cap) return cap;
+            if (rawBias < -cap) return -cap;
+            return rawBias;
+        }
+
+        public static bool ShouldVetoEliteRoutePure(int actIndex, double teamAvgHpRatio, double teamMinHpRatio, int partySize)
+        {
+            if (partySize < 2 || actIndex < 0) return false;
+            if (actIndex == 0) return teamAvgHpRatio < 0.58;
+            if (actIndex == 1) return teamAvgHpRatio < 0.62 || teamMinHpRatio < 0.42;
+            return teamAvgHpRatio < 0.58 || teamMinHpRatio < 0.35;
+        }
+
+        public static double ComputeCoopShopRelicLogitBonusPure(
+            int relicCost,
+            int playerGold,
+            int actIndex,
+            double shopScale)
+        {
+            if (shopScale <= 0.0 || relicCost <= 0 || relicCost > playerGold) return 0.0;
+            double bonus = (actIndex <= 0) ? 0.95 : ((actIndex == 1) ? 1.15 : 0.85);
+            if (relicCost <= 180)
+            {
+                bonus += 0.25;
+            }
+            if (bonus > 1.40) bonus = 1.40;
+            return bonus * shopScale;
+        }
+
+        public static double ComputeCoopShopCardAntiSiphonPenaltyPure(
+            bool hasAffordableRelicInShop,
+            bool cardHasCoopOrProfileBonus,
+            int playerGold,
+            int cardCost,
+            int minAffordableRelicCost,
+            double shopScale)
+        {
+            if (shopScale <= 0.0 || !hasAffordableRelicInShop || cardHasCoopOrProfileBonus) return 0.0;
+            if (minAffordableRelicCost <= 0) return 0.0;
+            if ((playerGold - cardCost) < minAffordableRelicCost)
+            {
+                return -0.55 * shopScale;
             }
             return 0.0;
         }

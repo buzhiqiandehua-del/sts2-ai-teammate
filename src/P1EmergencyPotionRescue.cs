@@ -178,6 +178,40 @@ namespace AiTeammate
             return netHpLoss >= heavyDmgThreshold && postHp <= lowHpThreshold;
         }
 
+        public static bool ShouldAllowEmergencyRescueForTargetPure(
+            bool isHeadless4P,
+            bool targetIsHuman,
+            int targetCurrentHp,
+            int targetMaxHp,
+            int targetCurrentBlock,
+            int targetIncomingDamage,
+            bool isEliteOrBoss,
+            bool isAct3FirstOfDoubleBoss)
+        {
+            if (targetCurrentHp <= 0 || targetIncomingDamage <= 0) return false;
+            if (!isHeadless4P && !targetIsHuman) return false;
+
+            int effectiveHp = targetCurrentHp + Math.Max(0, targetCurrentBlock);
+            bool isLethal = targetIncomingDamage >= effectiveHp;
+
+            if (isAct3FirstOfDoubleBoss)
+            {
+                return isLethal;
+            }
+
+            if (isHeadless4P && !targetIsHuman)
+            {
+                return isLethal;
+            }
+
+            return IsP1InEmergencyCrisis(
+                targetCurrentHp,
+                targetMaxHp,
+                targetCurrentBlock,
+                targetIncomingDamage,
+                isEliteOrBoss);
+        }
+
         public static RescueDecision EvaluateRescueFromSnapshot(
             bool allowMode,
             bool p1Alive,
@@ -454,16 +488,35 @@ namespace AiTeammate
 
             try
             {
-                // M2 Module 3: Evaluate ALL living human players (Host P1 + remote humans),
-                // picking the human in the most critical danger instead of hardcoding Players[0].
-                List<Player> livingHumans = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
-                if (livingHumans.Count == 0 && cs.Players[0] != null && cs.Players[0].Creature != null && cs.Players[0].Creature.IsAlive && !LocalSquadManager5_209.IsAiBot(cs.Players[0]))
+                bool isHeadlessCoop = HeadlessClimbRuntime.IsHeadlessActive && cs.Players.Count >= 2;
+                List<Player> candidateTargets;
+                if (isHeadlessCoop)
                 {
-                    livingHumans.Add(cs.Players[0]);
+                    // v1.7.0-alpha5a M2: Headless 2P-4P symmetric emergency rescue covers all living players (P1..P4).
+                    candidateTargets = new List<Player>(cs.Players.Count);
+                    for (int pi = 0; pi < cs.Players.Count; pi++)
+                    {
+                        Player p = cs.Players[pi];
+                        if (p != null && p.Creature != null && p.Creature.IsAlive && p.Creature.CurrentHp > 0)
+                        {
+                            candidateTargets.Add(p);
+                        }
+                    }
                 }
-                if (livingHumans.Count == 0) return false;
+                else
+                {
+                    // M2 Module 3: Evaluate ALL living human players (Host P1 + remote humans),
+                    // picking the human in the most critical danger instead of hardcoding Players[0].
+                    candidateTargets = LocalSquadManager5_209.GetLivingHumanPlayers(cs);
+                    if (candidateTargets.Count == 0 && cs.Players[0] != null && cs.Players[0].Creature != null && cs.Players[0].Creature.IsAlive && !LocalSquadManager5_209.IsAiBot(cs.Players[0]))
+                    {
+                        candidateTargets.Add(cs.Players[0]);
+                    }
+                }
+                if (candidateTargets.Count == 0) return false;
 
                 bool isEliteOrBoss = IsCurrentRoomEliteOrBoss();
+                bool isAct3FirstOfDoubleBoss = IsCurrentRoomAct3FirstOfDoubleBoss();
                 Player endangeredHuman = null;
                 bool endangeredReady = false;
                 int endangeredEnergy = 0;
@@ -478,9 +531,9 @@ namespace AiTeammate
                 List<EnemyThreatSnapshot> bestEnemySnaps = null;
                 int worstNetLoss = int.MinValue;
 
-                for (int hi = 0; hi < livingHumans.Count; hi++)
+                for (int hi = 0; hi < candidateTargets.Count; hi++)
                 {
-                    Player h = livingHumans[hi];
+                    Player h = candidateTargets[hi];
                     if (h == null || h.Creature == null || !h.Creature.IsAlive || h.Creature.CurrentHp <= 0) continue;
 
                     bool hReady = cm.IsPlayerReadyToEndTurn(h);
@@ -516,7 +569,19 @@ namespace AiTeammate
                     int hHp = h.Creature.CurrentHp;
                     int hMaxHp = Math.Max(1, h.Creature.MaxHp);
                     int hBlk = Math.Max(0, h.Creature.Block);
-                    if (!IsP1InEmergencyCrisis(hHp, hMaxHp, hBlk, totalIncomingToH, isEliteOrBoss)) continue;
+                    bool targetIsHuman = !LocalSquadManager5_209.IsAiBot(h);
+                    if (!ShouldAllowEmergencyRescueForTargetPure(
+                        isHeadlessCoop,
+                        targetIsHuman,
+                        hHp,
+                        hMaxHp,
+                        hBlk,
+                        totalIncomingToH,
+                        isEliteOrBoss,
+                        isAct3FirstOfDoubleBoss))
+                    {
+                        continue;
+                    }
 
                     int unblocked = Math.Max(0, totalIncomingToH - hBlk);
                     int severity = (unblocked >= hHp ? 10000 : 0) + unblocked - hHp;
@@ -549,7 +614,9 @@ namespace AiTeammate
                 for (int pi = 0; pi < cs.Players.Count; pi++)
                 {
                     Player bot = cs.Players[pi];
-                    if (bot == null || !LocalSquadManager5_209.IsAiBot(bot) || bot.Creature == null || !bot.Creature.IsAlive) continue;
+                    if (bot == null || bot.Creature == null || !bot.Creature.IsAlive) continue;
+                    if (!isHeadlessCoop && !LocalSquadManager5_209.IsAiBot(bot)) continue;
+                    if (bot.NetId == endangeredHuman.NetId) continue;
                     if (bot.PotionSlots == null || bot.PotionSlots.Count == 0) continue;
 
                     bool botReady = cm.IsPlayerReadyToEndTurn(bot);
@@ -572,6 +639,7 @@ namespace AiTeammate
                         PotionModel pot = bot.PotionSlots[si];
                         if (pot == null || pot.Id == null || pot.HasBeenRemovedFromState || pot.IsQueued) continue;
                         if (pot.Usage != PotionUsage.CombatOnly && pot.Usage != PotionUsage.AnyTime) continue;
+                        if (pot.TargetType == TargetType.Self) continue;
                         try { if (!pot.PassesCustomUsabilityCheck) continue; } catch { }
 
                         bool allyCapable = (pot.TargetType == TargetType.AnyPlayer || pot.TargetType == TargetType.AnyAlly || pot.TargetType == TargetType.AllAllies);
@@ -621,7 +689,10 @@ namespace AiTeammate
                     if (dec.TargetIsP1)
                     {
                         targetCreature = (chosenPot.TargetType == TargetType.AllAllies) ? null : endangeredHuman.Creature;
-                        targetLabel = (endangeredHuman.NetId == 1UL || endangeredHuman == cs.Players[0]) ? "P1" : ("Human_P" + endangeredHuman.NetId);
+                        bool endangeredIsHuman = !LocalSquadManager5_209.IsAiBot(endangeredHuman);
+                        targetLabel = (endangeredHuman.NetId == 1UL || endangeredHuman == cs.Players[0])
+                            ? "P1"
+                            : (endangeredIsHuman ? ("Human_P" + endangeredHuman.NetId) : ("P" + endangeredHuman.NetId));
                     }
                     else
                     {
@@ -712,6 +783,23 @@ namespace AiTeammate
                 string name = rs.CurrentRoom.GetType().Name;
                 return name.IndexOf("Elite", StringComparison.OrdinalIgnoreCase) >= 0
                     || name.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
+        private static bool IsCurrentRoomAct3FirstOfDoubleBoss()
+        {
+            try
+            {
+                RunManager rm = RunManager.Instance;
+                RunState rs = (rm != null) ? rm.DebugOnlyGetState() : null;
+                if (rs == null || rs.CurrentRoom == null) return false;
+                CombatRoom cr = rs.CurrentRoom as CombatRoom;
+                bool isBossRoom = (cr != null)
+                    ? (cr.RoomType == RoomType.Boss)
+                    : (rs.CurrentRoom.GetType().Name.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!isBossRoom) return false;
+                return PotionRoomPolicy5_190.IsAct3FirstOfDoubleBoss(rs);
             }
             catch { return false; }
         }
