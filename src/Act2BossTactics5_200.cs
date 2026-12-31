@@ -226,16 +226,16 @@ namespace AiTeammate
                 return 5000.0 - c * 10.0;
             }
 
-            bool bossInKillWindow = (bossMaxHp > 0 && (double)bossCurrentHp / (double)bossMaxHp <= 0.18)
-                || (bossCurrentHp > 0 && bossCurrentHp <= 280);
+            bool bossInKillWindow = (bossMaxHp > 0 && (double)bossCurrentHp / (double)bossMaxHp <= 0.25)
+                || (bossCurrentHp > 0 && bossCurrentHp <= 400);
 
             if (sandpitTurnsLeft == 2)
             {
                 if (bossInKillWindow)
                 {
-                    return (c <= 1) ? (12.0 - c * 6.0) : (-35.0 - (c - 2) * 10.0);
+                    return (c <= 0) ? 4.0 : (-12.0 - (c - 1) * 18.0);
                 }
-                return (c <= 1) ? (35.0 - c * 8.0) : (-18.0 - (c - 2) * 10.0);
+                return (c <= 1) ? (20.0 - c * 8.0) : (-18.0 - (c - 2) * 10.0);
             }
 
             // sandpitTurnsLeft >= 3
@@ -296,16 +296,41 @@ namespace AiTeammate
             bool allSegmentsCleared,
             int partySize)
         {
+            return EvaluateDecimillipedeTargetPure(
+                targetHp, targetMaxHp, maxAliveHp, otherMaxHpRatio,
+                targetStrength, emergencySurvival, isKill, allSegmentsCleared,
+                partySize, false);
+        }
+
+        public static double EvaluateDecimillipedeTargetPure(
+            int targetHp,
+            int targetMaxHp,
+            int maxAliveHp,
+            double otherMaxHpRatio,
+            int targetStrength,
+            bool emergencySurvival,
+            bool isKill,
+            bool allSegmentsCleared,
+            int partySize,
+            bool anySegmentReviving)
+        {
             if (partySize < 2 && targetMaxHp <= 70)
             {
                 return EvaluateDecimillipedeTargetPure(
                     targetHp, maxAliveHp, targetStrength, emergencySurvival, isKill, allSegmentsCleared);
             }
             if (allSegmentsCleared) return 120.0;
+            // v1.7.0-alpha3: once any segment is already dead/reviving, immediately close out remaining segments
+            // instead of applying premature-kill penalties that cause infinite revive loops.
+            if (anySegmentReviving)
+            {
+                return isKill ? 45.0 : 12.0;
+            }
             if (emergencySurvival)
             {
                 return isKill ? 55.0 : 15.0;
             }
+            double normalGuardRatio = (partySize >= 2) ? 0.45 : 0.35;
             if (targetStrength >= 3)
             {
                 if (isKill && !allSegmentsCleared && otherMaxHpRatio > 0.55)
@@ -317,7 +342,7 @@ namespace AiTeammate
             double adj = 0.0;
             int tol = Math.Max(5, (int)(maxAliveHp * 0.12));
             if (maxAliveHp > 0 && targetHp >= maxAliveHp - tol) adj += 14.0;
-            if (isKill && otherMaxHpRatio > 0.35) adj -= 120.0;
+            if (isKill && otherMaxHpRatio > normalGuardRatio) adj -= 120.0;
             return adj;
         }
 
@@ -386,9 +411,37 @@ namespace AiTeammate
             if (useScaled)
             {
                 double sumRatio = (totalReattachMaxHp > 0) ? ((double)sumPostReattachHp / totalReattachMaxHp) : 0.0;
-                return maxPostReattachHpRatio > 0.30 || sumRatio > 0.28;
+                return maxPostReattachHpRatio > 0.45 || sumRatio > 0.40;
             }
             return maxPostReattachHpRatio > 0.30 || sumPostReattachHp > 45;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha3: pure terminal adjustment for isolated Reattach segment kills.
+        /// Exempts reviving-segment closeout (grants +35/kill) and fatal-survival kills (0.0)
+        /// so Decimillipede never self-locks into infinite revive loops or refuses lethal-saving kills.
+        /// </summary>
+        public static double EvaluateReattachIsolatedKillTerminalPure(
+            int isolatedReattachKills,
+            int revSegs,
+            bool actorFacingFatal,
+            bool highHpSurvivors,
+            double maxPostReattachHpRatio)
+        {
+            if (isolatedReattachKills <= 0) return 0.0;
+            if (revSegs > 0)
+            {
+                return 35.0 * isolatedReattachKills;
+            }
+            if (actorFacingFatal)
+            {
+                return 0.0;
+            }
+            if (highHpSurvivors)
+            {
+                return -(250.0 + 100.0 * Math.Min(1.0, maxPostReattachHpRatio)) * isolatedReattachKills;
+            }
+            return -65.0 * isolatedReattachKills;
         }
 
         /// <summary>
@@ -462,6 +515,18 @@ namespace AiTeammate
             return adj;
         }
 
+        /// <summary>
+        /// v1.7.0-alpha3.1: In STS2 enemy turns, ReattachPower revives dead segments before/independently
+        /// of remaining segments dying to Doom/Poison. When any segment is already dead/reviving,
+        /// only direct-damage kills (postHp &lt;= 0) count as postDead.
+        /// </summary>
+        public static bool IsReattachSegmentPostDeadPure(int postHp, int dotNextTurnDmg, bool anySegmentReviving)
+        {
+            if (postHp <= 0) return true;
+            if (anySegmentReviving) return false;
+            return dotNextTurnDmg > 0 && postHp <= dotNextTurnDmg;
+        }
+
         public static double EvaluateLiveTerminalAdjustment(
             CombatState cs,
             Player actor,
@@ -510,6 +575,20 @@ namespace AiTeammate
             int totalReattachMaxHp = 0;
             int minAlivePostReattachHp = int.MaxValue;
 
+            bool anyReattachRevivingInRoom = false;
+            for (int i = 0; i < cs.Enemies.Count; i++)
+            {
+                Creature e0 = cs.Enemies[i];
+                if (e0 == null) continue;
+                bool isDecSeg0 = IsDecimillipedeSegment(e0);
+                bool hasReattach0 = LearnedValueStore.HasPowerExact(e0, "REATTACH_POWER", "ReattachPower");
+                if ((isDecSeg0 || hasReattach0) && (IsDecimillipedeReviving(e0) || !e0.IsAlive || e0.CurrentHp <= 0))
+                {
+                    anyReattachRevivingInRoom = true;
+                    break;
+                }
+            }
+
             for (int i = 0; i < cs.Enemies.Count; i++)
             {
                 Creature e = cs.Enemies[i];
@@ -537,7 +616,7 @@ namespace AiTeammate
 
                     int td = (sim != null) ? LearnedValueStore.GetCreatureTotalDoom(e, sim) : 0;
                     int tp = (sim != null) ? LearnedValueStore.EstimatePoisonDamageNextTurn(e, sim) : 0;
-                    bool postDead = (postHp <= 0) || (td + tp > 0 && postHp <= (td + tp));
+                    bool postDead = IsReattachSegmentPostDeadPure(postHp, td + tp, anyReattachRevivingInRoom);
                     if (postDead)
                     {
                         isolatedReattachKills++;
@@ -599,16 +678,8 @@ namespace AiTeammate
                         int partySize = (cs.Players != null && cs.Players.Count > 0) ? cs.Players.Count : 1;
                         bool highHpSurvivors = AreReattachSurvivorsHighHpPure(
                             maxPostReattachHpRatio, sumPostReattachHp, totalReattachMaxHp, partySize);
-                        if (highHpSurvivors)
-                        {
-                            double scaledPenalty = (250.0 + 100.0 * Math.Min(1.0, maxPostReattachHpRatio)) * isolatedReattachKills;
-                            adj -= scaledPenalty;
-                        }
-                        else
-                        {
-                            double mildPenalty = 65.0 * isolatedReattachKills;
-                            adj -= actorFacingFatal ? 0.0 : mildPenalty;
-                        }
+                        adj += EvaluateReattachIsolatedKillTerminalPure(
+                            isolatedReattachKills, revSegs, actorFacingFatal, highHpSurvivors, maxPostReattachHpRatio);
                     }
                     adj += Math.Max(0, initMaxReattachHp - maxPostReattachHp) * 0.55;
                     if (postReattachAlive >= 2 && minAlivePostReattachHp < int.MaxValue)
@@ -725,7 +796,7 @@ namespace AiTeammate
                     bool isKill = estDmg >= target.CurrentHp + Math.Max(0, target.Block);
                     adj += EvaluateDecimillipedeTargetPure(
                         target.CurrentHp, target.MaxHp, maxAliveHp, otherMaxHpRatio,
-                        tgtStr, emergency, isKill, isKill && aliveSegs == 1, partySize);
+                        tgtStr, emergency, isKill, isKill && aliveSegs == 1, partySize, anyRevivingSeg);
                     if (coopBlackboardActive && IsDecimillipedeSegment(target))
                     {
                         adj += EvaluateDecimillipedeCoopFocusPure(
@@ -739,9 +810,11 @@ namespace AiTeammate
                             anyRevivingSeg,
                             allInSyncKillBand);
                     }
-                    if (isKill && IsDecimillipedeSegment(target))
+                    if (isKill && IsDecimillipedeSegment(target) && !emergency && !anyRevivingSeg)
                     {
-                        double killGuardRatio = (tgtStr >= 3 && (partySize >= 2 || target.MaxHp > 70)) ? 0.55 : 0.35;
+                        double killGuardRatio = (tgtStr >= 3 && (partySize >= 2 || target.MaxHp > 70))
+                            ? 0.55
+                            : ((partySize >= 2) ? 0.45 : 0.35);
                         if (otherMaxHpRatio > killGuardRatio) adj -= 260.0;
                     }
                 }

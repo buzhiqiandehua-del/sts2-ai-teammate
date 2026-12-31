@@ -230,11 +230,16 @@ def should_block_pure_overblock_override(
     return bool(top0_strictly_better and (cand_blk > top0_blk))
 
 
-def build_c1_v2_bounds() -> Tuple[np.ndarray, np.ndarray]:
+BOUND_PROFILES = ("v1_legacy", "v2a_potion_hp", "v2b_full_phys")
+
+
+def build_c1_v2_bounds(profile: str = "v1_legacy") -> Tuple[np.ndarray, np.ndarray]:
     """Build 47-dim physical monotonic sign bounds for postsim_v2."""
+    if profile not in BOUND_PROFILES:
+        raise ValueError(f"Unknown bound profile: {profile!r}, expected one of {BOUND_PROFILES}")
     lb = np.full(CAND_DIM, -np.inf, dtype=np.float64)
     ub = np.full(CAND_DIM, np.inf, dtype=np.float64)
-    # Core v1 physical monotonicity
+    # Core v1 physical monotonicity (v1_legacy)
     lb[0] = 0.0    # post_block >= 0
     ub[4] = 0.0    # self_net_loss <= 0
     ub[20] = 0.0   # overblock_excess <= 0
@@ -249,6 +254,22 @@ def build_c1_v2_bounds() -> Tuple[np.ndarray, np.ndarray]:
     ub[43] = 0.0   # artifact_wasted_debuff_cnt <= 0
     ub[44] = 0.0   # enrage_triggered_str_gain <= 0
     lb[46] = 0.0   # teammate_lethal_saved_flag >= 0
+
+    if profile in ("v2a_potion_hp", "v2b_full_phys"):
+        ub[18] = 0.0   # potions_used <= 0
+        ub[19] = 0.0   # potion_opp_cost <= 0
+        ub[23] = 0.0   # rem_enemy_total_hp_norm <= 0
+        ub[24] = 0.0   # rem_enemy_min_hp_norm <= 0
+
+    if profile == "v2b_full_phys":
+        ub[22] = 0.0   # rem_enemies_alive <= 0
+        lb[27] = 0.0   # kills >= 0
+        lb[31] = 0.0   # added_doom_total >= 0
+        lb[32] = 0.0   # stunned_cnt >= 0
+        ub[33] = 0.0   # remaining_incoming_raw_norm <= 0
+        ub[34] = 0.0   # ally_max_net_loss_norm <= 0
+        lb[37] = 0.0   # team_block_gained_norm >= 0
+
     return lb, ub
 
 
@@ -364,6 +385,9 @@ def evaluate_oof(
     n_flipped = int(np.sum(flipped))
     net_hp_saved = float(np.sum(-dc[flipped])) if n_flipped > 0 else 0.0
     n_true = int(np.sum(flipped & y_true)) if n_flipped > 0 else 0
+    max_single_flip_loss = (
+        round(max(0.0, float(np.max(dc[flipped]))), 2) if n_flipped > 0 else 0.0
+    )
     per_fold = []
     pos_folds = 0
     for f in range(n_splits):
@@ -372,6 +396,7 @@ def evaluate_oof(
         per_fold.append(round(saved_f, 2))
         if saved_f > 0.0:
             pos_folds += 1
+    worst_fold_saved = round(min(per_fold), 2) if per_fold else 0.0
     return {
         "n_pairs": n,
         "n_flipped": n_flipped,
@@ -381,8 +406,49 @@ def evaluate_oof(
         "flip_precision": round(n_true / n_flipped, 4) if n_flipped > 0 else 0.0,
         "decision_acc": round(float(np.mean(flipped == y_true)), 4) if n > 0 else 0.0,
         "pos_folds": pos_folds,
+        "worst_fold_saved": worst_fold_saved,
+        "max_single_flip_loss": max_single_flip_loss,
         "per_fold_saved": per_fold,
     }
+
+
+def collect_guarded_flips(
+    sids: Sequence[str],
+    cfa_raw: np.ndarray,
+    cfb_raw: np.ndarray,
+    anchor_diff: np.ndarray,
+    scaled_f_diff: np.ndarray,
+    dc: np.ndarray,
+    fold_ids: np.ndarray,
+    oof_contribs: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Collect all oof_with_guard flipped samples sorted by hp_saved ascending."""
+    flips: List[Dict[str, Any]] = []
+    for i in range(len(dc)):
+        if (anchor_diff[i] + scaled_f_diff[i]) <= 0.0:
+            continue
+        if should_block_pure_overblock_override(cfa_raw[i], cfb_raw[i]):
+            continue
+        contribs = oof_contribs[i]
+        top3_idx = np.argsort(-np.abs(contribs))[:3]
+        top3 = [
+            {
+                "feature": CAND_FEATURE_NAMES[int(j)],
+                "contrib": round(float(contribs[int(j)]), 4),
+            }
+            for j in top3_idx
+        ]
+        flips.append({
+            "fold": int(fold_ids[i]),
+            "snapshot_id": str(sids[i]),
+            "delta_cost": round(float(dc[i]), 4),
+            "hp_saved": round(float(-dc[i]), 4),
+            "anchor_diff": round(float(anchor_diff[i]), 4),
+            "scaled_f_diff": round(float(scaled_f_diff[i]), 4),
+            "top3_features": top3,
+        })
+    flips.sort(key=lambda item: (item["hp_saved"], item["snapshot_id"]))
+    return flips
 
 
 def export_constrained_v2_json(
@@ -413,7 +479,7 @@ def export_constrained_v2_json(
 
 def train_and_export(
     rows: Sequence[Dict[str, Any]],
-    out_json: Path,
+    out_json: Optional[Path],
     report_json: Optional[Path] = None,
     l2_reg: float = 0.8,
     alpha_train: float = 10.0,
@@ -421,6 +487,8 @@ def train_and_export(
     weight_scheme: str = "log1p",
     n_splits: int = 5,
     seed: int = 42,
+    bound_profile: str = "v2b_full_phys",
+    dump_flips_json: Optional[Path] = None,
 ) -> Dict[str, Any]:
     dist_idx, indist_idx = split_distinguishable(rows, eps=CF_L1_EPS)
     dist_rows = [rows[i] for i in dist_idx]
@@ -443,8 +511,9 @@ def train_and_export(
         dtype=np.float64,
     )
 
-    lb, ub = build_c1_v2_bounds()
+    lb, ub = build_c1_v2_bounds(profile=bound_profile)
     oof_raw = np.zeros(len(dist_rows), dtype=np.float64)
+    oof_contribs = np.zeros((len(dist_rows), CAND_DIM), dtype=np.float64)
     max_kkt = 0.0
     for f in range(eff_splits):
         tr_mask = fold_ids_dist != f
@@ -466,9 +535,25 @@ def train_and_export(
         )
         max_kkt = max(max_kkt, kkt_f)
         oof_raw[va_mask] = dx_va @ w_f
+        oof_contribs[va_mask] = alpha_train * (dx_va * w_f[None, :])
 
-    oof_no_guard = evaluate_oof(cfa, cfb, anchor_diff, alpha_train * oof_raw, dc, fold_ids_dist, apply_overblock_gate=False, n_splits=eff_splits)
-    oof_with_guard = evaluate_oof(cfa, cfb, anchor_diff, alpha_train * oof_raw, dc, fold_ids_dist, apply_overblock_gate=True, n_splits=eff_splits)
+    scaled_f_diff = alpha_train * oof_raw
+    oof_no_guard = evaluate_oof(cfa, cfb, anchor_diff, scaled_f_diff, dc, fold_ids_dist, apply_overblock_gate=False, n_splits=eff_splits)
+    oof_with_guard = evaluate_oof(cfa, cfb, anchor_diff, scaled_f_diff, dc, fold_ids_dist, apply_overblock_gate=True, n_splits=eff_splits)
+
+    if dump_flips_json is not None:
+        flips = collect_guarded_flips(
+            sids=sids,
+            cfa_raw=cfa,
+            cfb_raw=cfb,
+            anchor_diff=anchor_diff,
+            scaled_f_diff=scaled_f_diff,
+            dc=dc,
+            fold_ids=fold_ids_dist,
+            oof_contribs=oof_contribs,
+        )
+        dump_flips_json.parent.mkdir(parents=True, exist_ok=True)
+        dump_flips_json.write_text(json.dumps(flips, indent=2), encoding="utf-8")
 
     # Full-data fit
     full_scaler = FeatureScaler().fit(cfa.astype(np.float32), cfb.astype(np.float32), ctx.astype(np.float32))
@@ -492,10 +577,12 @@ def train_and_export(
         alpha=alpha_train,
         meta={
             "trainer": "train_pairwise_reranker_constrained_v2",
+            "bound_profile": bound_profile,
             "l2_reg": l2_reg,
             "alpha_train": alpha_train,
             "temperature": temperature,
             "weight_scheme": weight_scheme,
+            "seed": seed,
             "n_train_distinguishable": len(dist_idx),
             "n_excluded_indistinguishable": len(indist_idx),
             "unique_snapshots": unique_snaps,
@@ -506,8 +593,9 @@ def train_and_export(
             "oof_with_guard": oof_with_guard,
         },
     )
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     if report_json is not None:
         report_json.parent.mkdir(parents=True, exist_ok=True)
         report_json.write_text(json.dumps(payload["training_meta"], indent=2), encoding="utf-8")
@@ -519,6 +607,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--data", required=True, help="Path to postsim_v2 clean_pairs JSONL")
     ap.add_argument("--out-json", required=True, help="Output path for PairwiseReranker5_315 JSON weights")
     ap.add_argument("--report-json", default=None, help="Optional output path for CV report JSON")
+    ap.add_argument("--dump-flips-json", default=None, help="Optional output path for oof_with_guard flip attribution JSON")
+    ap.add_argument("--bound-profile", choices=list(BOUND_PROFILES), default="v2b_full_phys")
     ap.add_argument("--l2-reg", type=float, default=0.8)
     ap.add_argument("--alpha-train", type=float, default=10.0)
     ap.add_argument("--temperature", type=float, default=5.0)
@@ -538,6 +628,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         weight_scheme=args.weight_scheme,
         n_splits=args.n_splits,
         seed=args.seed,
+        bound_profile=args.bound_profile,
+        dump_flips_json=Path(args.dump_flips_json) if args.dump_flips_json else None,
     )
     meta = payload["training_meta"]
     print(f"[constrained-v2] exported -> {args.out_json}")

@@ -905,9 +905,16 @@ namespace AiTeammate
                     {
                         if (selfHpRatio <= 0.45) s += 24.0;   // Heal > ordinary Smith (80)
                         if (selfHpRatio <= 0.35) s += 14.0;   // Heal > S-tier Smith (100)
-                        if (actIndex >= 1 && selfHpRatio <= 0.58)
+                        if (actIndex == 1 && selfHpRatio <= 0.66)
                         {
-                            s = Math.Max(s, 108.0 + (0.58 - selfHpRatio) * 40.0);
+                            s = Math.Max(s, 108.0 + (0.66 - selfHpRatio) * 40.0);
+                        }
+                        if (actIndex >= 2 && isBeforeBoss)
+                        {
+                            if (selfHpRatio <= 0.65)
+                                s = Math.Max(s, 108.0 + (0.72 - selfHpRatio) * 40.0);
+                            else if (selfHpRatio <= 0.72)
+                                s = Math.Max(s, 96.0 + (0.72 - selfHpRatio) * 35.0);
                         }
                     }
                     else
@@ -942,7 +949,8 @@ namespace AiTeammate
                         }
                         else
                         {
-                            if ((!isBeforeBoss && selfHpRatio >= 0.70) || (isBeforeBoss && selfHpRatio >= 0.80))
+                            double beforeBossSuppressCeiling = (actIndex >= 2) ? 0.88 : 0.82;
+                            if ((!isBeforeBoss && selfHpRatio >= 0.70) || (isBeforeBoss && selfHpRatio >= beforeBossSuppressCeiling))
                             {
                                 blockCoopCalibrated = true;
                             }
@@ -1080,7 +1088,10 @@ namespace AiTeammate
                 s += rider;
             }
             catch { }
-            if (kind == "heal" && selfHpRatio >= 0.78 && upgradableCount > 0 && s > 35.0)
+            double hardHealCapRatio = (actIndex >= 2 && isBeforeBoss)
+                ? 0.88
+                : ((actIndex == 1 && isBeforeBoss) ? 0.82 : 0.78);
+            if (kind == "heal" && selfHpRatio >= hardHealCapRatio && upgradableCount > 0 && s > 35.0)
             {
                 s = 35.0;
             }

@@ -475,7 +475,7 @@ namespace AiTeammate
         public const double LostFocusBonus = 20.0;
         public const double ForgottenFocusBonus = 18.0;
         public const double WitheringThreshold = 6.0;
-        public const double WitheringFillerPenaltyValue = 24.0;
+        public const double WitheringFillerPenaltyValue = 12.0;
         public const double NemesisWasteFactor = 0.55;
         public const double EnrageSkillPenalty = 7.0;
         public const double EnragePerStackPenalty = 3.5;
@@ -592,6 +592,28 @@ namespace AiTeammate
         }
 
         /// <summary>
+        /// v1.7.0-alpha1 (P1): Monotone Block bonus for preventing PainfulStabs unblocked hits.
+        /// Rewards hitsPrevented = max(0, hitsBefore - hitsAfter); when hitsPrevented == 0 but
+        /// hitsBefore &gt; 0, awards a gentle partial-progress bonus capped below 1-hit prevention.
+        /// </summary>
+        public static double PainfulStabsBlockPreventedBonus(
+            int stabsAmount, int hitsBefore, int hitsAfter, double effBlock, double perHitDmg)
+        {
+            if (stabsAmount <= 0 || hitsBefore <= 0 || effBlock <= 0.0) return 0.0;
+            int clampedAfter = hitsAfter > 0 ? hitsAfter : 0;
+            int hitsPrevented = hitsBefore - clampedAfter;
+            if (hitsPrevented > 0)
+            {
+                double urgency = PainfulStabsBlockUrgency(stabsAmount, hitsPrevented);
+                return Math.Min(32.0, urgency * 0.45);
+            }
+            double oneHitCap = PainfulStabsBlockUrgency(stabsAmount, 1) * 0.40;
+            double ratio = (perHitDmg > 0.0) ? Math.Min(1.0, effBlock / perHitDmg) : 0.5;
+            double partial = Math.Min(8.0, effBlock * 0.45 * (0.5 + 0.5 * ratio));
+            return Math.Min(oneHitCap, partial);
+        }
+
+        /// <summary>
         /// AdaptablePower: phase 1/2 deaths are a RespawnMove, NOT the end of the fight. Only after
         /// `Respawns >= 2` (final body, AdaptablePower gone) may a lethal be treated as a clear.
         /// </summary>
@@ -600,12 +622,36 @@ namespace AiTeammate
             return respawns < AdaptableFinalPhaseRespawns;
         }
 
+        /// <summary>
+        /// v1.7.0-alpha1 (P1): Value of killing an AdaptablePower Phase 1/2 body to interrupt
+        /// its telegraphed attack and force RespawnMove. Returns 0.0 on the final phase.
+        /// </summary>
+        public static double AdaptablePhaseInterruptBonus(
+            int respawns, double singlePlayerIncomingDmg, int livingPlayers)
+        {
+            if (!AdaptablePhaseBlocksClear(respawns)) return 0.0;
+            if (singlePlayerIncomingDmg <= 0.0) return 6.0;
+            double teamPrevented = singlePlayerIncomingDmg * Math.Max(1, livingPlayers);
+            return Math.Min(60.0, 10.0 + teamPrevented * 0.35);
+        }
+
         // ---------------- 2.2(4) AeonglassBoss: WitheringPresencePower ----------------
-        /// <summary>TRUE when playing one more card crosses the Wither threshold and shuffles a Wither in.</summary>
+        /// <summary>TRUE when playing one more card hits an exact Wither threshold multiple (6th, 12th, ...).</summary>
         public static bool WitheringCrosses(int cardsPlayedThisTurn, int threshold)
         {
             int th = threshold > 0 ? threshold : (int)WitheringThreshold;
-            return (cardsPlayedThisTurn + 1) >= th;
+            return cardsPlayedThisTurn >= 0 && ((cardsPlayedThisTurn + 1) % th == 0);
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha1 (P0): High-value plays exempt from WitheringPresence filler penalty.
+        /// </summary>
+        public static bool IsWitheringExemptPlay(
+            bool isPower, bool isDebuff, bool hasNextTurnPayoff,
+            double effDamage, double effBlock, bool lethalThisCard)
+        {
+            return isPower || isDebuff || hasNextTurnPayoff
+                || effDamage >= 10.0 || effBlock >= 8.0 || lethalThisCard;
         }
 
         /// <summary>Penalty for playing a low-value filler card that only exists to burn the counter.</summary>
@@ -903,22 +949,44 @@ namespace AiTeammate
                     adj += GloryMechanics.EnrageSkillCost(enrage, essential);
                 }
 
-                // ---- 2.2(3) PainfulStabsPower: unblocked hits shuffle Wounds in ----
-                int stabs = SafePower(target, "PAINFUL_STABS_POWER", "PainfulStabsPower");
-                if (stabs > 0 && effBlock > 0.0)
+                // ---- 2.2(3) PainfulStabsPower: scan all living enemies (self-target Block has target == null) ----
+                if (effBlock > 0.0 && cs != null && cs.Enemies != null)
                 {
-                    int unblocked = UnblockedHitsAfterThisCard(cs, actor, sim, target, effBlock, hits);
-                    double urgency = GloryMechanics.PainfulStabsBlockUrgency(stabs, unblocked);
-                    if (urgency > 0.0) adj += Math.Min(26.0, urgency * 0.35);
+                    double stabsBonusTotal = 0.0;
+                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    {
+                        Creature e = cs.Enemies[ei];
+                        if (e == null || !e.IsAlive || e.CurrentHp <= 0) continue;
+                        int stabs = SafePower(e, "PAINFUL_STABS_POWER", "PainfulStabsPower");
+                        if (stabs <= 0) continue;
+                        double inc = SafeIncoming(cs, e, actor);
+                        if (inc <= 0.0) continue;
+                        int hitsBefore = UnblockedHitsAfterThisCard(cs, actor, sim, e, 0.0, 1);
+                        int hitsAfter = UnblockedHitsAfterThisCard(cs, actor, sim, e, effBlock, 1);
+                        int atkHits = Math.Max(1, CountAttackHits(e));
+                        double perHitDmg = inc / atkHits;
+                        stabsBonusTotal += GloryMechanics.PainfulStabsBlockPreventedBonus(
+                            stabs, hitsBefore, hitsAfter, effBlock, perHitDmg);
+                    }
+                    if (stabsBonusTotal > 0.0) adj += Math.Min(32.0, stabsBonusTotal);
                 }
 
-                // ---- 2.2(4) WitheringPresencePower: do not burn the 6th card on filler ----
+                // ---- 2.2(4) WitheringPresencePower: do not burn the 6th card on pure 0-cost filler ----
                 int withering = HighestPowerOnBoard(cs, "WITHERING_PRESENCE_POWER", "WitheringPresencePower");
                 if (withering > 0)
                 {
                     bool crosses = GloryMechanics.WitheringCrosses(cardsPlayed, (int)GloryMechanics.WitheringThreshold);
-                    bool decisive = effDamage >= 18.0 || effBlock >= 18.0
-                        || (isAttack && effDamage > 0.0 && KillableThisCard(target, effDamage));
+                    bool hasNextTurnPayoff = false;
+                    try
+                    {
+                        LearnedValueStore.NextTurnPayoff ntp = LearnedValueStore.GetNextTurnPayoff(card);
+                        hasNextTurnPayoff = (ntp != null && ntp.Any);
+                    }
+                    catch { }
+                    bool lethalCard = isAttack && effDamage > 0.0 && KillableThisCard(target, effDamage);
+                    bool isDebuff = IsDebuffCard(idUpper) || LearnedValueStore.IsDebuffCard(card);
+                    bool decisive = GloryMechanics.IsWitheringExemptPlay(
+                        isPower, isDebuff, hasNextTurnPayoff, effDamage, effBlock, lethalCard);
                     double pen = GloryMechanics.WitheringFillerPenalty(crosses, decisive);
                     if (pen < 0.0 && cost <= 0 && effDamage < 8.0 && effBlock < 8.0) adj += pen;
                 }

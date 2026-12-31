@@ -1406,6 +1406,36 @@ namespace AiTeammate
             return 0.0;
         }
 
+        public static void EvaluateAeonglassZeroIncomingRushPure(
+            int partySize,
+            bool isObserverOnly,
+            bool isAeonglassPresent,
+            double remainingIncoming,
+            int totalSimBlock,
+            int baseBlock,
+            int totalSimDamage,
+            bool actorHasBlockRetention,
+            bool boardCleared,
+            out double extraOffBonus,
+            out double extraOverblockPen)
+        {
+            extraOffBonus = 0.0;
+            extraOverblockPen = 0.0;
+            if (isObserverOnly || partySize < 2 || !isAeonglassPresent || boardCleared || remainingIncoming > 0.5)
+            {
+                return;
+            }
+            int gainedBlk = Math.Max(0, totalSimBlock - Math.Max(0, baseBlock));
+            if (!actorHasBlockRetention && gainedBlk > 4)
+            {
+                extraOverblockPen = Math.Min(14.0, (gainedBlk - 4) * 0.55);
+            }
+            if (totalSimDamage > 0)
+            {
+                extraOffBonus = Math.Min(12.0, totalSimDamage * 0.14);
+            }
+        }
+
         public static double ComputeEnrage4PTerminalPenaltyPure(
             int partySize,
             bool isObserverOnly,
@@ -1736,6 +1766,23 @@ namespace AiTeammate
                 out bossOverblockPen);
             offensiveAdj += bossScalingBonus;
             defensiveAdj -= bossOverblockPen;
+
+            double aeonZeroOff;
+            double aeonZeroOverblkPen;
+            EvaluateAeonglassZeroIncomingRushPure(
+                cs.Players.Count,
+                isObs,
+                snap.IsAeonglassPresent,
+                remainingIncoming,
+                totalBlk,
+                baseBlk,
+                totalSimDamage,
+                snap.ActorHasBlockRetention,
+                boardCleared,
+                out aeonZeroOff,
+                out aeonZeroOverblkPen);
+            offensiveAdj += aeonZeroOff;
+            defensiveAdj -= aeonZeroOverblkPen;
 
             return ApplyTieredSafetyRedlineAndClampPure(
                 offensiveAdj,

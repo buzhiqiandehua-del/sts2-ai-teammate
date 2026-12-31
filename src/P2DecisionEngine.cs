@@ -931,9 +931,54 @@ namespace AiTeammate
             double hpRatio = (double)hp / maxHp;
             int emptySlots = LearnedValueStore.CountEmptyPotionSlots(actor);
 
+            bool isAct3FirstOfDoubleBoss = false;
+            if (potBoss)
+            {
+                try
+                {
+                    var rsPotSim = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null
+                        ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+                    isAct3FirstOfDoubleBoss = PotionRoomPolicy5_190.IsAct3FirstOfDoubleBoss(rsPotSim);
+                }
+                catch { isAct3FirstOfDoubleBoss = false; }
+            }
+
+            bool isBoss1Urgent = false;
+            if (isAct3FirstOfDoubleBoss && cs != null)
+            {
+                double teamCur = 0.0;
+                double teamMax = 0.0;
+                if (cs.Players != null)
+                {
+                    for (int pi = 0; pi < cs.Players.Count; pi++)
+                    {
+                        Player pl = cs.Players[pi];
+                        if (pl == null || pl.Creature == null || !pl.Creature.IsAlive || pl.Creature.CurrentHp <= 0) continue;
+                        teamCur += pl.Creature.CurrentHp;
+                        teamMax += Math.Max(1, pl.Creature.MaxHp);
+                    }
+                }
+                double teamAvgHp = teamMax > 0.0 ? (teamCur / teamMax) : hpRatio;
+                double bossCur = 0.0;
+                double bossMax = 0.0;
+                if (cs.Enemies != null)
+                {
+                    for (int ei = 0; ei < cs.Enemies.Count; ei++)
+                    {
+                        Creature en = cs.Enemies[ei];
+                        if (en == null || !en.IsAlive || en.CurrentHp <= 0) continue;
+                        bossCur += en.CurrentHp;
+                        bossMax += Math.Max(1, en.MaxHp);
+                    }
+                }
+                double bossHpRatio = bossMax > 0.0 ? (bossCur / bossMax) : 1.0;
+                isBoss1Urgent = PotionRoomPolicy5_190.IsAct3Boss1PotionUrgentPure(
+                    cs.RoundNumber, teamAvgHp, bossHpRatio, hpRatio);
+            }
+
             next.SimPotionsUsedCount++;
             next.SimPotionOpportunityCost += PotionClassifier.GetPotionOpportunityCost(
-                pot, potBoss, potElite, hpRatio, emptySlots, false);
+                pot, potBoss, potElite, hpRatio, emptySlots, false, isAct3FirstOfDoubleBoss, isBoss1Urgent);
 
             // ---------------- offense ----------------
             if (info.Damage > 0)
@@ -5593,7 +5638,16 @@ namespace AiTeammate
                     }
                     if (isPotBoss)
                     {
-                        if (potActIdx >= 2) potionCostTerm = 0.0;
+                        bool isAct3FirstOfDoubleBoss = false;
+                        try
+                        {
+                            var rsPotTerm = MegaCrit.Sts2.Core.Runs.RunManager.Instance != null
+                                ? MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState() : null;
+                            isAct3FirstOfDoubleBoss = PotionRoomPolicy5_190.IsAct3FirstOfDoubleBoss(rsPotTerm);
+                        }
+                        catch { isAct3FirstOfDoubleBoss = false; }
+                        if (potActIdx >= 2 && !isAct3FirstOfDoubleBoss)
+                            potionCostTerm = 0.0;
                         double pTeamHpSum = 0.0;
                         int pTeamCnt = 0;
                         for (int pti = 0; pti < cs.Players.Count; pti++)
@@ -5628,7 +5682,8 @@ namespace AiTeammate
                             pBossRatio,
                             netHpLoss,
                             effectiveHp,
-                            lethalIncomingPenalty);
+                            lethalIncomingPenalty,
+                            isAct3FirstOfDoubleBoss);
                     }
                 }
             }

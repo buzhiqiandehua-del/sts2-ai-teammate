@@ -3726,6 +3726,7 @@ namespace AiTeammate
                 || pid == "BEETLE_JUICE" || pid == "POTION_OF_BINDING";
             PotionRoomKind5_190 potionRoomKind = PotionRoomPolicy5_190.Resolve(isBossRoom, isEliteRoom);
             int actIdxPotForBoss = 0;
+            bool isAct3FirstOfDoubleBossPot = false;
             {
                 PotionSemanticInfo gateInfo = null;
                 try { gateInfo = PotionClassifier.Classify(potion); } catch (Exception exCl) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] classify failed: " + exCl.Message); }
@@ -3815,6 +3816,7 @@ namespace AiTeammate
                     {
                         int actIdxPot = rsPot.CurrentActIndex;
                         actIdxPotForBoss = actIdxPot;
+                        isAct3FirstOfDoubleBossPot = PotionRoomPolicy5_190.IsAct3FirstOfDoubleBoss(rsPot);
                         int totalFlPot = rsPot.TotalFloor;
                         int actFlPot = 0;
                         try { actFlPot = rsPot.ActFloor; } catch (Exception exAf) { BattleTraceRecorder.SafePrintErr("[AiTeammate][Potion] ActFloor read failed: " + exAf.Message); }
@@ -4140,7 +4142,8 @@ namespace AiTeammate
                     pid,
                     teamAvgHpRatio,
                     bossHpRatio,
-                    unblockedDamage);
+                    unblockedDamage,
+                    isAct3FirstOfDoubleBossPot);
             }
 
             return score;
@@ -9219,7 +9222,35 @@ namespace AiTeammate
                     if (wp != null)
                     {
                         int left = (int)ReadPowerDynamicDouble(wp, "CardsLeft", 6.0);
-                        if (left <= 1) adj -= 7.0;
+                        if (left <= 1)
+                        {
+                            bool exemptWp = (card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power) || IsDebuffCard(card);
+                            if (!exemptWp)
+                            {
+                                try
+                                {
+                                    NextTurnPayoff ntpWp = GetNextTurnPayoff(card);
+                                    if (ntpWp != null && ntpWp.Any) exemptWp = true;
+                                }
+                                catch { }
+                            }
+                            if (!exemptWp)
+                            {
+                                double wpDmgEst = 0.0;
+                                double wpBlkEst = 0.0;
+                                try
+                                {
+                                    if (card.DynamicVars != null)
+                                    {
+                                        if (card.DynamicVars.Damage != null) wpDmgEst = (double)card.DynamicVars.Damage.BaseValue;
+                                        if (card.DynamicVars.Block != null) wpBlkEst = (double)card.DynamicVars.Block.BaseValue;
+                                    }
+                                }
+                                catch { }
+                                if (wpDmgEst >= 10.0 || wpBlkEst >= 8.0) exemptWp = true;
+                            }
+                            if (!exemptWp) adj -= 7.0;
+                        }
                     }
 
                     int galv = GetPowerAmountExact(en, "GALVANIC_POWER", "GalvanicPower");
@@ -9313,7 +9344,37 @@ namespace AiTeammate
                 {
                     blocksDeathKill = true;
                     spawnsExtraBody = true;
-                    extraDeathScore -= 25.0; // revives instead of ending combat
+                    // v1.7.0-alpha1 (P1): Phase 1/2 kill interrupts Boss attack intent and forces RespawnMove.
+                    int livingPlayers = 1;
+                    double enemyAttackDmg = 0.0;
+                    try
+                    {
+                        var livingCreatures = new List<Creature>();
+                        if (cs != null && cs.Players != null)
+                        {
+                            for (int pi = 0; pi < cs.Players.Count; pi++)
+                            {
+                                var pl = cs.Players[pi];
+                                if (pl != null && pl.Creature != null && pl.Creature.IsAlive && pl.Creature.CurrentHp > 0)
+                                    livingCreatures.Add(pl.Creature);
+                            }
+                        }
+                        livingPlayers = Math.Max(1, livingCreatures.Count);
+                        if (deadEnemy.Monster != null && deadEnemy.Monster.NextMove != null
+                            && deadEnemy.Monster.NextMove.Intents != null)
+                        {
+                            var singleTarget = new List<Creature>();
+                            if (livingCreatures.Count > 0) singleTarget.Add(livingCreatures[0]);
+                            foreach (var it in deadEnemy.Monster.NextMove.Intents)
+                            {
+                                var ai = it as MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent;
+                                if (ai != null)
+                                    enemyAttackDmg += ComputeEnemyAttackIntentDamage(ai, singleTarget, deadEnemy, false);
+                            }
+                        }
+                    }
+                    catch { }
+                    extraDeathScore += GloryMechanics.AdaptablePhaseInterruptBonus(respawns, enemyAttackDmg, livingPlayers);
                 }
             }
             if (HasPowerExact(deadEnemy, "REATTACH_POWER", "ReattachPower"))
@@ -13301,13 +13362,19 @@ namespace AiTeammate
             }
             int aliveReattachCount = 0;
             int survivingOtherReattach = 0;
+            bool anyReattachReviving = false;
             if (cs != null && cs.Enemies != null)
             {
                 for (int ri = 0; ri < cs.Enemies.Count; ri++)
                 {
                     Creature re = cs.Enemies[ri];
-                    if (re == null || !re.IsAlive || re.CurrentHp <= 0) continue;
+                    if (re == null) continue;
                     if (!HasPowerExact(re, "REATTACH_POWER", "ReattachPower")) continue;
+                    if (!re.IsAlive || re.CurrentHp <= 0 || Act2BossTactics5_200.IsDecimillipedeReviving(re))
+                    {
+                        anyReattachReviving = true;
+                        continue;
+                    }
                     int reExtra = (sim != null && sim.SimExtraDamage.ContainsKey(re)) ? sim.SimExtraDamage[re] : 0;
                     int reRem = re.CurrentHp + Math.Max(0, re.Block) - reExtra;
                     if (reRem <= 0) continue;
@@ -13322,10 +13389,13 @@ namespace AiTeammate
             bool targetHasReattach = target != null && HasPowerExact(target, "REATTACH_POWER", "ReattachPower");
             if (targetHasReattach && aliveReattachCount >= 2 && survivingOtherReattach > 0)
             {
-                cardLethalOnTgt = false;
-                hasLethalOnTarget = false;
-                teamLethalOnTarget = false;
                 killEndsFight = false;
+                if (!anyReattachReviving)
+                {
+                    cardLethalOnTgt = false;
+                    hasLethalOnTarget = false;
+                    teamLethalOnTarget = false;
+                }
             }
             int slipperyEnemyCount = CountSlipperyEnemies(cs, sim);
             int strangleOnBoard = SumStrangleOnEnemies(cs);
@@ -14431,17 +14501,28 @@ namespace AiTeammate
             }
             catch { }
 
-            // #5.179 Task 2.2(10): WitheringPresencePower (Aeonglass) stuffs a `Wither` into the hand
-            // on every 6th card played. Crossing that boundary with a 0-cost do-nothing card is a
-            // real cost, so the 6th card is charged and junk 6th cards are charged twice.
+            // v1.7.0-alpha1 (P0): WitheringPresencePower (Aeonglass) — remove triple-stacked
+            // -(24 + amount*6) penalty; SimAddedWitherCount + Act3GlorySemantics already model
+            // Wither cost. Keep only a light -6.0 guardrail on pure 0-cost filler at the 6th card.
             int witheringAmt179 = GetWitheringPresenceAmount(cs);
             if (witheringAmt179 > 0)
             {
                 int cardsPlayedBefore = (sim != null) ? sim.SimCardsPlayedThisTurn : 0;
-                if ((cardsPlayedBefore + 1) % 6 == 0)
+                if (GloryMechanics.WitheringCrosses(cardsPlayedBefore, 6))
                 {
-                    score -= 24.0 + witheringAmt179 * 6.0;
-                    if (cost <= 0 && effDamage <= 0.5 && effBlock <= 0.0) score -= 18.0;
+                    bool hasNtp179 = false;
+                    try
+                    {
+                        NextTurnPayoff ntp179 = GetNextTurnPayoff(card);
+                        hasNtp179 = (ntp179 != null && ntp179.Any);
+                    }
+                    catch { }
+                    if (cost <= 0 && effDamage <= 0.5 && effBlock <= 0.0
+                        && card.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Power
+                        && !IsDebuffCard(card) && !hasNtp179)
+                    {
+                        score -= 6.0;
+                    }
                 }
             }
 
@@ -16038,7 +16119,8 @@ namespace AiTeammate
             }
 
             // Directive #5.161: Universal DoT-Lethal check (Poison / Doom) across ALL characters
-            if (target != null && IsEnemyLethalByDotNextTurn(target, sim))
+            bool skipDotHoldForReattachRevive = targetHasReattach && anyReattachReviving;
+            if (target != null && !skipDotHoldForReattachRevive && IsEnemyLethalByDotNextTurn(target, sim))
             {
                 bool isAttack = card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack;
                 if (isAttack && effDamage > 0.0 && effBlock <= 0.0)
@@ -18424,6 +18506,19 @@ namespace AiTeammate
         /// </summary>
         public static double GetPotionOpportunityCost(PotionModel pot, bool isBossFight, bool isEliteFight, double actorHpRatio, int emptyPotionSlots, bool lastStand)
         {
+            return GetPotionOpportunityCost(pot, isBossFight, isEliteFight, actorHpRatio, emptyPotionSlots, lastStand, false);
+        }
+
+        public static double GetPotionOpportunityCost(PotionModel pot, bool isBossFight, bool isEliteFight, double actorHpRatio, int emptyPotionSlots, bool lastStand, bool isAct3FirstOfDoubleBoss)
+        {
+            return GetPotionOpportunityCost(pot, isBossFight, isEliteFight, actorHpRatio, emptyPotionSlots, lastStand, isAct3FirstOfDoubleBoss, false);
+        }
+
+        public static double GetPotionOpportunityCost(
+            PotionModel pot, bool isBossFight, bool isEliteFight,
+            double actorHpRatio, int emptyPotionSlots, bool lastStand,
+            bool isAct3FirstOfDoubleBoss, bool isBoss1Urgent)
+        {
             if (pot == null) return 0.0;
             if (lastStand) return 0.0;
             var info = Classify(pot);
@@ -18440,7 +18535,10 @@ namespace AiTeammate
             else if (rarity.IndexOf("None", StringComparison.OrdinalIgnoreCase) >= 0) cost = 0.0;
             else cost = 52.0;
 
-            if (isBossFight) cost *= PotionRoomPolicy5_190.OpportunityCostMultiplier(PotionRoomKind5_190.Boss);
+            string potToken = "";
+            try { potToken = LearnedValueStore.NormalizePotionKey(pot.Id != null ? pot.Id.ToString() : ""); } catch { }
+            bool isTrueScalingPot = PotionRoomPolicy5_190.IsTrueCombatScalingPotionToken(potToken);
+            if (isBossFight) cost *= PotionRoomPolicy5_190.OpportunityCostMultiplierForBoss(isAct3FirstOfDoubleBoss, isTrueScalingPot, isBoss1Urgent);
             else if (isEliteFight) cost *= PotionRoomPolicy5_190.OpportunityCostMultiplier(PotionRoomKind5_190.Elite);
             else cost *= PotionRoomPolicy5_190.OpportunityCostMultiplier(PotionRoomKind5_190.Normal);
 
@@ -18454,8 +18552,7 @@ namespace AiTeammate
             // #5.182: retention tier from the full registry drives belt opportunity cost.
             try
             {
-                string token = LearnedValueStore.NormalizePotionKey(pot.Id != null ? pot.Id.ToString() : "");
-                PotionEntry pe = PotionFullRegistry.GetById(token);
+                PotionEntry pe = PotionFullRegistry.GetById(potToken);
                 if (pe != null)
                 {
                     if (pe.Token == "FRUIT_JUICE") return 0.0; // drink now, free the slot

@@ -1021,7 +1021,7 @@ namespace AiTeammate.AlphaDefect
                         continue;
                     }
                     double lg = ApplyCoopRestLogitBias(
-                        raw.AllLogits[c], ro is HealRestSiteOption, isCoopParty, effectiveMinAllyRatio, selfHpRatio);
+                        raw.AllLogits[c], ro is HealRestSiteOption, isCoopParty, effectiveMinAllyRatio, selfHpRatio, actIndex, isBeforeBoss);
                     if (forceCoopHeal && ro is HealRestSiteOption)
                     {
                         lg = Math.Max(lg + 25.0, 50.0);
@@ -2303,7 +2303,17 @@ namespace AiTeammate.AlphaDefect
             bool isBeforeBoss,
             bool isLowSustainChar)
         {
-            double floorThresh = isBeforeBoss ? 0.60 : 0.45;
+            double floorThresh;
+            if (isBeforeBoss)
+            {
+                if (actIndex >= 2) floorThresh = 0.72;
+                else if (actIndex == 1) floorThresh = 0.66;
+                else floorThresh = 0.60;
+            }
+            else
+            {
+                floorThresh = 0.45;
+            }
             if (isLowSustainChar) floorThresh += 0.05;
             return selfHpRatio < floorThresh;
         }
@@ -2516,11 +2526,16 @@ namespace AiTeammate.AlphaDefect
             {
                 thresh = isBeforeBoss ? 0.75 : 0.65;
             }
+            else if (actIndex == 1)
+            {
+                thresh = isBeforeBoss ? 0.82 : 0.70;
+            }
             else
             {
-                thresh = isBeforeBoss ? 0.80 : 0.70;
+                thresh = isBeforeBoss ? 0.88 : 0.70;
             }
-            if (lowSustainClass) thresh = Math.Min(0.85, thresh + 0.05);
+            double maxCap = (actIndex >= 2 && isBeforeBoss) ? 0.90 : 0.85;
+            if (lowSustainClass) thresh = Math.Min(maxCap, thresh + 0.05);
             if (selfHpRatio >= thresh) return true;
             return false;
         }
@@ -2546,6 +2561,22 @@ namespace AiTeammate.AlphaDefect
                 return rawLogit - 0.25;
             }
             return rawLogit;
+        }
+
+        public static double ApplyCoopRestLogitBias(
+            double rawLogit,
+            bool isHealOption,
+            bool isCoopParty,
+            double minAllyHpRatio,
+            double selfHpRatio,
+            int actIndex,
+            bool isBeforeBoss)
+        {
+            if (actIndex >= 2 && isBeforeBoss)
+            {
+                return rawLogit;
+            }
+            return ApplyCoopRestLogitBias(rawLogit, isHealOption, isCoopParty, minAllyHpRatio, selfHpRatio);
         }
 
         public static bool TryReadWuppyHp(Player player, out int curHp, out int maxHp)

@@ -13,6 +13,8 @@
 //
 // Everything here is pure and Godot-free so `tests/run_test_5_190.py` can drive it offline.
 using System;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace AiTeammate
 {
@@ -87,6 +89,140 @@ namespace AiTeammate
             if (room == PotionRoomKind5_190.Boss) return 0.0;
             if (room == PotionRoomKind5_190.Elite) return 0.60;
             return 2.60;
+        }
+
+        public static bool IsTrueCombatScalingPotionToken(string potionToken)
+        {
+            string tok = (potionToken ?? "").Trim().ToUpperInvariant();
+            if (tok.Length == 0) return false;
+            return tok.IndexOf("STRENGTH", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("DEXTERITY", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("CULTIST", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("FOCUS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("POWER", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("CAPACITY", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ESSENCE_OF_DARKNESS", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("REGEN", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("HEART_OF_IRON", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("FRUIT_JUICE", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("BLESSING", StringComparison.Ordinal) >= 0
+                || tok.IndexOf("ANCIENT", StringComparison.Ordinal) >= 0;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha2 (P2): A10 Act 3 Boss 1 keeps 0.30x opportunity cost so non-lethal turns
+        /// conserve survival/rare potions for Boss 2; Boss 2 and single-boss fights stay 0.0.
+        /// </summary>
+        public static double OpportunityCostMultiplierForBoss(bool isAct3FirstOfDoubleBoss)
+        {
+            return isAct3FirstOfDoubleBoss ? 0.30 : 0.0;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha4 (P1): Stratified A10 Act 3 Boss 1 opportunity cost — true permanent
+        /// combat-scaling potions stay cheap (0.20x), while burst/utility/instant potions keep
+        /// 0.75x cost so non-urgent turns conserve them for peak turns / Boss 2.
+        /// </summary>
+        public static double OpportunityCostMultiplierForBoss(bool isAct3FirstOfDoubleBoss, bool isTrueScalingPotion)
+        {
+            if (!isAct3FirstOfDoubleBoss) return 0.0;
+            return isTrueScalingPotion ? 0.20 : 0.75;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha4.1: Act 3 Boss 1 urgent-state predicate to unlock burst/utility potion
+        /// opportunity cost during late/critical/kill-window turns.
+        /// </summary>
+        public static bool IsAct3Boss1PotionUrgentPure(
+            int roundNumber,
+            double teamAvgHpRatio,
+            double bossHpRatio,
+            double actorHpRatio)
+        {
+            return roundNumber >= 5
+                || teamAvgHpRatio < 0.65
+                || bossHpRatio < 0.35
+                || actorHpRatio < 0.50;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha4.1: 3-arg overload that zeroes Boss 1 opportunity cost once urgent.
+        /// </summary>
+        public static double OpportunityCostMultiplierForBoss(
+            bool isAct3FirstOfDoubleBoss,
+            bool isTrueScalingPotion,
+            bool isBoss1Urgent)
+        {
+            if (!isAct3FirstOfDoubleBoss) return 0.0;
+            if (isBoss1Urgent) return 0.0;
+            return isTrueScalingPotion ? 0.20 : 0.75;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha2 (P2): Pure fail-closed predicate for A10 Act 3 Boss 1 (with Boss 2 still ahead).
+        /// </summary>
+        public static bool IsAct3FirstOfDoubleBossPure(
+            int actIndex,
+            int ascensionLevel,
+            int childCount,
+            bool hasBossChild)
+        {
+            if (actIndex < 2) return false;
+            if (ascensionLevel >= 0 && ascensionLevel < 10) return false;
+            if (childCount <= 0) return false;
+            return hasBossChild;
+        }
+
+        /// <summary>
+        /// v1.7.0-alpha2 (P2): Runtime check for A10 Act 3 Boss 1. Strictly requires non-empty
+        /// CurrentMapPoint.Children containing a Boss node (never treats empty Children as true,
+        /// so Boss 2 always returns false). Any null or exception fails closed to false.
+        /// </summary>
+        public static bool IsAct3FirstOfDoubleBoss(IRunState runState)
+        {
+            try
+            {
+                if (runState == null) return false;
+                int actIndex = runState.CurrentActIndex;
+                if (actIndex < 2) return false;
+                int ascLevel = -1;
+                try
+                {
+                    System.Reflection.PropertyInfo pi = runState.GetType().GetProperty(
+                        "AscensionLevel",
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                    if (pi != null && pi.CanRead)
+                    {
+                        object v = pi.GetValue(runState, null);
+                        if (v is int) ascLevel = (int)v;
+                    }
+                }
+                catch { ascLevel = -1; }
+                MapPoint cur = runState.CurrentMapPoint;
+                if (cur == null) return false;
+                var children = cur.Children;
+                if (children == null || children.Count <= 0) return false;
+                bool hasBossChild = false;
+                foreach (MapPoint ch in children)
+                {
+                    if (ch == null) continue;
+                    try
+                    {
+                        string pt = ch.PointType.ToString();
+                        if (string.Equals(pt, "Boss", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasBossChild = true;
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+                return IsAct3FirstOfDoubleBossPure(actIndex, ascLevel, children.Count, hasBossChild);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static PotionRoomKind5_190 Resolve(bool isBossRoom, bool isEliteRoom)
@@ -286,6 +422,23 @@ namespace AiTeammate
             double bossHpRatio,
             int unblockedDamage)
         {
+            return ComputeBossPotionScoreBoostPure(
+                partySize, isObserverOnly, isBossRoom, actIndex, roundNumber,
+                potionToken, teamAvgHpRatio, bossHpRatio, unblockedDamage, false);
+        }
+
+        public static double ComputeBossPotionScoreBoostPure(
+            int partySize,
+            bool isObserverOnly,
+            bool isBossRoom,
+            int actIndex,
+            int roundNumber,
+            string potionToken,
+            double teamAvgHpRatio,
+            double bossHpRatio,
+            int unblockedDamage,
+            bool isAct3FirstOfDoubleBoss)
+        {
             if (isObserverOnly || partySize < 2 || !isBossRoom) return 0.0;
             string tok = (potionToken ?? "").Trim().ToUpperInvariant();
             if (tok == "FAIRY_IN_A_BOTTLE" || tok.IndexOf("FAIRY", StringComparison.Ordinal) >= 0
@@ -321,6 +474,16 @@ namespace AiTeammate
 
             if (actIndex >= 2)
             {
+                if (isAct3FirstOfDoubleBoss)
+                {
+                    bool isTrueScaling = IsTrueCombatScalingPotionToken(tok);
+                    double boost = (isTrueScaling && roundNumber <= 3) ? 28.0 : 0.0;
+                    if (teamAvgHpRatio < 0.65 || roundNumber >= 5 || bossHpRatio < 0.35 || unblockedDamage >= 28)
+                    {
+                        boost += 30.0;
+                    }
+                    return boost;
+                }
                 if (isScalingOrUtility)
                 {
                     return (roundNumber <= 4) ? 55.0 : 35.0;
@@ -354,6 +517,26 @@ namespace AiTeammate
             double effectiveHp,
             double lethalIncomingPenalty)
         {
+            return ComputeBossPotionTerminalBonusPure(
+                partySize, isObserverOnly, isBossRoom, actIndex, roundNumber,
+                potionsUsedCount, teamAvgHpRatio, bossHpRatio, netHpLoss,
+                effectiveHp, lethalIncomingPenalty, false);
+        }
+
+        public static double ComputeBossPotionTerminalBonusPure(
+            int partySize,
+            bool isObserverOnly,
+            bool isBossRoom,
+            int actIndex,
+            int roundNumber,
+            int potionsUsedCount,
+            double teamAvgHpRatio,
+            double bossHpRatio,
+            double netHpLoss,
+            double effectiveHp,
+            double lethalIncomingPenalty,
+            bool isAct3FirstOfDoubleBoss)
+        {
             if (isObserverOnly || partySize < 2 || !isBossRoom || potionsUsedCount <= 0
                 || lethalIncomingPenalty > 0.0 || (effectiveHp > 0.0 && netHpLoss >= effectiveHp))
             {
@@ -361,6 +544,16 @@ namespace AiTeammate
             }
             if (actIndex >= 2)
             {
+                if (isAct3FirstOfDoubleBoss)
+                {
+                    bool urgent = (teamAvgHpRatio < 0.65
+                        || roundNumber >= 5
+                        || bossHpRatio < 0.35
+                        || netHpLoss >= 20.0
+                        || lethalIncomingPenalty > 0.0);
+                    if (!urgent) return 0.0;
+                    return Math.Min(16.0, potionsUsedCount * 9.0);
+                }
                 return Math.Min(22.0, potionsUsedCount * ((roundNumber <= 4) ? 12.0 : 8.0));
             }
             if (actIndex == 1)

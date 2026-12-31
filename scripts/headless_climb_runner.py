@@ -18,6 +18,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -31,6 +32,8 @@ import time
 DEFAULT_STS2_ROOT = r"F:\SteamLibrary\steamapps\common\Slay the Spire 2"
 STEAM_APP_ID = "2868840"
 HEADLESS_FLAGS = ["--headless", "--rendering-driver", "dummy", "--audio-driver", "Dummy"]
+OFFICIAL_CHARACTERS = ("IRONCLAD", "SILENT", "DEFECT", "NECROBINDER", "REGENT", "FOOL")
+MAX_TASK_RETRIES = 2
 
 MAX_LOG_READ_BYTES = 4 * 1024 * 1024
 MAX_LOG_LINES_PER_POLL = 400
@@ -597,10 +600,17 @@ class RunClock(object):
 
 
 def format_run_line(rec):
-    return "[run {idx}] {p1}/{p2} result={res} act={act} floor={floor} battles={b} hp/battle={hp:.1f} {dur:.1f}s".format(
+    chars = [rec.get("p1_char", "?"), rec.get("p2_char", "?")]
+    if rec.get("p3_char"):
+        chars.append(rec.get("p3_char"))
+    if rec.get("p4_char"):
+        chars.append(rec.get("p4_char"))
+    roster = "/".join(str(c) for c in chars)
+    seed_part = " seed={0}".format(rec["seed"]) if rec.get("seed") is not None else ""
+    return "[run {idx}] {roster}{seed_part} result={res} act={act} floor={floor} battles={b} hp/battle={hp:.1f} {dur:.1f}s".format(
         idx=rec.get("run_idx", "?"),
-        p1=rec.get("p1_char", "?"),
-        p2=rec.get("p2_char", "?"),
+        roster=roster,
+        seed_part=seed_part,
         res=rec.get("result", "?"),
         act=rec.get("act", 0),
         floor=rec.get("floor", 0),
@@ -903,7 +913,14 @@ def build_worker_env(args, max_runs, summary_path, worker_id=None, real_appdata=
     else:
         env.pop("AITEAMMATE_WORKER_SAVES_DIR", None)
     seed_base = getattr(args, "seed_base", None)
-    has_pinned_task = bool(getattr(args, "pinned_snapshot_dir", None)) or bool(getattr(args, "snapshot_tasks", None))
+    has_pinned_task = (
+        bool(getattr(args, "pinned_snapshot_dir", None))
+        or bool(getattr(args, "snapshot_tasks", None))
+        or bool(getattr(args, "run_tasks", None))
+        or bool(getattr(args, "_pinned_task", False))
+        or bool(getattr(args, "paired_roster", False))
+        or bool(getattr(args, "roster_manifest", None))
+    )
     if not has_pinned_task and seed_base is not None and worker_id and worker_id.startswith("w") and worker_id[1:].isdigit():
         slot_idx = max(0, int(worker_id[1:]) - 1)
         per_worker_stride = max(1, (int(getattr(args, "runs", 1)) + clamp_workers(getattr(args, "workers", 1)) - 1) // clamp_workers(getattr(args, "workers", 1)))
@@ -934,6 +951,189 @@ def kill_process(proc, label):
         pass
 
 
+# --------------------------------------------------------------------------- paired roster & tasks
+
+
+def derive_deterministic_lineup(seed, party_size, pool=None):
+    """Deterministically sample `party_size` distinct characters for (seed, party_size)."""
+    candidates = list(OFFICIAL_CHARACTERS if pool is None else pool)
+    k = int(party_size)
+    if k < 1 or k > len(candidates):
+        raise ValueError("party_size={0} out of range for pool of size {1}".format(k, len(candidates)))
+    digest = hashlib.sha256("sts2_paired_roster_v1:{0}:{1}".format(k, int(seed)).encode("utf-8")).digest()
+    h = int.from_bytes(digest[:8], "big", signed=False)
+    rng = random.Random(h)
+    return rng.sample(candidates, k)
+
+
+def build_paired_roster_tasks(args):
+    """Build deterministic (seed, lineup) tasks for --paired-roster."""
+    seed_base = getattr(args, "seed_base", None)
+    if seed_base is None:
+        raise ValueError("--paired-roster requires --seed-base")
+    runs = int(getattr(args, "runs", 1))
+    party_size = int(getattr(args, "party_size", 2) or 2)
+    raw_slots = [
+        getattr(args, "p1", "RANDOM"),
+        getattr(args, "p2", "RANDOM"),
+        getattr(args, "p3", "RANDOM"),
+        getattr(args, "p4", "RANDOM"),
+    ][:party_size]
+    pinned = []
+    for slot in raw_slots:
+        val = str(slot).strip() if slot is not None else "RANDOM"
+        if not val or val.upper() == "RANDOM":
+            pinned.append(None)
+        else:
+            pinned.append(val.upper())
+
+    all_random = all(c is None for c in pinned)
+    tasks = []
+    for k in range(runs):
+        seed = int(seed_base) + k
+        if all_random:
+            lineup = derive_deterministic_lineup(seed, party_size)
+        else:
+            used = set(c for c in pinned if c is not None)
+            remaining_pool = [c for c in OFFICIAL_CHARACTERS if c not in used]
+            missing_idx = [i for i, c in enumerate(pinned) if c is None]
+            lineup = list(pinned)
+            if missing_idx:
+                drawn = derive_deterministic_lineup(seed, len(missing_idx), pool=remaining_pool)
+                for idx_pos, ch in zip(missing_idx, drawn):
+                    lineup[idx_pos] = ch
+        tasks.append({"pair_idx": k + 1, "seed": seed, "lineup": lineup})
+    return tasks
+
+
+def load_roster_manifest(manifest_path):
+    """Load JSONL or JSON array manifest of (seed, lineup) tasks sorted by seed ascending and deduplicated."""
+    with open(manifest_path, "r", encoding="utf-8-sig") as fh:
+        raw_text = fh.read().strip()
+    if not raw_text:
+        return []
+    if raw_text.startswith("["):
+        entries = json.loads(raw_text)
+        if not isinstance(entries, list):
+            raise ValueError("JSON manifest must be a list of objects")
+    else:
+        entries = []
+        for ln in raw_text.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            entries.append(json.loads(s))
+
+    by_seed = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_seed = entry.get("seed")
+        if raw_seed is None:
+            continue
+        try:
+            seed = int(raw_seed)
+        except (TypeError, ValueError):
+            continue
+        if seed in by_seed:
+            continue
+        lineup = None
+        raw_lineup = entry.get("lineup")
+        if isinstance(raw_lineup, (list, tuple)) and len(raw_lineup) > 0:
+            cleaned = [str(c).strip().upper() for c in raw_lineup if c is not None and str(c).strip()]
+            if cleaned:
+                lineup = cleaned
+        if not lineup:
+            chars = []
+            for key in ("p1_char", "p2_char", "p3_char", "p4_char"):
+                v = entry.get(key)
+                if v is not None and str(v).strip() and str(v).strip() != "?":
+                    chars.append(str(v).strip().upper())
+            if chars:
+                lineup = chars
+        if not lineup:
+            continue
+        by_seed[seed] = lineup
+
+    tasks = []
+    for pair_idx, seed in enumerate(sorted(by_seed.keys()), start=1):
+        tasks.append({"pair_idx": pair_idx, "seed": seed, "lineup": list(by_seed[seed])})
+    return tasks
+
+
+def _resolve_run_tasks(args):
+    """Resolve unified per-run task queue from run_tasks, snapshot_tasks, --paired-roster, or --roster-manifest."""
+    existing = getattr(args, "run_tasks", None)
+    if existing is not None:
+        return list(existing), None
+    snap_tasks = getattr(args, "snapshot_tasks", None)
+    if snap_tasks:
+        return list(snap_tasks), None
+
+    paired = bool(getattr(args, "paired_roster", False))
+    manifest_path = getattr(args, "roster_manifest", None)
+    if paired and manifest_path:
+        return None, "--paired-roster and --roster-manifest are mutually exclusive"
+    if paired:
+        if getattr(args, "seed_base", None) is None:
+            return None, "--paired-roster requires --seed-base"
+        return build_paired_roster_tasks(args), None
+    if manifest_path:
+        if not os.path.isfile(manifest_path):
+            return None, "roster manifest not found: {0}".format(manifest_path)
+        try:
+            tasks = load_roster_manifest(manifest_path)
+        except Exception as exc:
+            return None, "failed to load roster manifest {0}: {1}".format(manifest_path, exc)
+        if not tasks:
+            return None, "roster manifest contains no valid (seed, lineup) entries: {0}".format(manifest_path)
+        if getattr(args, "runs_explicit", False) and int(args.runs) < len(tasks):
+            tasks = tasks[:int(args.runs)]
+        return tasks, None
+    return [], None
+
+
+def _task_retry_key(task):
+    if not task:
+        return None
+    return (task.get("pair_idx"), task.get("seed"), task.get("snapshot_id"), id(task))
+
+
+def _make_task_stall_record(run_idx, worker_id, args_obj, task, duration_sec, wall_sec, reason):
+    lineup = (task.get("lineup") if task else None) or []
+    rec = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "run_idx": run_idx,
+        "p1_char": lineup[0] if len(lineup) >= 1 else getattr(args_obj, "p1", "RANDOM"),
+        "p2_char": lineup[1] if len(lineup) >= 2 else getattr(args_obj, "p2", "RANDOM"),
+        "result": STALL,
+        "act": 0,
+        "floor": 0,
+        "battles": 0,
+        "avg_hp_loss": 0.0,
+        "duration_sec": round(float(duration_sec), 1),
+        "reason": reason,
+    }
+    if len(lineup) >= 3:
+        rec["p3_char"] = lineup[2]
+    elif int(getattr(args_obj, "party_size", 2) or 2) >= 3:
+        rec["p3_char"] = getattr(args_obj, "p3", "RANDOM")
+    if len(lineup) >= 4:
+        rec["p4_char"] = lineup[3]
+    elif int(getattr(args_obj, "party_size", 2) or 2) >= 4:
+        rec["p4_char"] = getattr(args_obj, "p4", "RANDOM")
+    if worker_id:
+        rec["worker_id"] = worker_id
+    _apply_task_metadata(
+        rec,
+        task,
+        wall_sec=wall_sec,
+        contaminated=True,
+        contam_reason=reason,
+    )
+    return rec
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -941,6 +1141,7 @@ def _build_task_args(base_args, task):
     if not task:
         return base_args
     task_args = argparse.Namespace(**vars(base_args))
+    task_args._pinned_task = True
     snap_dir = task.get("snapshot_dir")
     if snap_dir:
         task_args.pinned_snapshot_dir = snap_dir
@@ -1106,9 +1307,10 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
             "batch_complete": False,
         })
 
-    snapshot_tasks = list(getattr(args, "snapshot_tasks", None) or [])
+    run_tasks = list(getattr(args, "run_tasks", None) or getattr(args, "snapshot_tasks", None) or [])
     task_cursor = 0
-    total_target = len(snapshot_tasks) if snapshot_tasks else args.runs
+    task_retries = {}
+    total_target = len(run_tasks) if run_tasks else args.runs
     print("[runner] worker pool : {0} concurrent workers (isolated APPDATA={1})".format(workers, workers_root))
     last_log = time.time()
     prev_wall = time.time()
@@ -1121,10 +1323,10 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
             rem = total_target - len(records)
             if idx_slot >= rem:
                 continue
-            if snapshot_tasks:
-                if task_cursor >= len(snapshot_tasks):
+            if run_tasks:
+                if task_cursor >= len(run_tasks):
                     break
-                t = snapshot_tasks[task_cursor]
+                t = run_tasks[task_cursor]
                 task_cursor += 1
                 _spawn_worker_slot(slot, exe, sts2_root, args, 1, curriculum, curriculum_label, snap_list, real_appdata, task=t)
             else:
@@ -1168,7 +1370,7 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                         contaminated=contam,
                         contam_reason=("wall_clock_jump" if contam else None),
                     )
-                    if snapshot_tasks:
+                    if run_tasks:
                         slot["current_task"] = None
                     records.append(rec)
                     append_jsonl_record(summary_path, rec)
@@ -1218,7 +1420,7 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                             contaminated=contam,
                             contam_reason=("wall_clock_jump" if contam else None),
                         )
-                        if snapshot_tasks:
+                        if run_tasks:
                             slot["current_task"] = None
                         records.append(rec)
                         append_jsonl_record(summary_path, rec)
@@ -1231,14 +1433,36 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                         consecutive_empty_exits = 0
                     else:
                         consecutive_empty_exits += 1
-                    has_more_snap = bool(snapshot_tasks) and (slot.get("current_task") is not None or task_cursor < len(snapshot_tasks))
+                    cur_t = slot.get("current_task")
+                    if run_tasks and cur_t is not None and not slot["saw_run"]:
+                        tkey = _task_retry_key(cur_t)
+                        retries = task_retries.get(tkey, 0) + 1
+                        task_retries[tkey] = retries
+                        if retries > MAX_TASK_RETRIES:
+                            print("[runner][{0}] task pair_idx={1} seed={2} exceeded crash retry limit ({3}) -> recording stall and advancing".format(
+                                slot["worker_id"], cur_t.get("pair_idx"), cur_t.get("seed"), MAX_TASK_RETRIES))
+                            stall_rec = _make_task_stall_record(
+                                len(records) + 1,
+                                slot["worker_id"],
+                                args,
+                                cur_t,
+                                now - slot["attempt_start"],
+                                max(0.0, now_mono - slot.get("attempt_mono_start", now_mono)),
+                                "worker_crash_limit",
+                            )
+                            slot["current_task"] = None
+                            consecutive_empty_exits = 0
+                            records.append(stall_rec)
+                            append_jsonl_record(summary_path, stall_rec)
+                            print("  [{0}] {1}".format(slot["worker_id"], format_run_line(stall_rec)))
+                    has_more_tasks = bool(run_tasks) and (slot.get("current_task") is not None or task_cursor < len(run_tasks))
                     need_restart = _should_restart_exited_worker(
                         code,
                         slot.get("attempt_runs", 0),
                         slot.get("budget", 0),
                         slot.get("batch_complete", False),
-                        bool(snapshot_tasks),
-                        has_more_snap,
+                        bool(run_tasks),
+                        has_more_tasks,
                     )
                     if not need_restart:
                         print("[runner][{0}] worker completed assigned runs ({1}/{2}, batch_complete={3}) -> retired cleanly".format(
@@ -1251,6 +1475,28 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                     slot["proc"] = None
                     killed_runs += 1
                     consecutive_empty_exits += 1
+                    cur_t = slot.get("current_task")
+                    if run_tasks and cur_t is not None:
+                        tkey = _task_retry_key(cur_t)
+                        retries = task_retries.get(tkey, 0) + 1
+                        task_retries[tkey] = retries
+                        if retries > MAX_TASK_RETRIES:
+                            print("[runner][{0}] task pair_idx={1} seed={2} exceeded retry limit on startup timeout ({3}) -> recording stall and advancing".format(
+                                slot["worker_id"], cur_t.get("pair_idx"), cur_t.get("seed"), MAX_TASK_RETRIES))
+                            stall_rec = _make_task_stall_record(
+                                len(records) + 1,
+                                slot["worker_id"],
+                                args,
+                                cur_t,
+                                now - slot["attempt_start"],
+                                max(0.0, now_mono - slot.get("attempt_mono_start", now_mono)),
+                                "worker_crash_limit",
+                            )
+                            slot["current_task"] = None
+                            consecutive_empty_exits = 0
+                            records.append(stall_rec)
+                            append_jsonl_record(summary_path, stall_rec)
+                            print("  [{0}] {1}".format(slot["worker_id"], format_run_line(stall_rec)))
                     need_restart = True
                 elif slot["clock"] is not None and slot["clock"].wall_exceeded(now):
                     print("[runner][{0}] wall clock exceeded ({1:.0f}s) -> restarting worker".format(
@@ -1259,28 +1505,16 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                     _close_slot_log(slot)
                     slot["proc"] = None
                     killed_runs += 1
-                    stall_rec = {
-                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "run_idx": len(records) + 1,
-                        "worker_id": slot["worker_id"],
-                        "p1_char": args.p1,
-                        "p2_char": args.p2,
-                        "result": STALL,
-                        "act": 0,
-                        "floor": 0,
-                        "battles": 0,
-                        "avg_hp_loss": 0.0,
-                        "duration_sec": round(now - slot["attempt_start"], 1),
-                        "reason": "launcher_wall_clock",
-                    }
-                    _apply_task_metadata(
-                        stall_rec,
+                    stall_rec = _make_task_stall_record(
+                        len(records) + 1,
+                        slot["worker_id"],
+                        args,
                         slot.get("current_task"),
-                        wall_sec=max(0.0, now_mono - slot.get("attempt_mono_start", now_mono)),
-                        contaminated=True,
-                        contam_reason="launcher_wall_clock",
+                        now - slot["attempt_start"],
+                        max(0.0, now_mono - slot.get("attempt_mono_start", now_mono)),
+                        "launcher_wall_clock",
                     )
-                    if snapshot_tasks:
+                    if run_tasks:
                         slot["current_task"] = None
                     records.append(stall_rec)
                     append_jsonl_record(summary_path, stall_rec)
@@ -1291,10 +1525,10 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
                     if consecutive_empty_exits >= max(3, workers * 2) and args.fail_fast:
                         print("[runner] aborting: {0} consecutive worker attempts produced no run".format(consecutive_empty_exits))
                         return records, batch_start, killed_runs
-                    if snapshot_tasks:
+                    if run_tasks:
                         next_t = slot.get("current_task")
-                        if next_t is None and task_cursor < len(snapshot_tasks):
-                            next_t = snapshot_tasks[task_cursor]
+                        if next_t is None and task_cursor < len(run_tasks):
+                            next_t = run_tasks[task_cursor]
                             task_cursor += 1
                         if next_t is not None:
                             _spawn_worker_slot(slot, exe, sts2_root, args, 1, curriculum, curriculum_label, snap_list, real_appdata, task=next_t)
@@ -1322,7 +1556,7 @@ def _run_multi_worker_batch(args, exe, sts2_root, summary_path, curriculum, curr
         for slot in slots:
             proc = slot.get("proc")
             if proc is not None:
-                if len(records) >= args.runs:
+                if len(records) >= total_target:
                     try:
                         proc.wait(timeout=15)
                     except Exception:
@@ -1342,6 +1576,14 @@ def run_batch(args):
     args.workers = clamp_workers(getattr(args, "workers", 1))
     if getattr(args, "max_wall_sec", None) is None:
         args.max_wall_sec = resolve_max_wall_sec(getattr(args, "party_size", 2), None)
+    run_tasks, task_err = _resolve_run_tasks(args)
+    if task_err:
+        print("[runner] ERROR: {0}".format(task_err))
+        return 2
+    if run_tasks:
+        args.run_tasks = run_tasks
+    total_target = len(run_tasks) if run_tasks else args.runs
+
     sts2_root = resolve_sts2_root(args.sts2_root)
     exe = os.path.join(sts2_root, "SlayTheSpire2.exe")
     if not os.path.exists(exe):
@@ -1358,7 +1600,7 @@ def run_batch(args):
     print("[runner] exe        : {0}".format(exe))
     print("[runner] flags      : {0}".format(" ".join(HEADLESS_FLAGS)))
     print("[runner] target runs: {0}  workers={1}  timescale={2}  max_floors={3}  stall_timeout={4}s  max_wall={5}s".format(
-        args.runs, args.workers, args.timescale, args.max_floors or "none", args.stall_timeout, args.max_wall_sec))
+        total_target, args.workers, args.timescale, args.max_floors or "none", args.stall_timeout, args.max_wall_sec))
     print("[runner] summary    : {0}".format(summary_path))
     if pre_existing:
         print("[runner] summary already holds {0} line(s) from earlier batches (ignored for this batch)".format(pre_existing))
@@ -1381,12 +1623,10 @@ def run_batch(args):
     curriculum = bool(enabled_curricula)
     curriculum_label = enabled_curricula[0].lstrip("-") if curriculum else ""
     snap_list = []
-    snapshot_tasks = list(getattr(args, "snapshot_tasks", None) or [])
-    target_runs = len(snapshot_tasks) if snapshot_tasks else args.runs
     if curriculum:
         if curriculum_act2:
             snap_dir = resolve_snapshot_dir(getattr(args, "snapshot_dir", None))
-            snap_list = [t["snapshot_dir"] for t in snapshot_tasks if t.get("snapshot_dir")] if snapshot_tasks else list_act2_snapshots(snap_dir, party_size=args.party_size)
+            snap_list = [t["snapshot_dir"] for t in run_tasks if t.get("snapshot_dir")] if run_tasks else list_act2_snapshots(snap_dir, party_size=args.party_size)
             if not snap_list:
                 print("[runner] ERROR: --act2-curriculum requires at least 1 Act 2 snapshot in {0}. Run normal mode first to collect snapshots.".format(snap_dir))
                 return 2
@@ -1421,7 +1661,7 @@ def run_batch(args):
         if args.auto_train:
             run_auto_train()
         run_macro_health_check(summary_path)
-        ok = len(records) >= target_runs and summary["runs"] > 0
+        ok = len(records) >= total_target and summary["runs"] > 0
         return 0 if ok else 1
 
     tailer = JsonlTailer(summary_path, skip_lines=pre_existing)
@@ -1430,6 +1670,7 @@ def run_batch(args):
     attempt = 0
     consecutive_failures = 0
     killed_runs = 0
+    task_retries = {}
 
     saves_dir = None
     backup_tmp = None
@@ -1444,10 +1685,10 @@ def run_batch(args):
             curriculum_label, len(snap_list), snap_dir, len(backed)))
 
     try:
-        while len(records) < target_runs:
-            cur_task = snapshot_tasks[len(records)] if (snapshot_tasks and len(records) < len(snapshot_tasks)) else None
+        while len(records) < total_target:
+            cur_task = run_tasks[len(records)] if (run_tasks and len(records) < len(run_tasks)) else None
             effective_args = _build_task_args(args, cur_task)
-            remaining = 1 if snapshot_tasks else (args.runs - len(records))
+            remaining = 1 if run_tasks else (total_target - len(records))
             attempt += 1
             if curriculum:
                 chosen_snap = cur_task["snapshot_dir"] if (cur_task and cur_task.get("snapshot_dir")) else random.choice(snap_list)
@@ -1486,6 +1727,7 @@ def run_batch(args):
             clock = RunClock(effective_args.max_wall_sec, startup_patience)
             clock.arm_idle(attempt_start)
             saw_run = False
+            wall_stalled = False
 
             # Echo the mod's own [Headless] lines from the attempt log for live debugging.
             while True:
@@ -1518,17 +1760,17 @@ def run_batch(args):
                     print("  " + format_run_line(rec))
                     s = summarize(records, time.time() - batch_start)
                     print("    progress: {0}/{1} runs  win={2:.0f}%  floors/min={3:.2f}  stall={4}".format(
-                        len(records), args.runs, s["win_rate"], s["floors_per_min"], s["stalls"]))
-                    if len(records) >= args.runs:
+                        len(records), total_target, s["win_rate"], s["floors_per_min"], s["stalls"]))
+                    if len(records) >= total_target:
                         break
 
                 now = time.time()
                 if now - last_log >= 15.0:
                     last_log = now
                     print("[runner]   ... heartbeat: {0}/{1} runs, process alive={2}, idle={3:.0f}s".format(
-                        len(records), args.runs, proc.poll() is None, now - last_activity))
+                        len(records), total_target, proc.poll() is None, now - last_activity))
 
-                if len(records) >= args.runs:
+                if len(records) >= total_target:
                     break
 
                 code = proc.poll()
@@ -1549,35 +1791,50 @@ def run_batch(args):
                         run_elapsed, effective_args.max_wall_sec))
                     kill_process(proc, "wall-clock")
                     killed_runs += 1
+                    wall_stalled = True
                     # The run that was in flight never produced a record: count it as a stall so the
                     # batch still terminates and the summary stays honest.
-                    stall_rec = {
-                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "run_idx": len(records) + 1,
-                        "p1_char": effective_args.p1,
-                        "p2_char": effective_args.p2,
-                        "result": STALL,
-                        "act": 0,
-                        "floor": 0,
-                        "battles": 0,
-                        "avg_hp_loss": 0.0,
-                        "duration_sec": round(now - attempt_start, 1),
-                        "reason": "launcher_wall_clock",
-                    }
-                    _apply_task_metadata(
-                        stall_rec,
+                    stall_rec = _make_task_stall_record(
+                        len(records) + 1,
+                        None,
+                        effective_args,
                         cur_task,
-                        wall_sec=max(0.0, time.monotonic() - attempt_mono_start),
-                        contaminated=True,
-                        contam_reason="launcher_wall_clock",
+                        now - attempt_start,
+                        max(0.0, time.monotonic() - attempt_mono_start),
+                        "launcher_wall_clock",
                     )
                     records.append(stall_rec)
+                    append_jsonl_record(summary_path, stall_rec)
+                    tailer.poll()
                     print("  " + format_run_line(records[-1]))
                     break
 
                 time.sleep(0.25)
 
-            if len(records) >= args.runs:
+            # Final drain in case a record was flushed right before exit
+            if len(records) < total_target:
+                for rec in tailer.poll():
+                    saw_run = True
+                    consecutive_failures = 0
+                    rec = dict(rec)
+                    wall_sec = max(0.0, time.monotonic() - attempt_mono_start)
+                    contam = abs((time.time() - attempt_start) - wall_sec) > 30.0
+                    _apply_task_metadata(
+                        rec,
+                        cur_task,
+                        wall_sec=wall_sec,
+                        contaminated=contam,
+                        contam_reason=("wall_clock_jump" if contam else None),
+                    )
+                    records.append(rec)
+                    print("  " + format_run_line(rec))
+                    s = summarize(records, time.time() - batch_start)
+                    print("    progress: {0}/{1} runs  win={2:.0f}%  floors/min={3:.2f}  stall={4}".format(
+                        len(records), total_target, s["win_rate"], s["floors_per_min"], s["stalls"]))
+                    if len(records) >= total_target:
+                        break
+
+            if len(records) >= total_target:
                 # The mod calls NGame.Quit() the moment the budget is spent; give it time to shut
                 # down cleanly (save + steam + FMOD) before we force anything.
                 try:
@@ -1597,7 +1854,29 @@ def run_batch(args):
                 if "[Headless]" in line:
                     print("    " + line)
 
-            if len(records) < args.runs:
+            if run_tasks and cur_task is not None and not saw_run and not wall_stalled and len(records) < total_target:
+                tkey = _task_retry_key(cur_task)
+                retries = task_retries.get(tkey, 0) + 1
+                task_retries[tkey] = retries
+                if retries > MAX_TASK_RETRIES:
+                    print("[runner] task pair_idx={0} seed={1} exceeded crash retry limit ({2}) -> recording stall and advancing".format(
+                        cur_task.get("pair_idx"), cur_task.get("seed"), MAX_TASK_RETRIES))
+                    stall_rec = _make_task_stall_record(
+                        len(records) + 1,
+                        None,
+                        effective_args,
+                        cur_task,
+                        time.time() - attempt_start,
+                        max(0.0, time.monotonic() - attempt_mono_start),
+                        "worker_crash_limit",
+                    )
+                    records.append(stall_rec)
+                    append_jsonl_record(summary_path, stall_rec)
+                    tailer.poll()
+                    print("  " + format_run_line(stall_rec))
+                    saw_run = True
+
+            if len(records) < total_target:
                 if saw_run:
                     consecutive_failures = 0
                 else:
@@ -1605,7 +1884,7 @@ def run_batch(args):
                 if consecutive_failures >= 3 and args.fail_fast:
                     print("[runner] aborting: {0} consecutive attempts produced no run".format(consecutive_failures))
                     break
-                print("[runner] {0} run(s) remaining -> restarting".format(args.runs - len(records)))
+                print("[runner] {0} run(s) remaining -> restarting".format(total_target - len(records)))
                 time.sleep(2.0)
 
     finally:
@@ -1624,7 +1903,7 @@ def run_batch(args):
         run_auto_train()
     run_macro_health_check(summary_path)
 
-    ok = len(records) >= args.runs and summary["runs"] > 0
+    ok = len(records) >= total_target and summary["runs"] > 0
     return 0 if ok else 1
 
 
@@ -1687,7 +1966,7 @@ def resolve_max_wall_sec(party_size, explicit_max_wall_sec=None):
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description="Headless Slay the Spire 2 AutoClimb batch runner (Directive #5.187)")
-    p.add_argument("--runs", type=int, default=5, help="number of completed runs (default 5)")
+    p.add_argument("--runs", type=int, default=None, help="number of completed runs (default 5; or all entries when --roster-manifest is set)")
     p.add_argument("--workers", type=int, default=1, help="parallel headless worker processes (default 1, clamped [1, 8])")
     p.add_argument("--timescale", type=float, default=8.0, help="Engine.TimeScale (default 8.0, clamped [1,20])")
     p.add_argument("--p1", default="RANDOM", help="P1 character id or RANDOM")
@@ -1713,11 +1992,16 @@ def parse_args(argv):
     p.add_argument("--act3-curriculum", action="store_true", help="inject Act 3 start snapshots (reserved for Act 3 curriculum)")
     p.add_argument("--act3-snapshot-dir", default=None, help="override Act3Snapshots directory")
     p.add_argument("--seed-base", type=int, default=None, help="deterministic integer base seed for same-seed A/B comparison (run k uses seed_base + k - 1)")
+    p.add_argument("--paired-roster", action="store_true", help="deterministically pin (seed, lineup) per run from --seed-base and --party-size")
+    p.add_argument("--roster-manifest", default=None, help="path to JSONL or JSON array manifest of (seed, lineup) pairs (mutually exclusive with --paired-roster)")
     p.add_argument("--draft-mode", choices=["legacy", "neural"], default="neural", help="macro draft scoring mode: neural (default) or legacy")
     p.add_argument("--macro-backend", choices=["alphadefect", "neural", "legacy"], default="alphadefect", help="macro decision backend: alphadefect (default, ONNX with neural fallback), neural, or legacy")
     p.add_argument("--fail-fast", action="store_true", default=True, help=argparse.SUPPRESS)
     p.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
+    args.runs_explicit = args.runs is not None
+    if args.runs is None:
+        args.runs = 5
     explicit_wall = args.run_timeout_sec if args.run_timeout_sec is not None else args.max_wall_sec
     args.max_wall_sec = resolve_max_wall_sec(args.party_size, explicit_wall)
     return args
@@ -1727,6 +2011,12 @@ def main(argv=None):
     args = parse_args(argv if argv is not None else sys.argv[1:])
     if sum(bool(x) for x in (args.act2_curriculum, args.act1_boss_curriculum, args.act2_boss_curriculum, args.act3_curriculum)) > 1:
         print("[runner] ERROR: --act2-curriculum, --act1-boss-curriculum, --act2-boss-curriculum, and --act3-curriculum are mutually exclusive")
+        return 2
+    if args.paired_roster and args.roster_manifest:
+        print("[runner] ERROR: --paired-roster and --roster-manifest are mutually exclusive")
+        return 2
+    if args.paired_roster and args.seed_base is None:
+        print("[runner] ERROR: --paired-roster requires --seed-base")
         return 2
     if args.runs < 1:
         print("[runner] --runs must be >= 1")
