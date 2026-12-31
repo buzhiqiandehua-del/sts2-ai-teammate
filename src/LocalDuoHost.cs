@@ -1913,7 +1913,7 @@ namespace AiTeammate
                 if (rm != null)
                 {
                     if (rm.WinTime > 0) return true;
-                    if (rm.History != null && rm.History.get_Win()) return true;
+                    if (rm.History != null && rm.History.Win) return true;
                 }
             }
             catch { }

@@ -1452,7 +1452,7 @@ namespace AiTeammate
                 var rm = MegaCrit.Sts2.Core.Runs.RunManager.Instance;
                 if (rm != null)
                 {
-                    if (rm.WinTime > 0 || (rm.History != null && rm.History.get_Win()))
+                    if (rm.WinTime > 0 || (rm.History != null && rm.History.Win))
                     {
                         runWon = true;
                     }

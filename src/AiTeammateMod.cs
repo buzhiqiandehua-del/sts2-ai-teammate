@@ -6380,7 +6380,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
                     if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return;
                     if ((props & MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered) != 0) return;
                     if (cardPlay == null) return;
-                    MegaCrit.Sts2.Core.Models.CardModel card = cardPlay.get_Card();
+                    MegaCrit.Sts2.Core.Models.CardModel card = cardPlay.Card;
                     if (card == null) return;
                     if (!TurnCoordinator.IsInCombat()) return;
 
