@@ -312,7 +312,7 @@ namespace AiTeammate
         }
 
         // =========================================================================
-        //  1A. COMBAT JOINT (4P simultaneous turn, actingSeat = -1)
+        //  1A. COMBAT JOINT (4P exact per-seat evaluation + confidence arbitration)
         // =========================================================================
         public static bool TryDecideCombatJoint(RunManager rm, out LegalAction chosen, out List<LegalAction> rankedFallback)
         {
@@ -328,27 +328,67 @@ namespace AiTeammate
                 lock (_inferLock)
                 {
                     RunState run = rm.State;
+                    CombatManager cm = CombatManager.Instance;
+                    if (cm == null || !cm.IsInProgress)
+                    {
+                        return RecordFallback("CombatJoint", "no-combat");
+                    }
                     RunContext ctx = GetRunContext(run);
-                    int actingSeat = (run.Players.Count >= 2) ? -1 : 0;
-                    var info = new CombatContext();
-                    Decision d = new Decision().Reset(DecisionKind.Combat, actingSeat: actingSeat, context: info);
-                    ctx.OfferUndoEndTurn = false;
-                    NotReady why = CombatHandler.Enumerate(CombatManager.Instance, rm, run.Players, run.Players[0], info, d, ctx, whileOthersAct: false);
-                    if (why != NotReady.Ready)
-                    {
-                        return RecordFallback("CombatJoint", "not-ready:" + why);
-                    }
-                    if (d.Actions.Count == 0)
-                    {
-                        return RecordFallback("CombatJoint", "no-actions");
-                    }
-                    d.ActingSeat = actingSeat;
-                    d.Seal(allowAbandon: false);
-                    d.Episode = ctx;
+                    var seatCandidates = new List<(int Seat, LegalAction TopAction, float TopProb, List<LegalAction> Ranked)>(run.Players.Count);
 
-                    return InferLocked("CombatJoint", d,
-                        static a => a.Verb != Verb.UndoEndTurn && a.Verb != Verb.DiscardPotion,
-                        out chosen, out rankedFallback);
+                    for (int s = 0; s < run.Players.Count; s++)
+                    {
+                        Player p = run.Players[s];
+                        if (p == null || p.Creature == null || !p.Creature.IsAlive) continue;
+                        bool readyToEnd = true;
+                        try { readyToEnd = cm.IsPlayerReadyToEndTurn(p); } catch { readyToEnd = true; }
+                        if (readyToEnd) continue;
+
+                        var info = new CombatContext();
+                        Decision d = new Decision().Reset(DecisionKind.Combat, actingSeat: s, context: info);
+                        ctx.OfferUndoEndTurn = false;
+                        // Pass run.Players[0] as local seat so P2..P4 are not rejected by ActionsDisabledLocally after P1 ends turn,
+                        // while actingSeat: s ensures ObsEncoder encodes seat s's exact private view (no seat=0 contamination).
+                        NotReady why = CombatHandler.Enumerate(cm, rm, run.Players, run.Players[0], info, d, ctx, whileOthersAct: false);
+                        if (why != NotReady.Ready) continue;
+                        d.Actions.RemoveAll(a => a.Seat != s);
+                        if (d.Actions.Count == 0) continue;
+                        d.ActingSeat = s;
+                        d.Seal(allowAbandon: false);
+                        d.Episode = ctx;
+
+                        if (InferLockedNoRecord(d,
+                            static a => a.Verb != Verb.UndoEndTurn && a.Verb != Verb.DiscardPotion,
+                            out LegalAction seatChosen, out float seatProb, out List<LegalAction> seatRanked))
+                        {
+                            seatCandidates.Add((s, seatChosen, seatProb, seatRanked));
+                        }
+                    }
+
+                    if (seatCandidates.Count == 0)
+                    {
+                        return RecordFallback("CombatJoint", "no-active-seat-candidates");
+                    }
+
+                    // Arbitration: prefer seats whose top action is NOT EndTurn (highest topProb first);
+                    // only if all seats want EndTurn, pick the highest-confidence EndTurn seat.
+                    seatCandidates.Sort((a, b) =>
+                    {
+                        bool aEnd = a.TopAction.Verb == Verb.EndTurn;
+                        bool bEnd = b.TopAction.Verb == Verb.EndTurn;
+                        if (aEnd != bEnd) return aEnd ? 1 : -1;
+                        return b.TopProb.CompareTo(a.TopProb);
+                    });
+
+                    var combined = new List<LegalAction>(16);
+                    for (int i = 0; i < seatCandidates.Count; i++)
+                    {
+                        combined.AddRange(seatCandidates[i].Ranked);
+                    }
+                    chosen = combined[0];
+                    rankedFallback = combined;
+                    RecordHit("CombatJoint");
+                    return true;
                 }
             }
             catch (Exception ex)
@@ -908,6 +948,25 @@ namespace AiTeammate
             out LegalAction chosen,
             out List<LegalAction> rankedFallback)
         {
+            return TryDecideCardSelect(
+                run, seat, me, kind, candidates,
+                canSkip ? 0 : 1, 1, null, inCombat,
+                out chosen, out rankedFallback);
+        }
+
+        public static bool TryDecideCardSelect(
+            RunState run,
+            int seat,
+            Player me,
+            CardSelectKind kind,
+            IReadOnlyList<CardModel> candidates,
+            int minSelect,
+            int maxSelect,
+            IReadOnlyList<int> alreadyPickedIndices,
+            bool inCombat,
+            out LegalAction chosen,
+            out List<LegalAction> rankedFallback)
+        {
             chosen = default;
             rankedFallback = null;
             if (!EnsureInitialized()) return RecordFallback("CardSelect", "not-initialized");
@@ -921,33 +980,68 @@ namespace AiTeammate
                 {
                     int safeSeat = seat >= 0 ? seat : SeatOf(run, me);
                     if (safeSeat < 0) return RecordFallback("CardSelect", "seat-not-found");
+                    int safeMin = Math.Max(0, minSelect);
+                    int safeMax = Math.Max(safeMin, Math.Max(1, maxSelect));
+                    int[] optionPicked = new int[candidates.Count];
+                    int pickedCount = 0;
+                    var pickedSet = new HashSet<int>();
+                    if (alreadyPickedIndices != null)
+                    {
+                        for (int pi = 0; pi < alreadyPickedIndices.Count; pi++)
+                        {
+                            int idx = alreadyPickedIndices[pi];
+                            if (idx >= 0 && idx < candidates.Count && pickedSet.Add(idx))
+                            {
+                                optionPicked[idx] = 1;
+                                pickedCount++;
+                            }
+                        }
+                    }
+                    bool canSkipNow = pickedCount >= safeMin;
+
                     RunContext ctx = GetRunContext(run);
                     var context = new CardSelectContext
                     {
                         Kind = kind,
                         Player = me,
                         Options = candidates,
-                        MinSelect = canSkip ? 0 : 1,
-                        MaxSelect = 1,
-                        CanSkip = canSkip,
+                        MinSelect = safeMin,
+                        MaxSelect = safeMax,
+                        CanSkip = safeMin == 0,
                         Cancelable = false,
                         InCombat = inCombat,
-                        RawMin = canSkip ? 0 : 1,
-                        RawMax = 1,
+                        RawMin = safeMin,
+                        RawMax = safeMax,
                         InstanceCount = candidates.Count,
-                        OptionPicked = new int[candidates.Count],
+                        OptionPicked = optionPicked,
                     };
-                    Decision d = new Decision().Reset(DecisionKind.CardSelect, actingSeat: safeSeat, subKind: (int)kind, context: context);
-                    for (int i = 0; i < candidates.Count; i++)
+                    if (alreadyPickedIndices != null)
                     {
-                        if (candidates[i] != null)
+                        for (int pi = 0; pi < alreadyPickedIndices.Count; pi++)
                         {
-                            d.Add(Verb.SelectCard, safeSeat, GameRef.OfCard(candidates[i], i));
+                            int idx = alreadyPickedIndices[pi];
+                            if (idx >= 0 && idx < candidates.Count && candidates[idx] != null)
+                            {
+                                context.Picked.Add(candidates[idx]);
+                                context.PickedOrdinals.Add(idx);
+                            }
                         }
                     }
-                    if (canSkip)
+
+                    Decision d = new Decision().Reset(DecisionKind.CardSelect, actingSeat: safeSeat, subKind: (int)kind, context: context);
+                    if (pickedCount < safeMax)
                     {
-                        d.Add(Verb.Skip, safeSeat);
+                        for (int i = 0; i < candidates.Count; i++)
+                        {
+                            if (candidates[i] != null && !pickedSet.Contains(i))
+                            {
+                                d.Add(Verb.SelectCard, safeSeat, GameRef.OfCard(candidates[i], i));
+                            }
+                        }
+                    }
+                    if (canSkipNow)
+                    {
+                        d.Add(pickedCount > 0 ? Verb.ConfirmSelection : Verb.Skip, safeSeat);
                     }
                     if (d.Actions.Count == 0) return RecordFallback("CardSelect", "no-actions");
                     d.Seal(allowAbandon: false);
@@ -963,9 +1057,149 @@ namespace AiTeammate
             }
         }
 
+        public static bool TryDecideCardSelectMulti(
+            RunState run,
+            Player me,
+            CardSelectKind kind,
+            IReadOnlyList<CardModel> candidates,
+            int minSelect,
+            int maxSelect,
+            bool inCombat,
+            out List<CardModel> selected)
+        {
+            selected = null;
+            if (!IsEnabled || run == null || me == null || candidates == null || candidates.Count == 0)
+            {
+                return false;
+            }
+            int seat = SeatOf(run, me);
+            if (seat < 0) return false;
+            int safeMin = Math.Max(0, Math.Min(minSelect, candidates.Count));
+            int safeMax = Math.Max(safeMin, Math.Min(Math.Max(1, maxSelect), candidates.Count));
+            var pickedIndices = new List<int>(safeMax);
+            var pickedCards = new List<CardModel>(safeMax);
+
+            for (int step = 0; step < safeMax; step++)
+            {
+                if (!TryDecideCardSelect(run, seat, me, kind, candidates, safeMin, safeMax, pickedIndices, inCombat, out LegalAction chosen, out List<LegalAction> ranked))
+                {
+                    if (pickedCards.Count >= safeMin) break;
+                    return false;
+                }
+                if (chosen.Verb == Verb.Skip || chosen.Verb == Verb.ConfirmSelection)
+                {
+                    if (pickedCards.Count >= safeMin) break;
+                    // Model wanted skip before safeMin; fall through to best SelectCard in ranked
+                    bool found = false;
+                    for (int ri = 0; ri < ranked.Count; ri++)
+                    {
+                        var rAct = ranked[ri];
+                        if (rAct.Verb == Verb.SelectCard && rAct.Source.Index >= 0 && rAct.Source.Index < candidates.Count
+                            && !pickedIndices.Contains(rAct.Source.Index) && candidates[rAct.Source.Index] != null)
+                        {
+                            pickedIndices.Add(rAct.Source.Index);
+                            pickedCards.Add(candidates[rAct.Source.Index]);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) break;
+                }
+                else if (chosen.Verb == Verb.SelectCard && chosen.Source.Index >= 0 && chosen.Source.Index < candidates.Count
+                    && !pickedIndices.Contains(chosen.Source.Index) && candidates[chosen.Source.Index] != null)
+                {
+                    pickedIndices.Add(chosen.Source.Index);
+                    pickedCards.Add(candidates[chosen.Source.Index]);
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (pickedCards.Count < safeMin) return false;
+            selected = pickedCards;
+            return true;
+        }
+
         // =========================================================================
         //  Core Inference + Telemetry
         // =========================================================================
+        private static bool InferLockedNoRecord(
+            Decision d,
+            Func<LegalAction, bool> allowAction,
+            out LegalAction chosen,
+            out float topProb,
+            out List<LegalAction> rankedFallback)
+        {
+            chosen = default;
+            topProb = 0f;
+            rankedFallback = null;
+
+            _enc.GiveUp();
+            if (_encFlags != _scorer.ResetFlags)
+            {
+                _encFlags = _scorer.ResetFlags;
+                _enc.Options = EncoderOptions.FromResetFlags(_encFlags, 0, -1);
+            }
+            d.Episode.Fights.Read(d.Episode.Run);
+            int step = ++_stepId;
+            _enc.EncodeDecision(d, 1, step, 0);
+            byte[] frame = _enc.Payload.ToArray();
+
+            Answer ans = _scorer.Score(frame);
+            if (ans == null || ans.Row < 0)
+            {
+                return false;
+            }
+
+            var ranked = new List<LegalAction>(Math.Max(4, ans.Top.Count + 1));
+            var seenRows = new HashSet<int>();
+            float bestProb = 0f;
+
+            for (int i = 0; i < ans.Top.Count; i++)
+            {
+                int r = ans.Top[i].Row;
+                if (r < 0 || r >= d.Actions.Count || !seenRows.Add(r)) continue;
+                LegalAction act = d.Actions[r];
+                if (allowAction == null || allowAction(act))
+                {
+                    if (ranked.Count == 0) bestProb = ans.Top[i].P;
+                    ranked.Add(act);
+                }
+            }
+
+            if (ans.Row >= 0 && ans.Row < d.Actions.Count && seenRows.Add(ans.Row))
+            {
+                LegalAction top0 = d.Actions[ans.Row];
+                if (allowAction == null || allowAction(top0))
+                {
+                    ranked.Insert(0, top0);
+                    if (bestProb <= 0f) bestProb = 1f;
+                }
+            }
+
+            for (int i = 0; i < d.Actions.Count; i++)
+            {
+                if (!seenRows.Add(i)) continue;
+                LegalAction act = d.Actions[i];
+                if (allowAction == null || allowAction(act))
+                {
+                    ranked.Add(act);
+                }
+            }
+
+            if (ranked.Count == 0)
+            {
+                return false;
+            }
+
+            chosen = ranked[0];
+            topProb = bestProb;
+            rankedFallback = ranked;
+            return true;
+        }
+
         private static bool InferLocked(
             string kindTag,
             Decision d,

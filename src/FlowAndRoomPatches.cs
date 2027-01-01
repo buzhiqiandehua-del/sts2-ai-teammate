@@ -15174,7 +15174,19 @@ namespace AiTeammate
 								text2 = ex.Message;
 							}
 						}
-						if (!flag)
+						bool snTransformUsed = false;
+						if (!flag && SpireNetBrainAdapter.IsEnabled && list5.Count > 0)
+						{
+							RunState rsTf = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+							List<CardModel> snTfPicked;
+							int tfTarget = Math.Min(num, list5.Count);
+							if (tfTarget > 0 && SpireNetBrainAdapter.TryDecideCardSelectMulti(rsTf, player, SpireHost.Driver.CardSelectKind.DeckTransform, list5, tfTarget, tfTarget, false, out snTfPicked) && snTfPicked != null && snTfPicked.Count > 0)
+							{
+								list = snTfPicked;
+								snTransformUsed = true;
+							}
+						}
+						if (!flag && !snTransformUsed)
 						{
 							if (!string.IsNullOrEmpty(text2))
 							{
@@ -15206,6 +15218,10 @@ namespace AiTeammate
 					{
 						string arg3 = string.Join(",", list3.ToArray());
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=core-remove-benefit source=spire-strategist scores={2}", arg2, list.Count, arg3));
+					}
+					else if (SpireNetBrainAdapter.IsEnabled && list.Count > 0)
+					{
+						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=transform pick={0} count={1} reason=spirenet source=spirenet:card_select", arg2, list.Count));
 					}
 					else
 					{
@@ -15365,15 +15381,30 @@ namespace AiTeammate
 							list2.Add(card2);
 						}
 						List<CardModel> list4 = ((list2.Count > 0) ? list2 : list3);
-						SortGenericCandidates(list4, player, flag);
-						if (list2.Count > 0 && list2.Count < num && list3.Count > list2.Count)
+						bool snGenericUsed = false;
+						if (SpireNetBrainAdapter.IsEnabled && list4.Count > 0)
 						{
-							SortGenericCandidates(list3, player, flag);
-							list = TakeDistinctInstances(list4, list3, Math.Min(num, list3.Count), null);
+							RunState rsGen = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+							List<CardModel> snGenPicked;
+							int genTarget = Math.Min(num, list4.Count);
+							if (genTarget > 0 && SpireNetBrainAdapter.TryDecideCardSelectMulti(rsGen, player, SpireHost.Driver.CardSelectKind.DeckGeneric, list4, genTarget, genTarget, false, out snGenPicked) && snGenPicked != null && snGenPicked.Count > 0)
+							{
+								list = snGenPicked;
+								snGenericUsed = true;
+							}
 						}
-						else if (list4.Count > 0)
+						if (!snGenericUsed)
 						{
-							list = TakeDistinctInstances(list4, null, Math.Min(num, list4.Count), null);
+							SortGenericCandidates(list4, player, flag);
+							if (list2.Count > 0 && list2.Count < num && list3.Count > list2.Count)
+							{
+								SortGenericCandidates(list3, player, flag);
+								list = TakeDistinctInstances(list4, list3, Math.Min(num, list3.Count), null);
+							}
+							else if (list4.Count > 0)
+							{
+								list = TakeDistinctInstances(list4, null, Math.Min(num, list4.Count), null);
+							}
 						}
 					}
 					AutopilotFuse.MarkResolved("generic", fingerprint);
@@ -15384,8 +15415,9 @@ namespace AiTeammate
 						list5.Add(list[j].Id.ToString());
 					}
 					string arg2 = string.Join(",", list5.ToArray());
-					string arg3 = (flag ? "card-score-highest" : "card-score-lowest");
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=generic pick={0} count={1} reason={2} source=card_scores", arg2, list.Count, arg3));
+					string arg3 = (SpireNetBrainAdapter.IsEnabled && list.Count > 0) ? "spirenet" : (flag ? "card-score-highest" : "card-score-lowest");
+					string genSrc = (SpireNetBrainAdapter.IsEnabled && list.Count > 0) ? "spirenet:card_select" : "card_scores";
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=generic pick={0} count={1} reason={2} source={3}", arg2, list.Count, arg3, genSrc));
 					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list).ToNetData(); }, "FromDeckGeneric", arg2))
 					{
 						return true;
@@ -16535,7 +16567,8 @@ namespace AiTeammate
 						FlowCoordinator.LastShopRemovalTargetCardId = text4;
 					}
 					AutopilotFuse.MarkResolved("removal", fingerprint);
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=removal pick={0} count={1}/{2} reason=card-score-lowest source=card_scores", text4, list.Count, num));
+					string remLogSrc = SpireNetBrainAdapter.IsEnabled ? "spirenet:card_select" : (!string.IsNullOrEmpty(p2RemSource) ? p2RemSource : "card_scores");
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=removal pick={0} count={1}/{2} reason=card-score-lowest source={3}", text4, list.Count, num, remLogSrc));
 					List<string> list7 = new List<string>();
 					for (int l = 0; l < ranked.Count && l < 3; l++)
 					{
@@ -16623,7 +16656,26 @@ namespace AiTeammate
 					}
 					int index = 0;
 					string text = System.Environment.StackTrace ?? "";
-					if (text.IndexOf("FromHandForDiscard", StringComparison.OrdinalIgnoreCase) >= 0)
+					bool isDiscardHand = text.IndexOf("FromHandForDiscard", StringComparison.OrdinalIgnoreCase) >= 0;
+					bool isUpgradeHand = text.IndexOf("FromHandForUpgrade", StringComparison.OrdinalIgnoreCase) >= 0;
+					bool snHandUsed = false;
+					if (SpireNetBrainAdapter.IsEnabled && list.Count > 0)
+					{
+						RunState rsHand = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+						int seatHand = SpireNetBrainAdapter.SeatOf(rsHand, player);
+						SpireHost.Driver.CardSelectKind hKind = isDiscardHand ? SpireHost.Driver.CardSelectKind.HandDiscard
+							: (isUpgradeHand ? SpireHost.Driver.CardSelectKind.HandUpgrade : SpireHost.Driver.CardSelectKind.Hand);
+						SpireHost.Driver.LegalAction snHandChosen;
+						List<SpireHost.Driver.LegalAction> snHandRanked;
+						if (SpireNetBrainAdapter.TryDecideCardSelect(rsHand, seatHand, player, hKind, list, 1, 1, null, true, out snHandChosen, out snHandRanked)
+							&& snHandChosen.Verb == SpireHost.Driver.Verb.SelectCard
+							&& snHandChosen.Source.Index >= 0 && snHandChosen.Source.Index < list.Count)
+						{
+							index = snHandChosen.Source.Index;
+							snHandUsed = true;
+						}
+					}
+					if (!snHandUsed && isDiscardHand)
 					{
 						double num = double.MaxValue;
 						object runState = FlowCoordinator.GetRunState();
@@ -16922,8 +16974,23 @@ namespace AiTeammate
 					ResolveSelectBounds(prefs, 1, out minSelect, out maxSelect);
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-offer owner=P{0} event={1} page={2} cards={3} range={4}..{5}", player.NetId, arg2, currentEventPage, arg3, minSelect, maxSelect));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P{0} options={1} range={2}..{3}", player.NetId, list.Count, minSelect, maxSelect));
-					List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
-					List<CardModel> selected = SelectCardsForOptionalGrid(sorted, player, minSelect, maxSelect, 3);
+					List<CardModel> selected = null;
+					string gridSource = "card_scores";
+					string gridReason = "card-score-highest";
+					if (SpireNetBrainAdapter.IsEnabled)
+					{
+						RunState rsGrid = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+						if (SpireNetBrainAdapter.TryDecideCardSelectMulti(rsGrid, player, SpireHost.Driver.CardSelectKind.SimpleGrid, list, minSelect, maxSelect, TurnCoordinator.IsInCombat(), out selected) && selected != null)
+						{
+							gridSource = "spirenet:card_select";
+							gridReason = "spirenet";
+						}
+					}
+					if (selected == null)
+					{
+						List<CardModel> sorted = SortCardsByDynamicValueDesc(list, player, DateTime.UtcNow, 0.0);
+						selected = SelectCardsForOptionalGrid(sorted, player, minSelect, maxSelect, 3);
+					}
 					List<string> pickedIds = new List<string>();
 					for (int si = 0; si < selected.Count; si++)
 					{
@@ -16935,7 +17002,7 @@ namespace AiTeammate
 					string text = ((pickedIds.Count > 0) ? string.Join(",", pickedIds.ToArray()) : "none");
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2} count={3}/{4}..{5}", player.NetId, arg, text, selected.Count, minSelect, maxSelect));
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, arg));
-					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} count={1}/{2}..{3} reason=card-score-highest source=card_scores", text, selected.Count, minSelect, maxSelect));
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} count={1}/{2}..{3} reason={4} source={5}", text, selected.Count, minSelect, maxSelect, gridReason, gridSource));
 					FlowCoordinator.LastChildCardChoiceCompleted = true;
 					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromIndexes(HybridCardSelectBridge.ResolveSelectedIndexes(list, selected)).ToNetData(); }, "FromSimpleGrid", text))
 					{
@@ -17338,8 +17405,23 @@ namespace AiTeammate
 					double num = double.MinValue;
 					string choiceSource = "card_scores";
 					string choiceReason = "card-score-highest";
+					if (SpireNetBrainAdapter.IsEnabled && list.Count > 0)
+					{
+						RunState rsCh = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+						int seatCh = SpireNetBrainAdapter.SeatOf(rsCh, player);
+						SpireHost.Driver.LegalAction snCh;
+						List<SpireHost.Driver.LegalAction> snChRanked;
+						if (SpireNetBrainAdapter.TryDecideCardSelect(rsCh, seatCh, player, SpireHost.Driver.CardSelectKind.ChooseACard, list, 1, 1, null, !flag, out snCh, out snChRanked)
+							&& snCh.Verb == SpireHost.Driver.Verb.SelectCard
+							&& snCh.Source.Index >= 0 && snCh.Source.Index < list.Count && list[snCh.Source.Index] != null)
+						{
+							cardModel = list[snCh.Source.Index];
+							choiceSource = "spirenet:card_select";
+							choiceReason = "spirenet";
+						}
+					}
 					bool hasKdCurseOption = false;
-					if (!flag)
+					if (cardModel == null && !flag)
 					{
 						for (int ki = 0; ki < list.Count; ki++)
 						{
@@ -17373,6 +17455,8 @@ namespace AiTeammate
 					{
 						BattleTraceRecorder.SafePrintErr("[AiTeammate][Flow] choose-card Energy read failed: " + exEnChoice.Message);
 					}
+					if (cardModel == null)
+					{
 					foreach (CardModel item in list)
 					{
 						if (item != null)
@@ -17401,6 +17485,7 @@ namespace AiTeammate
 								cardModel = item;
 							}
 						}
+					}
 					}
 					if (cardModel == null && list.Count > 0)
 					{
@@ -17441,7 +17526,7 @@ namespace AiTeammate
 						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-offer kind=grid owner=P{0} options={1}", player.NetId, list.Count));
 						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-submit owner=P{0} choiceId={1} pick={2}", player.NetId, arg3, text));
 						GD.Print(string.Format("[AiTeammate][Event] event-card-grid-backend-confirmed owner=P{0} choiceId={1}", player.NetId, arg3));
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason=card-score-highest source=card_scores", text));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=grid pick={0} reason={1} source={2}", text, choiceReason, choiceSource));
 						FlowCoordinator.LastChildCardChoiceCompleted = true;
 						if (HybridCardSelectBridge.TryPassThrough(player, delegate() { int idx = list.IndexOf(cardModel); return PlayerChoiceResult.FromIndex(idx >= 0 ? idx : 0).ToNetData(); }, "FromChooseACardScreen:event", text))
 						{
@@ -18161,16 +18246,42 @@ namespace AiTeammate
 						{
 							return SettleZeroLegalEnchantmentTargets(player2, text, text2, ref __result);
 						}
-						for (int j = 0; j < list7.Count; j++)
+						string enchantSrc = isThirdPartyEnchant ? "mod_compat_legal_subset" : "card_scores";
+						string enchantReason = "card-score-highest";
+						if (!isThirdPartyEnchant && SpireNetBrainAdapter.IsEnabled)
 						{
-							if (list4.Count >= num2)
+							List<CardModel> legalEnch = new List<CardModel>(list7.Count);
+							for (int ej = 0; ej < list7.Count; ej++)
 							{
-								break;
+								if (CanEnchantTargetStrict(enchantment, list7[ej])) legalEnch.Add(list7[ej]);
 							}
-							if (CanEnchantTargetStrict(enchantment, list7[j]))
+							RunState rsEnch = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+							List<CardModel> snEnchPicked;
+							int enchTarget = Math.Min(num2, legalEnch.Count);
+							if (enchTarget > 0 && SpireNetBrainAdapter.TryDecideCardSelectMulti(rsEnch, player2, SpireHost.Driver.CardSelectKind.DeckEnchant, legalEnch, enchTarget, enchTarget, false, out snEnchPicked) && snEnchPicked != null && snEnchPicked.Count > 0)
 							{
-								list4.Add(list7[j]);
-								list5.Add(list7[j].Id.ToString());
+								for (int si = 0; si < snEnchPicked.Count; si++)
+								{
+									list4.Add(snEnchPicked[si]);
+									list5.Add(snEnchPicked[si].Id.ToString());
+								}
+								enchantSrc = "spirenet:card_select";
+								enchantReason = "spirenet";
+							}
+						}
+						if (list4.Count == 0)
+						{
+							for (int j = 0; j < list7.Count; j++)
+							{
+								if (list4.Count >= num2)
+								{
+									break;
+								}
+								if (CanEnchantTargetStrict(enchantment, list7[j]))
+								{
+									list4.Add(list7[j]);
+									list5.Add(list7[j].Id.ToString());
+								}
 							}
 						}
 						if (list4.Count == 0)
@@ -18179,7 +18290,7 @@ namespace AiTeammate
 						}
 						string arg2 = string.Join(",", list5.ToArray());
 						AutopilotFuse.MarkResolved("enchant", text2);
-						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant target={0} pick={0} reason=card-score-highest source={1}", arg2, isThirdPartyEnchant ? "mod_compat_legal_subset" : "card_scores"));
+						GD.Print(string.Format("[AiTeammate][Flow] p2-choice-resolved kind=enchant target={0} pick={0} reason={1} source={2}", arg2, enchantReason, enchantSrc));
 						FlowCoordinator.LastChildCardChoiceCompleted = true;
 						if (HybridCardSelectBridge.TryPassThrough(player2, delegate() { return PlayerChoiceResult.FromMutableDeckCards(list4).ToNetData(); }, "FromDeckForEnchantment:fallback", arg2))
 						{

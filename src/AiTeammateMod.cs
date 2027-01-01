@@ -4496,7 +4496,13 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static bool ShouldSwallowCardPileTweenException(bool isExempt, bool isManagedContext, Exception ex)
         {
             if (isExempt || !isManagedContext || ex == null) return false;
-            return (ex is NullReferenceException) || (ex is ObjectDisposedException);
+            if ((ex is NullReferenceException) || (ex is ObjectDisposedException)) return true;
+            if (ex is ArgumentOutOfRangeException && ex.Message != null
+                && ex.Message.IndexOf("Hand size", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return false;
         }
 
         public static bool CreateCardNodeAndUpdateVisualsPrefix(
