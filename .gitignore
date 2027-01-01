@@ -21,6 +21,9 @@ STS2-RitsuLib*/
 *.pt
 *.pth
 *.ckpt
+mod/spirenet/*.bin
+mod/spirenet/names.txt
+mod/spirenet/points.txt
 
 # Build output, packaged releases, & IDE temp files
 mod/AiTeammate.dll

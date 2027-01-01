@@ -81,6 +81,18 @@ foreach ($ortFile in @("Microsoft.ML.OnnxRuntime.dll", "onnxruntime.dll", "onnxr
 }
 
 $AdDir = Join-Path $RepoRoot "ml\alphadefect"
+$SpireNetSrcDir = if ($env:SPIRENET_WEIGHTS_DIR) { $env:SPIRENET_WEIGHTS_DIR } else { "F:\dev\ref\spire-coach\mod\SpireCoach" }
+$SpireNetAssets = @("net-1.bin", "net-2.bin", "net-3.bin", "names.txt", "side.bin", "points.txt")
+$ModSpireNetDir = Join-Path $ModDir "spirenet"
+if (Test-Path -LiteralPath $SpireNetSrcDir) {
+    New-Item -ItemType Directory -Force -Path $ModSpireNetDir | Out-Null
+    foreach ($snAsset in $SpireNetAssets) {
+        $snSrc = Join-Path $SpireNetSrcDir $snAsset
+        if (Test-Path -LiteralPath $snSrc) {
+            Copy-Item -Path $snSrc -Destination (Join-Path $ModSpireNetDir $snAsset) -Force
+        }
+    }
+}
 $AdAssets = @(
     "macro_defect_v19_fp16.onnx", "vocab_defect_v19.json", "macro_defect_v19_meta.json",
     "macro_regent_v20_fp16.onnx", "vocab_regent_v20.json", "macro_regent_v20_meta.json",
@@ -132,6 +144,17 @@ foreach ($ModInstallDir in $ModSyncTargets) {
             Write-Host "  -> Synced to: $ModInstallDir\$adAsset" -ForegroundColor DarkGreen
         }
     }
+    if (Test-Path -LiteralPath $SpireNetSrcDir) {
+        $targetSnDir = Join-Path $ModInstallDir "spirenet"
+        New-Item -ItemType Directory -Force -Path $targetSnDir | Out-Null
+        foreach ($snAsset in $SpireNetAssets) {
+            $snSrc = Join-Path $SpireNetSrcDir $snAsset
+            if (Test-Path -LiteralPath $snSrc) {
+                Copy-Item -Path $snSrc -Destination (Join-Path $targetSnDir $snAsset) -Force
+                Write-Host "  -> Synced to: $targetSnDir\$snAsset" -ForegroundColor DarkGreen
+            }
+        }
+    }
     foreach ($licFile in @("LICENSE", "THIRD_PARTY_LICENSES.txt")) {
         $licSrc = Join-Path $RepoRoot $licFile
         if (Test-Path -LiteralPath $licSrc) {
@@ -157,6 +180,16 @@ foreach ($adAsset in $AdAssets) {
     $adSrc = Join-Path $AdDir $adAsset
     if (Test-Path -LiteralPath $adSrc) {
         Copy-Item -Path $adSrc -Destination (Join-Path $ScratchBin $adAsset) -Force
+    }
+}
+if (Test-Path -LiteralPath $SpireNetSrcDir) {
+    $scratchSnDir = Join-Path $ScratchBin "spirenet"
+    New-Item -ItemType Directory -Force -Path $scratchSnDir | Out-Null
+    foreach ($snAsset in $SpireNetAssets) {
+        $snSrc = Join-Path $SpireNetSrcDir $snAsset
+        if (Test-Path -LiteralPath $snSrc) {
+            Copy-Item -Path $snSrc -Destination (Join-Path $scratchSnDir $snAsset) -Force
+        }
     }
 }
 

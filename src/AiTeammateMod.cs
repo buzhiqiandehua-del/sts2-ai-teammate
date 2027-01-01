@@ -1908,6 +1908,17 @@ private static void PatchFlowCoordinator(Harmony harmony)
             {
                 HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] startup resolver error: " + adBootEx.GetType().Name + ": " + adBootEx.Message);
             }
+            try
+            {
+                if (SpireNetBrainAdapter.IsEnabled)
+                {
+                    SpireNetBrainAdapter.TryInitialize(harmony);
+                }
+            }
+            catch (Exception snBootEx)
+            {
+                HeadlessClimbRuntime.Log("[AiTeammate][SpireNet] startup init error: " + snBootEx.GetType().Name + ": " + snBootEx.Message);
+            }
             bool headlessBatch = HeadlessClimbRuntime.IsHeadlessActive;
             if (headlessBatch)
             {

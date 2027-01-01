@@ -47,10 +47,162 @@ namespace AiTeammate.AlphaDefect
 
         public static bool IsActiveForPlayer(Player player)
         {
+            if (AiTeammate.SpireNetBrainAdapter.IsEnabled) return true;
             OrtNativeBootstrap.EnsureManagedAssemblyResolverRegistered();
             OrtNativeBootstrap.LogStartupBannerIfSelected();
             if (!AlphaDefectSessionManager.IsAlphaDefectBackendSelected()) return false;
             return AlphaDefectSessionManager.IsSupportedCharacter(player);
+        }
+
+        private static MacroDecisionResult MapSpireNetCardRewardResult(SpireHost.Driver.LegalAction chosen, int optionCount, bool allowSkip)
+        {
+            if (chosen.Verb == SpireHost.Driver.Verb.PickOfferCard && chosen.Source.Index >= 0 && chosen.Source.Index < optionCount)
+            {
+                return new MacroDecisionResult { Success = true, ChosenIndex = chosen.Source.Index, IsSkip = false, ChosenLabel = "spirenet:card" };
+            }
+            if ((chosen.Verb == SpireHost.Driver.Verb.Skip || chosen.Verb == SpireHost.Driver.Verb.ChooseOption) && allowSkip)
+            {
+                return new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:skip" };
+            }
+            return null;
+        }
+
+        private static MacroDecisionResult TrySpireNetCardRewardOptions(
+            Player player,
+            RunState runState,
+            IReadOnlyList<CardCreationResult> options,
+            bool allowSkip,
+            CardReward activeReward)
+        {
+            int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            var alts = new List<MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative>();
+            bool ok = false;
+            if (activeReward != null)
+            {
+                ok = AiTeammate.SpireNetBrainAdapter.TryDecideCardReward(runState, seat, activeReward, options, alts, out chosen, out ranked);
+            }
+            else
+            {
+                var models = new List<CardModel>(options.Count);
+                for (int i = 0; i < options.Count; i++) models.Add(options[i] != null ? options[i].Card : null);
+                ok = AiTeammate.SpireNetBrainAdapter.TryDecideCardRewardFromModels(runState, seat, models, allowSkip, out chosen, out ranked);
+            }
+            if (!ok) return null;
+            MacroDecisionResult res = MapSpireNetCardRewardResult(chosen, options.Count, allowSkip);
+            if (res != null && res.Success) SetLastAttribution(player, res);
+            return res;
+        }
+
+        private static MacroDecisionResult TrySpireNetRelicChoice(
+            Player player,
+            RunState runState,
+            IReadOnlyList<RelicModel> relics,
+            ICollection<int> takenIndices,
+            bool allowSkip)
+        {
+            int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!AiTeammate.SpireNetBrainAdapter.TryDecideTreasure(RunManager.Instance, seat, player, relics, out chosen, out ranked))
+            {
+                return null;
+            }
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var a = ranked[i];
+                if (a.Verb == SpireHost.Driver.Verb.Skip && allowSkip)
+                {
+                    var rSkip = new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:treasure_skip" };
+                    SetLastAttribution(player, rSkip);
+                    return rSkip;
+                }
+                if (a.Verb == SpireHost.Driver.Verb.ChooseOption && a.Source.Kind == SpireHost.Driver.RefKind.TreasureRelic)
+                {
+                    int idx = a.Source.Index;
+                    if (idx < 0 || idx >= relics.Count || relics[idx] == null) continue;
+                    if (takenIndices != null && takenIndices.Contains(idx)) continue;
+                    var rPick = new MacroDecisionResult { Success = true, ChosenIndex = idx, IsSkip = false, ChosenLabel = "spirenet:treasure" };
+                    SetLastAttribution(player, rPick);
+                    return rPick;
+                }
+            }
+            return null;
+        }
+
+        private static MacroDecisionResult TrySpireNetEvent(
+            Player player,
+            RunState runState,
+            EventModel ev,
+            IReadOnlyList<EventOption> options,
+            IReadOnlyList<int> validIndices)
+        {
+            int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!AiTeammate.SpireNetBrainAdapter.TryDecideEvent(RunManager.Instance, seat, player, ev, out chosen, out ranked))
+            {
+                return null;
+            }
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var a = ranked[i];
+                if (a.Verb != SpireHost.Driver.Verb.ChooseOption || a.Source.Kind != SpireHost.Driver.RefKind.EventOption) continue;
+                int idx = a.Source.Index;
+                if (idx < 0 || idx >= options.Count || options[idx] == null || options[idx].IsLocked) continue;
+                if (validIndices != null && validIndices.Count > 0)
+                {
+                    bool foundValid = false;
+                    for (int vi = 0; vi < validIndices.Count; vi++)
+                    {
+                        if (validIndices[vi] == idx) { foundValid = true; break; }
+                    }
+                    if (!foundValid) continue;
+                }
+                var rEv = new MacroDecisionResult { Success = true, ChosenIndex = idx, IsSkip = false, ChosenLabel = "spirenet:event" };
+                SetLastAttribution(player, rEv);
+                return rEv;
+            }
+            return null;
+        }
+
+        private static MacroDecisionResult TrySpireNetShop(
+            Player player,
+            RunState runState,
+            IReadOnlyList<AlphaDefectMacroObs.ShopOfferItem> offers)
+        {
+            int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!AiTeammate.SpireNetBrainAdapter.TryDecideShop(RunManager.Instance, seat, player, null, out chosen, out ranked))
+            {
+                return null;
+            }
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var a = ranked[i];
+                if (a.Verb == SpireHost.Driver.Verb.Proceed)
+                {
+                    var rLeave = new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:shop_leave" };
+                    SetLastAttribution(player, rLeave);
+                    return rLeave;
+                }
+                if (a.Verb == SpireHost.Driver.Verb.ChooseOption && a.Source.Kind == SpireHost.Driver.RefKind.ShopEntry)
+                {
+                    var entry = a.Source.ShopEntry;
+                    for (int oi = 0; oi < offers.Count; oi++)
+                    {
+                        if (offers[oi] != null && ReferenceEquals(offers[oi].EntryObject, entry))
+                        {
+                            var rBuy = new MacroDecisionResult { Success = true, ChosenIndex = oi, IsSkip = false, ChosenLabel = "spirenet:shop_buy" };
+                            SetLastAttribution(player, rBuy);
+                            return rBuy;
+                        }
+                    }
+                }
+            }
+            return null;
         }
 
         public static void FlushOovSummary()
@@ -262,6 +414,11 @@ namespace AiTeammate.AlphaDefect
                 if (options == null || options.Count == 0)
                 {
                     return Fail("empty-card-options");
+                }
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snCard = TrySpireNetCardRewardOptions(player, runState, options, allowSkip, activeReward);
+                    if (snCard != null && snCard.Success) return snCard;
                 }
                 List<CardModel> cards = new List<CardModel>(options.Count);
                 List<int> origIdx = new List<int>(options.Count);
@@ -480,6 +637,11 @@ namespace AiTeammate.AlphaDefect
                 {
                     return Fail("empty-card-options");
                 }
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snCardAsync = TrySpireNetCardRewardOptions(player, runState, options, allowSkip, activeReward);
+                    if (snCardAsync != null && snCardAsync.Success) return snCardAsync;
+                }
                 List<CardModel> cards = new List<CardModel>(options.Count);
                 List<int> origIdx = new List<int>(options.Count);
                 for (int i = 0; i < options.Count; i++)
@@ -557,6 +719,21 @@ namespace AiTeammate.AlphaDefect
             {
                 if (cards == null || cards.Count == 0) return Fail("empty-cards");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+                    SpireHost.Driver.LegalAction chosen;
+                    List<SpireHost.Driver.LegalAction> ranked;
+                    if (AiTeammate.SpireNetBrainAdapter.TryDecideCardRewardFromModels(runState, seat, cards, allowSkip, out chosen, out ranked))
+                    {
+                        MacroDecisionResult snRes = MapSpireNetCardRewardResult(chosen, cards.Count, allowSkip);
+                        if (snRes != null && snRes.Success)
+                        {
+                            SetLastAttribution(player, snRes);
+                            return snRes;
+                        }
+                    }
+                }
 
                 using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
                 {
@@ -665,6 +842,11 @@ namespace AiTeammate.AlphaDefect
             {
                 if (relics == null || relics.Count == 0) return Fail("empty-relics");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snRel = TrySpireNetRelicChoice(player, runState, relics, takenIndices, allowSkip);
+                    if (snRel != null && snRel.Success) return snRel;
+                }
 
                 lease = AcquireLeaseForPlayer(player);
                 if (lease == null || !lease.IsValid || lease.Session == null)
@@ -736,6 +918,11 @@ namespace AiTeammate.AlphaDefect
             {
                 if (relics == null || relics.Count == 0) return Fail("empty-relics");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snRel = TrySpireNetRelicChoice(player, runState, relics, takenIndices, allowSkip);
+                    if (snRel != null && snRel.Success) return snRel;
+                }
 
                 using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
                 {
@@ -785,6 +972,11 @@ namespace AiTeammate.AlphaDefect
             {
                 if (options == null || options.Count == 0) return Fail("empty-event-options");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snEv = TrySpireNetEvent(player, runState, ev, options, validIndices);
+                    if (snEv != null && snEv.Success) return snEv;
+                }
 
                 // Check that at least 2 unlocked options have a Relic (or an ancient relic offer)
                 int relicCount = 0;
@@ -878,6 +1070,41 @@ namespace AiTeammate.AlphaDefect
             {
                 if (options == null || options.Count == 0) return Fail("empty-rest-options");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+                    SpireHost.Driver.LegalAction chosen;
+                    List<SpireHost.Driver.LegalAction> ranked;
+                    if (AiTeammate.SpireNetBrainAdapter.TryDecideRest(RunManager.Instance, seat, player, options, out chosen, out ranked))
+                    {
+                        for (int ri = 0; ri < ranked.Count; ri++)
+                        {
+                            var a = ranked[ri];
+                            if (a.Verb == SpireHost.Driver.Verb.Proceed)
+                            {
+                                if (restChosenAlready)
+                                {
+                                    chosenKind = "proceed";
+                                    var rProc = new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:rest_proceed" };
+                                    SetLastAttribution(player, rProc);
+                                    return rProc;
+                                }
+                                continue;
+                            }
+                            if (a.Verb == SpireHost.Driver.Verb.ChooseOption && a.Source.Kind == SpireHost.Driver.RefKind.RestOption)
+                            {
+                                int idx = a.Source.Index;
+                                if (idx < 0 || idx >= options.Count || options[idx] == null || !options[idx].IsEnabled) continue;
+                                string sem = ClassifyRestOptionKind(options[idx]);
+                                if (blacklistedFloorKeys != null && blacklistedFloorKeys.Contains(floor + ":" + idx + ":" + sem)) continue;
+                                chosenKind = sem;
+                                var rOpt = new MacroDecisionResult { Success = true, ChosenIndex = idx, IsSkip = false, ChosenLabel = "spirenet:rest:" + sem };
+                                SetLastAttribution(player, rOpt);
+                                return rOpt;
+                            }
+                        }
+                    }
+                }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
                 if (loaded == null) return Fail("session-unavailable");
@@ -1149,6 +1376,21 @@ namespace AiTeammate.AlphaDefect
             {
                 if (upgradableCards == null || upgradableCards.Count == 0) return Fail("empty-upgrade-cards");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+                    SpireHost.Driver.LegalAction chosen;
+                    List<SpireHost.Driver.LegalAction> ranked;
+                    if (AiTeammate.SpireNetBrainAdapter.TryDecideCardSelect(runState, seat, player, SpireHost.Driver.CardSelectKind.DeckUpgrade, upgradableCards, false, false, out chosen, out ranked))
+                    {
+                        if (chosen.Verb == SpireHost.Driver.Verb.SelectCard && chosen.Source.Index >= 0 && chosen.Source.Index < upgradableCards.Count)
+                        {
+                            var rUpg = new MacroDecisionResult { Success = true, ChosenIndex = chosen.Source.Index, IsSkip = false, ChosenLabel = "spirenet:smith" };
+                            SetLastAttribution(player, rUpg);
+                            return rUpg;
+                        }
+                    }
+                }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
                 if (loaded == null) return Fail("session-unavailable");
@@ -1269,6 +1511,50 @@ namespace AiTeammate.AlphaDefect
             {
                 if (options == null || options.Count == 0) return Fail("empty-card-select-options");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
+                    var selectedSetSn = new HashSet<int>();
+                    if (selectedIndices != null)
+                    {
+                        for (int si = 0; si < selectedIndices.Count; si++) selectedSetSn.Add(selectedIndices[si]);
+                    }
+                    var candCardsSn = new List<CardModel>(options.Count);
+                    var candMapSn = new List<int>(options.Count);
+                    for (int ci = 0; ci < options.Count; ci++)
+                    {
+                        if (!selectedSetSn.Contains(ci) && options[ci] != null)
+                        {
+                            candCardsSn.Add(options[ci]);
+                            candMapSn.Add(ci);
+                        }
+                    }
+                    if (candCardsSn.Count > 0)
+                    {
+                        SpireHost.Driver.CardSelectKind snKind = promptIndex == 1 ? SpireHost.Driver.CardSelectKind.DeckRemoval
+                            : (promptIndex == 2 ? SpireHost.Driver.CardSelectKind.DeckTransform
+                            : (promptIndex == 3 ? SpireHost.Driver.CardSelectKind.DeckEnchant
+                            : (promptIndex == 0 ? SpireHost.Driver.CardSelectKind.DeckUpgrade : SpireHost.Driver.CardSelectKind.DeckGeneric)));
+                        bool canSkipSn = minSelect <= 0;
+                        SpireHost.Driver.LegalAction chosen;
+                        List<SpireHost.Driver.LegalAction> ranked;
+                        if (AiTeammate.SpireNetBrainAdapter.TryDecideCardSelect(runState, seat, player, snKind, candCardsSn, canSkipSn, false, out chosen, out ranked))
+                        {
+                            if (chosen.Verb == SpireHost.Driver.Verb.Skip && canSkipSn)
+                            {
+                                var rSkip = new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:deck_select_skip" };
+                                SetLastAttribution(player, rSkip);
+                                return rSkip;
+                            }
+                            if (chosen.Verb == SpireHost.Driver.Verb.SelectCard && chosen.Source.Index >= 0 && chosen.Source.Index < candMapSn.Count)
+                            {
+                                var rSel = new MacroDecisionResult { Success = true, ChosenIndex = candMapSn[chosen.Source.Index], IsSkip = false, ChosenLabel = "spirenet:deck_select" };
+                                SetLastAttribution(player, rSel);
+                                return rSel;
+                            }
+                        }
+                    }
+                }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
                 if (loaded == null) return Fail("session-unavailable");
@@ -1553,6 +1839,11 @@ namespace AiTeammate.AlphaDefect
                 if (offers == null || offers.Count == 0) return Fail("empty-shop-offers");
                 if (!AlphaDefectSessionManager.IsShopCanaryEnabled()) return Fail("shop-canary-disabled");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snShopAsync = TrySpireNetShop(player, runState, offers);
+                    if (snShopAsync != null && snShopAsync.Success) return snShopAsync;
+                }
 
                 lease = AcquireLeaseForPlayer(player);
                 if (lease == null || !lease.IsValid || lease.Session == null)
@@ -1605,6 +1896,11 @@ namespace AiTeammate.AlphaDefect
                 if (offers == null || offers.Count == 0) return Fail("empty-shop-offers");
                 if (!AlphaDefectSessionManager.IsShopCanaryEnabled()) return Fail("shop-canary-disabled");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snShop = TrySpireNetShop(player, runState, offers);
+                    if (snShop != null && snShop.Success) return snShop;
+                }
 
                 using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
                 {
@@ -1819,6 +2115,31 @@ namespace AiTeammate.AlphaDefect
             if (aiPlayers == null || aiPlayers.Count == 0) return Fail("no-ai-players");
             if (travelableNodes == null || travelableNodes.Count == 0) return Fail("empty-map-nodes");
             if (!AlphaDefectSessionManager.IsMapCanaryEnabled()) return Fail("map-canary-disabled");
+            if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+            {
+                int mapSeat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, aiPlayers[0]);
+                SpireHost.Driver.LegalAction chosen;
+                List<SpireHost.Driver.LegalAction> ranked;
+                if (AiTeammate.SpireNetBrainAdapter.TryDecideMap(RunManager.Instance, mapSeat >= 0 ? mapSeat : 0, travelableNodes, out chosen, out ranked))
+                {
+                    for (int ri = 0; ri < ranked.Count; ri++)
+                    {
+                        var a = ranked[ri];
+                        if (a.Verb != SpireHost.Driver.Verb.Travel || a.Source.Kind != SpireHost.Driver.RefKind.MapPoint) continue;
+                        MapPoint mp = a.Source.MapPoint;
+                        for (int ti = 0; ti < travelableNodes.Count; ti++)
+                        {
+                            if (travelableNodes[ti] != null && (ReferenceEquals(travelableNodes[ti], mp) || travelableNodes[ti].coord == mp.coord))
+                            {
+                                consensusSummary = "spirenet:map->idx" + ti;
+                                var rMap = new MacroDecisionResult { Success = true, ChosenIndex = ti, IsSkip = false, ChosenLabel = "spirenet:map" };
+                                SetLastAttribution(aiPlayers[0], rMap);
+                                return rMap;
+                            }
+                        }
+                    }
+                }
+            }
 
             int n = travelableNodes.Count;
             double[] sumProbs = new double[n];
@@ -1951,6 +2272,11 @@ namespace AiTeammate.AlphaDefect
                 if (options == null || options.Count == 0) return Fail("empty-event-options");
                 if (!AlphaDefectSessionManager.IsEventCanaryEnabled()) return Fail("event-canary-disabled");
                 if (!IsActiveForPlayer(player)) return Fail("backend-disabled-or-unsupported");
+                if (AiTeammate.SpireNetBrainAdapter.IsEnabled)
+                {
+                    MacroDecisionResult snEv2 = TrySpireNetEvent(player, runState, ev, options, null);
+                    if (snEv2 != null && snEv2.Success) return snEv2;
+                }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
                 if (loaded == null) return Fail("session-unavailable");

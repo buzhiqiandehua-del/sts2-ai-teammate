@@ -213,16 +213,19 @@ namespace AiTeammate.AlphaDefect
 
         public static bool IsShopCanaryEnabled()
         {
+            if (AiTeammate.SpireNetBrainAdapter.IsEnabled) return true;
             return IsAlphaDefectBackendSelected() && ReadCanaryFlag("AITEAMMATE_AD_SHOP", true);
         }
 
         public static bool IsMapCanaryEnabled()
         {
+            if (AiTeammate.SpireNetBrainAdapter.IsEnabled) return true;
             return IsAlphaDefectBackendSelected() && ReadCanaryFlag("AITEAMMATE_AD_MAP", false);
         }
 
         public static bool IsEventCanaryEnabled()
         {
+            if (AiTeammate.SpireNetBrainAdapter.IsEnabled) return true;
             return IsAlphaDefectBackendSelected() && ReadCanaryFlag("AITEAMMATE_AD_EVENT", true);
         }
 

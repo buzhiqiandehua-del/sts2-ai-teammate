@@ -127,5 +127,7 @@
     <Compile Include="src\AlphaDefect\AlphaDefectMacroEngine.cs" />
     <Compile Include="src\PerfDiagTracker.cs" />
     <Compile Include="src\CoopValueSampleExporter6_0.cs" />
+    <Compile Include="src\SpireNetBrainAdapter.cs" />
+    <Compile Include="src\SpireNetCore\**\*.cs" />
   </ItemGroup>
 </Project>

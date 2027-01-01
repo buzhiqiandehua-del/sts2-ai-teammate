@@ -188,6 +188,20 @@ namespace AiTeammate
             try { run = owner.RunState; } catch { }
             if (run == null || run.Players == null) return null;
 
+            if (SpireNetBrainAdapter.IsEnabled)
+            {
+                int mendSeat = SpireNetBrainAdapter.ConsumeMendTargetSeat(owner);
+                if (mendSeat >= 0 && mendSeat < run.Players.Count)
+                {
+                    Player preferred = run.Players[mendSeat];
+                    if (preferred != null && preferred.NetId != owner.NetId
+                        && preferred.Creature != null && preferred.Creature.IsAlive)
+                    {
+                        return preferred;
+                    }
+                }
+            }
+
             Player best = null;
             double bestRatio = double.MaxValue;
             for (int i = 0; i < run.Players.Count; i++)

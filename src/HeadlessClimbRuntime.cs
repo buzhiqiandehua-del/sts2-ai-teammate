@@ -981,6 +981,7 @@ namespace AiTeammate
             try { BattleTraceRecorder.FlushInProgress(reason); } catch { }
             try { MacroTraceRecorder.FlushPending(); } catch { }
             try { AiTeammate.AlphaDefect.AlphaDefectMacroEngine.FlushOovSummary(); } catch { }
+            try { AiTeammate.SpireNetBrainAdapter.FlushStats(); } catch { }
         }
 
         // ================================================================ misc
