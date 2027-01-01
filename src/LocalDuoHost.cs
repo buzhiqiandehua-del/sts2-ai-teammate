@@ -15766,7 +15766,7 @@ namespace AiTeammate
                         // PlayerChoiceReservePatch has no matching decrement and would leak
                         // forever, blocking every later reward/door gate. Consume it here, floored
                         // at zero so a stale count can never go negative.
-                        TurnCoordinator.ConsumeP2PendingChoice("wait-for-remote-choice:" + choiceId);
+                        TurnCoordinator.ConsumeP2PendingChoiceForPlayer(player.NetId, "wait-for-remote-choice:" + choiceId);
                     }
                 }).CallDeferred();
             }
@@ -16010,8 +16010,9 @@ namespace AiTeammate
                 {
                     if (sync != null && set != null && sync.IsRewardsSetCompleted(set))
                     {
-                        TurnCoordinator.ResetP2PendingChoiceCount("rewards-set-completed");
-                        ClearP2PendingChoices("rewards-set-completed");
+                        ulong completedNetId = set.Player != null ? set.Player.NetId : 0UL;
+                        TurnCoordinator.ResetP2PendingChoiceCountForPlayer(completedNetId, "rewards-set-completed");
+                        ClearP2PendingChoicesForPlayer(completedNetId, "rewards-set-completed");
                     }
                 }
                 catch { }
@@ -16260,6 +16261,39 @@ namespace AiTeammate
                     if (n > 0)
                     {
                         BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][LocalDuo] p2-pending-choices-cleared count={0} reason={1}", n, reason ?? "unknown"));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void ClearP2PendingChoicesForPlayer(ulong playerNetId, string reason)
+        {
+            if (playerNetId == 0UL)
+            {
+                ClearP2PendingChoices(reason);
+                return;
+            }
+            try
+            {
+                FlowPatches.HybridCardSelectBridge.ClearTokensForPlayer(playerNetId);
+                lock (_p2PendingChoiceLock)
+                {
+                    int removed = 0;
+                    for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)
+                    {
+                        P2PendingChoice c = _p2PendingChoices[i];
+                        if (c != null && c.OwnerNetId == playerNetId)
+                        {
+                            _p2PendingChoices.RemoveAt(i);
+                            removed++;
+                        }
+                    }
+                    if (removed > 0)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][LocalDuo] p2-pending-choices-cleared-player owner=P{0} count={1} remaining={2} reason={3}",
+                            playerNetId, removed, _p2PendingChoices.Count, reason ?? "unknown"));
                     }
                 }
             }
@@ -16669,6 +16703,30 @@ namespace AiTeammate
                 FlowCoordinator.EvaluateCardReward(p2, cards, out chosenId, out chosenCard, out source, out chosenIdx, out coreErr, out scoresStr);
                 if (chosenIdx < 0 || chosenCard == null)
                 {
+                    if (set == null)
+                    {
+                        // OnSelect is already executing (non-RewardsSet or deferred CardReward):
+                        // register the explicit SKIP alternative index so WaitForRemoteChoice submits
+                        // Skip instead of falling back to card index 0 (fallback-zero).
+                        int skipIdx = cards.Count;
+                        try
+                        {
+                            var alts = MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative.Generate(cardReward);
+                            if (alts != null && alts.Count > 0)
+                            {
+                                for (int ai = 0; ai < alts.Count; ai++)
+                                {
+                                    if (alts[ai] != null && string.Equals(alts[ai].OptionId, "SKIP", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        skipIdx = cards.Count + ai;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                        RegisterP2PendingChoice(skipIdx, "SKIP", scoresStr, "card-reward:skip:" + (source ?? "unknown"), p2.NetId);
+                    }
                     GD.Print(string.Format("[AiTeammate][LocalDuo] P2 skipped CardReward via EvaluateCardReward scores={0} source={1}",
                         scoresStr ?? "none", source ?? "unknown"));
                     return false;

@@ -7903,6 +7903,118 @@ namespace AiTeammate
 			int num = 0;
 			int num2 = 0;
 
+			if (SpireNetBrainAdapter.IsEnabled)
+			{
+				int snBought = 0;
+				int snSpent = 0;
+				bool snDecided = false;
+				string snReason = "spirenet-done";
+				try
+				{
+					HashSet<object> attemptedEntries = new HashSet<object>();
+					bool removalAttempted = false;
+					int seat = SpireNetBrainAdapter.SeatOf(runState, p2);
+					for (int snStep = 0; snStep < 8; snStep++)
+					{
+						if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+						{
+							snDecided = true;
+							snReason = "spirenet-gen-changed";
+							break;
+						}
+						SpireHost.Driver.LegalAction chosen;
+						List<SpireHost.Driver.LegalAction> ranked;
+						if (!SpireNetBrainAdapter.TryDecideShop(RunManager.Instance, seat, p2, merchantInventory, out chosen, out ranked)
+							|| ranked == null || ranked.Count == 0)
+						{
+							if (snStep == 0 && !snDecided)
+							{
+								BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Shop] SpireNet shop unavailable owner=P{0}; allowing fallback", p2.NetId));
+							}
+							break;
+						}
+						snDecided = true;
+						bool pickedAction = false;
+						bool choseLeave = false;
+						for (int ri = 0; ri < ranked.Count; ri++)
+						{
+							var act = ranked[ri];
+							if (act.Verb == SpireHost.Driver.Verb.Proceed)
+							{
+								choseLeave = true;
+								break;
+							}
+							if (act.Verb != SpireHost.Driver.Verb.ChooseOption || act.Source.Kind != SpireHost.Driver.RefKind.ShopEntry)
+							{
+								continue;
+							}
+							MerchantEntry entry = act.Source.ShopEntry;
+							if (entry == null || !entry.IsStocked || !entry.EnoughGold) continue;
+							if (attemptedEntries.Contains(entry) || (entry is MerchantCardRemovalEntry && removalAttempted)) continue;
+							MerchantRelicEntry relicEntry = entry as MerchantRelicEntry;
+							if (relicEntry != null && (!IsShopRelicSafeForBackgroundPurchase(relicEntry.Model) || RelicSemanticRegistry.IsVetoedForCoopActor(relicEntry.Model, p2, runState, "shop")))
+							{
+								BattleTraceRecorder.SafePrint(string.Format(
+									"[AiTeammate][Shop] Blocked unsafe/vetoed background shop relic in SpireNet loop owner=P{0} relic={1}",
+									p2.NetId, (relicEntry.Model != null && relicEntry.Model.Id != null) ? relicEntry.Model.Id.ToString() : "null"));
+								attemptedEntries.Add(entry);
+								continue;
+							}
+							attemptedEntries.Add(entry);
+							if (entry is MerchantCardRemovalEntry) removalAttempted = true;
+							int goldBeforeBuy = p2.Gold;
+							string itemLabel = "shop_item";
+							if (entry is MerchantCardRemovalEntry) itemLabel = "remove_card";
+							else if (relicEntry != null && relicEntry.Model != null && relicEntry.Model.Id != null) itemLabel = "relic:" + relicEntry.Model.Id.Entry;
+							else if (entry is MerchantCardEntry cardEntry && cardEntry.CreationResult != null && cardEntry.CreationResult.Card != null && cardEntry.CreationResult.Card.Id != null) itemLabel = "card:" + cardEntry.CreationResult.Card.Id.Entry;
+							else if (entry is MerchantPotionEntry potionEntry && potionEntry.Model != null && potionEntry.Model.Id != null) itemLabel = "potion:" + potionEntry.Model.Id.Entry;
+							if (await InvokePurchaseAsync(entry, merchantInventory))
+							{
+								if (!ReloadGenerationWatchdog5_262.IsRunGenCurrent(capturedRunGen) || !ReloadGenerationWatchdog5_262.IsRoomGenCurrent(capturedRoomGen))
+								{
+									snReason = "spirenet-gen-changed";
+									pickedAction = false;
+									break;
+								}
+								int deltaGold = Math.Max(0, goldBeforeBuy - p2.Gold);
+								snBought++;
+								snSpent += deltaGold;
+								if (entry is MerchantCardRemovalEntry) _lastNativeShopRemoved++;
+								else if (relicEntry != null) _lastNativeShopRelics++;
+								else if (entry is MerchantCardEntry) _lastNativeShopCards++;
+								else if (entry is MerchantPotionEntry) _lastNativeShopPotions++;
+								MacroTraceRecorder.RecordDecision("P" + p2.NetId, "shop_purchase", new string[] { itemLabel }, itemLabel, "spirenet:shop", "");
+								GD.Print(string.Format("[AiTeammate][Flow] shop-resolved owner=P{0} kind={1} source=spirenet:shop gold-after={2}", p2.NetId, itemLabel, p2.Gold));
+								pickedAction = true;
+								break;
+							}
+						}
+						if (choseLeave)
+						{
+							MacroTraceRecorder.RecordDecision("P" + p2.NetId, "shop_purchase", new string[] { "LEAVE" }, "LEAVE", "spirenet:shop", "");
+							snReason = snBought > 0 ? "spirenet-done" : "spirenet-leave";
+							break;
+						}
+						if (!pickedAction)
+						{
+							snReason = snBought > 0 ? "spirenet-done" : "spirenet-leave";
+							break;
+						}
+					}
+				}
+				catch (Exception exSnP2Shop)
+				{
+					HeadlessClimbRuntime.Log("[AiTeammate][SpireNet] p2-shop error: " + exSnP2Shop.GetType().Name + ": " + exSnP2Shop.Message);
+				}
+				if (snDecided)
+				{
+					GD.Print(string.Format(
+						"[AiTeammate][Flow] shop-purchase-summary owner=P{0} source=spirenet:shop bought={1} spent={2} gold-after={3} reason={4}",
+						p2.NetId, snBought, snSpent, p2.Gold, snReason));
+					return true;
+				}
+			}
+
 			if (AlphaDefectSessionManager.IsShopCanaryEnabled() && AlphaDefectMacroEngine.IsActiveForPlayer(p2))
 			{
 				try
@@ -14878,6 +14990,20 @@ namespace AiTeammate
 				}
 			}
 
+			public static void ClearTokensForPlayer(ulong botNetId)
+			{
+				if (botNetId == 0UL) return;
+				string prefix = botNetId.ToString() + ":";
+				foreach (KeyValuePair<string, int> kv in _lastTokenBySlot)
+				{
+					if (kv.Key != null && kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+					{
+						int removed;
+						_lastTokenBySlot.TryRemove(kv.Key, out removed);
+					}
+				}
+			}
+
 			public static void ClearAllTokens()
 			{
 				_lastTokenBySlot.Clear();
@@ -19315,7 +19441,7 @@ namespace AiTeammate
 					{
 						if (LocalSquadManager5_209.IsAiBot(player))
 						{
-							TurnCoordinator.P2PendingChoiceCount++;
+							TurnCoordinator.ReserveP2PendingChoice(player.NetId);
 						}
 						ulong player1NetId = TurnCoordinator.GetPlayer1NetId();
 						if (player.NetId == player1NetId || TurnCoordinator.IsPlayer1(player))
@@ -19391,10 +19517,7 @@ namespace AiTeammate
 						}
 						if (LocalSquadManager5_209.IsAiBot(player))
 						{
-							if (TurnCoordinator.P2PendingChoiceCount > 0)
-							{
-								TurnCoordinator.P2PendingChoiceCount--;
-							}
+							TurnCoordinator.ConsumeP2PendingChoiceForPlayer(player.NetId, "sync-local-choice");
 							if (result != null)
 							{
 								IEnumerable<CardModel> enumerable2 = null;
@@ -19469,7 +19592,7 @@ namespace AiTeammate
 				try
 				{
 					TurnCoordinator.OnRoomEnterBegin("RunState.PushRoom");
-					TurnCoordinator.P2PendingChoiceCount = 0;
+					TurnCoordinator.ResetP2PendingChoiceCount("RunState.PushRoom");
 					TurnCoordinator.RoomEnterTime = DateTime.UtcNow;
 					TurnCoordinator.IsPreCombatOrLoading = true;
 					TurnCoordinator.TurnStartTime = DateTime.MinValue;

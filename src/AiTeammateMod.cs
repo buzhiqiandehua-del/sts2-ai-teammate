@@ -2456,10 +2456,31 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         {
                             harmony.Patch(m, new HarmonyMethod(typeof(CoordinatorPatches), "NPlayerHandAddPrefix"));
                         }
+                        else if (m.Name == "RefreshLayout")
+                        {
+                            harmony.Patch(m, null, null, null, new HarmonyMethod(typeof(CoordinatorPatches), "NPlayerHandRefreshLayoutFinalizer"));
+                        }
                     }
-                    GD.Print("[AiTeammate][Coord] Hooked NPlayerHand.Add & AddCardHolder (P2 card hand hard gate #5.36).");
+                    GD.Print("[AiTeammate][Coord] Hooked NPlayerHand.Add, AddCardHolder & RefreshLayout finalizer.");
                 }
                 catch (Exception exHand) { GD.PrintErr("[AiTeammate] INIT-FAIL: NPlayerHand.Add hooks: " + exHand.Message); }
+
+                // v2.0-phase2d: Guard HandPosHelper.GetPosition against handSize > 10 ArgumentOutOfRangeException
+                // during dead-player hand removal (e.g. Wither.OnTurnEndInHand -> RemoveDeadPlayerCardsFromCombat).
+                try
+                {
+                    var handPosType = AccessTools.TypeByName("MegaCrit.Sts2.Core.Helpers.HandPosHelper");
+                    if (handPosType != null)
+                    {
+                        var getPosMethod = AccessTools.Method(handPosType, "GetPosition", new Type[] { typeof(int), typeof(int) });
+                        if (getPosMethod != null)
+                        {
+                            harmony.Patch(getPosMethod, new HarmonyMethod(typeof(CoordinatorPatches), "HandPosHelperGetPositionPrefix"));
+                            GD.Print("[AiTeammate][Coord] Hooked HandPosHelper.GetPosition clamp guard (v2.0-phase2d).");
+                        }
+                    }
+                }
+                catch (Exception exHandPos) { GD.PrintErr("[AiTeammate] INIT-FAIL: HandPosHelper.GetPosition hook: " + exHandPos.Message); }
 
                 // Directive #5.42 Task 3: Hook NCardPlayQueue.RemoveCardFromQueueForCancellation
                 try
@@ -4627,6 +4648,47 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     {
                         _lastTweenFinalizerLogTicks = nowTicks;
                         BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] GetTweenForCardsChangingPilesFinalizer swallowed " + __exception.GetType().Name + ": " + __exception.Message);
+                    }
+                    return null;
+                }
+            }
+            return __exception;
+        }
+
+        public static void HandPosHelperGetPositionPrefix(ref int handSize, ref int cardIndex)
+        {
+            if (IsCardPileVisualGuardExempt() || !IsCardPileManagedContext()) return;
+            if (handSize > 10)
+            {
+                handSize = 10;
+            }
+            else if (handSize < 1)
+            {
+                handSize = 1;
+            }
+            if (cardIndex >= handSize)
+            {
+                cardIndex = handSize - 1;
+            }
+            else if (cardIndex < 0)
+            {
+                cardIndex = 0;
+            }
+        }
+
+        public static Exception NPlayerHandRefreshLayoutFinalizer(Exception __exception)
+        {
+            if (__exception != null)
+            {
+                bool isExempt = IsCardPileVisualGuardExempt();
+                bool isManaged = IsCardPileManagedContext();
+                if (ShouldSwallowCardPileTweenException(isExempt, isManaged, __exception))
+                {
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    if (nowTicks - _lastTweenFinalizerLogTicks >= TimeSpan.TicksPerSecond * 2)
+                    {
+                        _lastTweenFinalizerLogTicks = nowTicks;
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] NPlayerHandRefreshLayoutFinalizer swallowed " + __exception.GetType().Name + ": " + __exception.Message);
                     }
                     return null;
                 }
