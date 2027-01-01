@@ -77,10 +77,15 @@ namespace AiTeammate.AlphaDefect
             int seat = AiTeammate.SpireNetBrainAdapter.SeatOf(runState, player);
             SpireHost.Driver.LegalAction chosen;
             List<SpireHost.Driver.LegalAction> ranked;
-            var alts = new List<MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative>();
             bool ok = false;
             if (activeReward != null)
             {
+                IReadOnlyList<MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative> alts = null;
+                try { alts = MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative.Generate(activeReward); } catch { }
+                if ((alts == null || alts.Count == 0) && allowSkip)
+                {
+                    alts = new[] { new MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative("SKIP", MegaCrit.Sts2.Core.Entities.Rewards.PostAlternateCardRewardAction.EndSelectionAndDoNotCompleteReward) };
+                }
                 ok = AiTeammate.SpireNetBrainAdapter.TryDecideCardReward(runState, seat, activeReward, options, alts, out chosen, out ranked);
             }
             else

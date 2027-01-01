@@ -65,6 +65,28 @@ namespace AiTeammate
         // Cached Mend target seat per actor NetId from the latest Rest decision (for MendRestSiteOption execution).
         private static readonly Dictionary<ulong, int> _lastMendTargetSeatByPlayer = new Dictionary<ulong, int>();
 
+        // Intra-turn cross-seat switch telemetry for 4P joint combat scheduling.
+        private static int _jointLastRound = -1;
+        private static int _jointLastCombatGen = -1;
+        private static int _jointLastSeat = -1;
+        private static int _jointTotalSteps;
+        private static int _jointCrossSeatSwitches;
+
+        public static void RecordJointSeatStep(int round, int combatGen, int seat)
+        {
+            lock (_inferLock)
+            {
+                _jointTotalSteps++;
+                if (_jointLastRound == round && _jointLastCombatGen == combatGen && _jointLastSeat >= 0 && _jointLastSeat != seat)
+                {
+                    _jointCrossSeatSwitches++;
+                }
+                _jointLastRound = round;
+                _jointLastCombatGen = combatGen;
+                _jointLastSeat = seat;
+            }
+        }
+
         public static bool IsEnabled
         {
             get
@@ -290,7 +312,53 @@ namespace AiTeammate
         }
 
         // =========================================================================
-        //  1. COMBAT
+        //  1A. COMBAT JOINT (4P simultaneous turn, actingSeat = -1)
+        // =========================================================================
+        public static bool TryDecideCombatJoint(RunManager rm, out LegalAction chosen, out List<LegalAction> rankedFallback)
+        {
+            chosen = default;
+            rankedFallback = null;
+            if (!EnsureInitialized()) return RecordFallback("CombatJoint", "not-initialized");
+            if (rm == null || rm.State == null || rm.State.Players == null || rm.State.Players.Count == 0)
+            {
+                return RecordFallback("CombatJoint", "invalid-run");
+            }
+            try
+            {
+                lock (_inferLock)
+                {
+                    RunState run = rm.State;
+                    RunContext ctx = GetRunContext(run);
+                    int actingSeat = (run.Players.Count >= 2) ? -1 : 0;
+                    var info = new CombatContext();
+                    Decision d = new Decision().Reset(DecisionKind.Combat, actingSeat: actingSeat, context: info);
+                    ctx.OfferUndoEndTurn = false;
+                    NotReady why = CombatHandler.Enumerate(CombatManager.Instance, rm, run.Players, run.Players[0], info, d, ctx, whileOthersAct: false);
+                    if (why != NotReady.Ready)
+                    {
+                        return RecordFallback("CombatJoint", "not-ready:" + why);
+                    }
+                    if (d.Actions.Count == 0)
+                    {
+                        return RecordFallback("CombatJoint", "no-actions");
+                    }
+                    d.ActingSeat = actingSeat;
+                    d.Seal(allowAbandon: false);
+                    d.Episode = ctx;
+
+                    return InferLocked("CombatJoint", d,
+                        static a => a.Verb != Verb.UndoEndTurn && a.Verb != Verb.DiscardPotion,
+                        out chosen, out rankedFallback);
+                }
+            }
+            catch (Exception ex)
+            {
+                return RecordFallback("CombatJoint", "ex:" + ex.GetType().Name + ":" + ex.Message);
+            }
+        }
+
+        // =========================================================================
+        //  1B. COMBAT (single-seat, for solo / hybrid co-op)
         // =========================================================================
         public static bool TryDecideCombat(RunManager rm, int seat, out LegalAction chosen, out List<LegalAction> rankedFallback)
         {
@@ -430,20 +498,25 @@ namespace AiTeammate
                 lock (_inferLock)
                 {
                     RunContext ctx = GetRunContext(run);
+                    var alts = new List<CardRewardAlternative>(1);
+                    if (allowSkip)
+                    {
+                        alts.Add(new CardRewardAlternative("SKIP", MegaCrit.Sts2.Core.Entities.Rewards.PostAlternateCardRewardAction.EndSelectionAndDoNotCompleteReward));
+                    }
                     var context = new CardRewardContext
                     {
                         Reward = null,
                         Options = results,
-                        Alternatives = Array.Empty<CardRewardAlternative>(),
+                        Alternatives = alts,
                     };
                     Decision d = new Decision().Reset(DecisionKind.CardReward, actingSeat: seat, context: context);
                     for (int i = 0; i < results.Count; i++)
                     {
                         d.Add(Verb.PickOfferCard, seat, GameRef.OfCard(results[i].Card, i));
                     }
-                    if (allowSkip)
+                    for (int k = 0; k < alts.Count; k++)
                     {
-                        d.Add(Verb.Skip, seat);
+                        d.Add(Verb.ChooseOption, seat, GameRef.OfCardRewardAlt(alts[k], k));
                     }
                     d.Seal(allowAbandon: false);
                     d.Episode = ctx;
@@ -998,7 +1071,7 @@ namespace AiTeammate
             if (!IsEnabled) return;
             lock (_inferLock)
             {
-                var kinds = new[] { "Combat", "CardReward", "Map", "Rest", "Shop", "Event", "Treasure", "CardSelect" };
+                var kinds = new[] { "CombatJoint", "Combat", "CardReward", "Map", "Rest", "Shop", "Event", "Treasure", "CardSelect" };
                 var sb = new StringBuilder("[AiTeammate][SpireNet] stats");
                 for (int i = 0; i < kinds.Length; i++)
                 {
@@ -1007,6 +1080,7 @@ namespace AiTeammate
                     _fallbacksByKind.TryGetValue(k, out int f);
                     sb.Append(' ').Append(k).Append('=').Append(h).Append('/').Append(h + f);
                 }
+                sb.Append(" JointSwitches=").Append(_jointCrossSeatSwitches).Append('/').Append(_jointTotalSteps);
                 LogLine(sb.ToString());
                 if (_fallbackReasons.Count > 0)
                 {

@@ -413,7 +413,8 @@ public sealed partial class ObsEncoder
         for (int i = 0; i < options.Count; i++)
         {
             RestSiteOption o = options[i];
-            int r = AddOption(OptionKind.RestOption, seat, i, _v.Id("rest_option", o.OptionId));
+            if (o == null) continue;
+            int r = AddOption(OptionKind.RestOption, seat, i, _v.Id("rest_option", o.OptionId ?? ""));
             MapOption(RefKind.RestOption, i, r);
             if (!o.IsEnabled)
             {
@@ -424,7 +425,14 @@ public sealed partial class ObsEncoder
                 any = true;
             }
             _locVars.Clear();
-            LocText.PrintedVars(null, o.Description, _locVars);
+            try
+            {
+                if (o.Description != null)
+                {
+                    LocText.PrintedVars(null, o.Description, _locVars);
+                }
+            }
+            catch { }
             if (o is HealRestSiteOption)
             {
                 int healAmt = (int)HealRestSiteOption.GetHealAmount(_run.Players[seat]);

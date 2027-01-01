@@ -7987,6 +7987,153 @@ namespace AiTeammate
             return true;
         }
 
+        private static bool TryDispatchSpireNetCombatAction(double now, CombatManager cm, CombatState cs, Player actor, bool isP1, SpireHost.Driver.LegalAction act, int combatGen)
+        {
+            RunManager rm = RunManager.Instance;
+            if (rm == null || cs == null || actor == null) return false;
+            if (act.Verb == SpireHost.Driver.Verb.UsePotion && act.Source.Kind == SpireHost.Driver.RefKind.PotionSlot)
+            {
+                int slotIdx = act.Source.Index;
+                if (actor.PotionSlots == null || slotIdx < 0 || slotIdx >= actor.PotionSlots.Count) return false;
+                PotionModel pot = actor.PotionSlots[slotIdx];
+                if (pot == null || IsPotionBlacklistedForTurn(actor.NetId, pot, cs.RoundNumber)) return false;
+                MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
+                if (!ValidatePotionTargetForBot(actor, pot, target))
+                {
+                    MarkPotionFailedForTurn(actor.NetId, pot, cs.RoundNumber);
+                    return false;
+                }
+                _lastDispatchedPotionBotId = actor.NetId;
+                _lastDispatchedPotion = pot;
+                _lastDispatchedPotionRound = cs.RoundNumber;
+                ulong? prevNetId = LocalContext.NetId;
+                try
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
+                    var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(pot, target, true);
+                    rm.ActionQueueSynchronizer.RequestEnqueue(potAct);
+                }
+                catch (Exception exPot)
+                {
+                    MarkPotionFailedForTurn(actor.NetId, pot, cs.RoundNumber);
+                    LogInfo(string.Format("[AiTeammate][SpireNet] P{0} potion-ex={1}: {2}", actor.NetId, exPot.GetType().Name, exPot.Message));
+                    return false;
+                }
+                finally
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                }
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, null, target);
+                InvalidateBotCombatPlans("spirenet-potion");
+                try { HeadlessClimbRuntime.NotifyProgress("sn-potion:" + (pot.Id != null ? pot.Id.Entry : "unknown")); } catch { }
+                return true;
+            }
+            else if (act.Verb == SpireHost.Driver.Verb.PlayCard && act.Source.Kind == SpireHost.Driver.RefKind.Card)
+            {
+                CardModel card = act.Source.Card;
+                if (card == null) return false;
+                if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(actor.NetId, card, cs.RoundNumber, combatGen)) return false;
+                MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
+                CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, actor);
+                ulong? prevNetId = LocalContext.NetId;
+                try
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
+                    var playAct = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(card, target);
+                    rm.ActionQueueSynchronizer.RequestEnqueue(playAct);
+                }
+                catch (Exception exPlay)
+                {
+                    CombatCardBlacklistAndWatchdog.RecordDispatchException(actor.NetId, card, cs.RoundNumber, combatGen);
+                    LogInfo(string.Format("[AiTeammate][SpireNet] P{0} card-ex={1}: {2}", actor.NetId, exPlay.GetType().Name, exPlay.Message));
+                    return false;
+                }
+                finally
+                {
+                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                }
+                CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(actor.NetId, card, cs.RoundNumber, combatGen, beforeFp);
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, card, target);
+                InvalidateBotCombatPlans("spirenet-card");
+                try { HeadlessClimbRuntime.NotifyProgress("sn-card:" + (card.Id != null ? card.Id.Entry : "unknown")); } catch { }
+                return true;
+            }
+            else if (act.Verb == SpireHost.Driver.Verb.EndTurn)
+            {
+                if (isP1)
+                {
+                    ulong? prevEndId = LocalContext.NetId;
+                    try
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
+                        if (EndTurnHandlerFallbackPatch.IsP1TurnActive())
+                        {
+                            CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, actor.NetId);
+                            InvalidateBotCombatPlans("spirenet-p1-endturn");
+                            EndTurnHandlerFallbackPatch.Submit("spirenet-p1-endturn");
+                            _autoTestNextActionAt = now + ActionDelay(0.25);
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevEndId; }
+                    }
+                }
+                else
+                {
+                    if (TryExecuteBotEndTurnStep(now, cm, cs, actor, "SpireNet"))
+                    {
+                        _autoTestNextActionAt = now + ActionDelay(0.25);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool TryExecuteSpireNetJointCombatStep(double now, CombatManager cm, CombatState cs)
+        {
+            RunManager rm = RunManager.Instance;
+            if (rm == null || rm.State == null || rm.State.Players == null || cs == null) return false;
+
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!SpireNetBrainAdapter.TryDecideCombatJoint(rm, out chosen, out ranked) || ranked == null || ranked.Count == 0)
+            {
+                return false;
+            }
+
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var act = ranked[i];
+                if (act.Seat < 0 || act.Seat >= rm.State.Players.Count) continue;
+                Player actor = rm.State.Players[act.Seat];
+                if (actor == null || actor.Creature == null || !actor.Creature.IsAlive) continue;
+                bool readyToEnd = true;
+                try { readyToEnd = cm.IsPlayerReadyToEndTurn(actor); } catch { readyToEnd = true; }
+                if (readyToEnd) continue;
+
+                UpdateP2BlockedCardTracking(cs, actor);
+                RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+
+                bool isP1 = (act.Seat == 0);
+                if (TryDispatchSpireNetCombatAction(now, cm, cs, actor, isP1, act, combatGen))
+                {
+                    _headlessLastSlotRound = cs.RoundNumber;
+                    _headlessLastSlotGen = combatGen;
+                    _headlessLastSlotNetId = actor.NetId;
+                    SpireNetBrainAdapter.RecordJointSeatStep(cs.RoundNumber, combatGen, act.Seat);
+                    return true;
+                }
+            }
+            SpireNetBrainAdapter.RecordFallback("CombatJoint", "all-ranked-dispatch-failed");
+            return false;
+        }
+
         private static bool TryExecuteSpireNetCombatStep(double now, CombatManager cm, CombatState cs, Player actor, bool isP1)
         {
             RunManager rm = RunManager.Instance;
@@ -8004,106 +8151,9 @@ namespace AiTeammate
             int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
             for (int i = 0; i < ranked.Count; i++)
             {
-                var act = ranked[i];
-                if (act.Verb == SpireHost.Driver.Verb.UsePotion && act.Source.Kind == SpireHost.Driver.RefKind.PotionSlot)
+                if (TryDispatchSpireNetCombatAction(now, cm, cs, actor, isP1, ranked[i], combatGen))
                 {
-                    int slotIdx = act.Source.Index;
-                    if (actor.PotionSlots == null || slotIdx < 0 || slotIdx >= actor.PotionSlots.Count) continue;
-                    PotionModel pot = actor.PotionSlots[slotIdx];
-                    if (pot == null || IsPotionBlacklistedForTurn(actor.NetId, pot, cs.RoundNumber)) continue;
-                    MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
-                    if (!ValidatePotionTargetForBot(actor, pot, target))
-                    {
-                        MarkPotionFailedForTurn(actor.NetId, pot, cs.RoundNumber);
-                        continue;
-                    }
-                    _lastDispatchedPotionBotId = actor.NetId;
-                    _lastDispatchedPotion = pot;
-                    _lastDispatchedPotionRound = cs.RoundNumber;
-                    ulong? prevNetId = LocalContext.NetId;
-                    try
-                    {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
-                        var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(pot, target, true);
-                        rm.ActionQueueSynchronizer.RequestEnqueue(potAct);
-                    }
-                    catch (Exception exPot)
-                    {
-                        MarkPotionFailedForTurn(actor.NetId, pot, cs.RoundNumber);
-                        LogInfo(string.Format("[AiTeammate][SpireNet] P{0} potion-ex={1}: {2}", actor.NetId, exPot.GetType().Name, exPot.Message));
-                        continue;
-                    }
-                    finally
-                    {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
-                    }
-                    _autoTestNextActionAt = now + ActionDelay(0.25);
-                    CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, null, target);
-                    InvalidateBotCombatPlans("spirenet-potion");
-                    try { HeadlessClimbRuntime.NotifyProgress("sn-potion:" + (pot.Id != null ? pot.Id.Entry : "unknown")); } catch { }
                     return true;
-                }
-                else if (act.Verb == SpireHost.Driver.Verb.PlayCard && act.Source.Kind == SpireHost.Driver.RefKind.Card)
-                {
-                    CardModel card = act.Source.Card;
-                    if (card == null) continue;
-                    if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(actor.NetId, card, cs.RoundNumber, combatGen)) continue;
-                    MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
-                    CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, actor);
-                    ulong? prevNetId = LocalContext.NetId;
-                    try
-                    {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
-                        var playAct = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(card, target);
-                        rm.ActionQueueSynchronizer.RequestEnqueue(playAct);
-                    }
-                    catch (Exception exPlay)
-                    {
-                        CombatCardBlacklistAndWatchdog.RecordDispatchException(actor.NetId, card, cs.RoundNumber, combatGen);
-                        LogInfo(string.Format("[AiTeammate][SpireNet] P{0} card-ex={1}: {2}", actor.NetId, exPlay.GetType().Name, exPlay.Message));
-                        continue;
-                    }
-                    finally
-                    {
-                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
-                    }
-                    CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(actor.NetId, card, cs.RoundNumber, combatGen, beforeFp);
-                    _autoTestNextActionAt = now + ActionDelay(0.25);
-                    CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, card, target);
-                    InvalidateBotCombatPlans("spirenet-card");
-                    try { HeadlessClimbRuntime.NotifyProgress("sn-card:" + (card.Id != null ? card.Id.Entry : "unknown")); } catch { }
-                    return true;
-                }
-                else if (act.Verb == SpireHost.Driver.Verb.EndTurn)
-                {
-                    if (isP1)
-                    {
-                        ulong? prevEndId = LocalContext.NetId;
-                        try
-                        {
-                            if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
-                            if (EndTurnHandlerFallbackPatch.IsP1TurnActive())
-                            {
-                                CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, actor.NetId);
-                                InvalidateBotCombatPlans("spirenet-p1-endturn");
-                                EndTurnHandlerFallbackPatch.Submit("spirenet-p1-endturn");
-                                _autoTestNextActionAt = now + ActionDelay(0.25);
-                                return true;
-                            }
-                        }
-                        finally
-                        {
-                            if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevEndId; }
-                        }
-                    }
-                    else
-                    {
-                        if (TryExecuteBotEndTurnStep(now, cm, cs, actor, "SpireNet"))
-                        {
-                            _autoTestNextActionAt = now + ActionDelay(0.25);
-                            return true;
-                        }
-                    }
                 }
             }
             SpireNetBrainAdapter.RecordFallback("Combat", "all-ranked-dispatch-failed");
@@ -8510,6 +8560,13 @@ namespace AiTeammate
                     return true;
                 }
                 if (TryAutoUndoEndTurnForHeadlessP1(now, cm, cs, p1))
+                {
+                    return true;
+                }
+            }
+            else if (!ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
+            {
+                if (TryExecuteSpireNetJointCombatStep(now, cm, cs))
                 {
                     return true;
                 }
