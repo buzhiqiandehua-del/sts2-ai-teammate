@@ -1873,7 +1873,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.6.1 — 2026-12-26 Hybrid SyncPlayerData Exactly-Once Hotfix & AI Custom Names");
+            GD.Print("[AiTeammate] Build Fingerprint: v2.0.0 — 2027-01-02 SpireNet 18.7M Pure-C# Brain, 2P-4P Live Co-op & Third-Party Mod Auto-Delegation");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
