@@ -594,6 +594,101 @@ namespace AiTeammate
         }
 
         // =========================================================================
+        //  1A-LIVE. COMBAT JOINT FOR BOTS ONLY (live human+AI multi-bot arbitration)
+        // =========================================================================
+        public static bool TryDecideCombatJointForBotsOnly(
+            RunManager rm,
+            Func<Player, bool> isEligibleBot,
+            Func<Player, LegalAction, bool> isActionAllowed,
+            out LegalAction chosen,
+            out List<LegalAction> rankedFallback)
+        {
+            chosen = default;
+            rankedFallback = null;
+            if (!EnsureInitialized()) return RecordFallback("CombatJointBots", "not-initialized");
+            if (rm == null || rm.State == null || rm.State.Players == null || rm.State.Players.Count == 0)
+            {
+                return RecordFallback("CombatJointBots", "invalid-run");
+            }
+            try
+            {
+                lock (_inferLock)
+                {
+                    RunState run = rm.State;
+                    CombatManager cm = CombatManager.Instance;
+                    if (cm == null || !cm.IsInProgress)
+                    {
+                        return RecordFallback("CombatJointBots", "no-combat");
+                    }
+                    CombatState csCheck = cm.DebugOnlyGetState();
+                    RunContext ctx = GetRunContext(run);
+                    var seatCandidates = new List<(int Seat, LegalAction TopAction, float TopProb, List<LegalAction> Ranked)>(run.Players.Count);
+
+                    for (int s = 0; s < run.Players.Count; s++)
+                    {
+                        Player p = run.Players[s];
+                        if (p == null || p.Creature == null || !p.Creature.IsAlive) continue;
+                        if (isEligibleBot != null && !isEligibleBot(p)) continue;
+                        bool readyToEnd = true;
+                        try { readyToEnd = cm.IsPlayerReadyToEndTurn(p); } catch { readyToEnd = true; }
+                        if (readyToEnd) continue;
+                        if (HasThirdPartyCombatEntities(run, csCheck, p)) continue;
+
+                        var info = new CombatContext();
+                        Decision d = new Decision().Reset(DecisionKind.Combat, actingSeat: s, context: info);
+                        ctx.OfferUndoEndTurn = false;
+                        NotReady why = CombatHandler.Enumerate(cm, rm, run.Players, run.Players[0], info, d, ctx, whileOthersAct: false);
+                        if (why != NotReady.Ready) continue;
+                        d.Actions.RemoveAll(a => a.Seat != s);
+                        if (d.Actions.Count == 0) continue;
+                        d.ActingSeat = s;
+                        d.Seal(allowAbandon: false);
+                        d.Episode = ctx;
+
+                        Player capturedBot = p;
+                        if (InferLockedNoRecord(d,
+                            a => a.Verb != Verb.UndoEndTurn
+                                && a.Verb != Verb.DiscardPotion
+                                && (isActionAllowed == null || isActionAllowed(capturedBot, a)),
+                            out LegalAction seatChosen, out float seatProb, out List<LegalAction> seatRanked))
+                        {
+                            seatCandidates.Add((s, seatChosen, seatProb, seatRanked));
+                        }
+                    }
+
+                    if (seatCandidates.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    // Arbitration: prefer seats whose top action is NOT EndTurn (highest topProb first);
+                    // only if all eligible bots want EndTurn, pick the highest-confidence EndTurn seat.
+                    seatCandidates.Sort((a, b) =>
+                    {
+                        bool aEnd = a.TopAction.Verb == Verb.EndTurn;
+                        bool bEnd = b.TopAction.Verb == Verb.EndTurn;
+                        if (aEnd != bEnd) return aEnd ? 1 : -1;
+                        return b.TopProb.CompareTo(a.TopProb);
+                    });
+
+                    var combined = new List<LegalAction>(16);
+                    for (int i = 0; i < seatCandidates.Count; i++)
+                    {
+                        combined.AddRange(seatCandidates[i].Ranked);
+                    }
+                    chosen = combined[0];
+                    rankedFallback = combined;
+                    RecordHit("CombatJointBots");
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                return RecordFallback("CombatJointBots", "ex:" + ex.GetType().Name + ":" + ex.Message);
+            }
+        }
+
+        // =========================================================================
         //  1B. COMBAT (single-seat, for solo / hybrid co-op)
         // =========================================================================
         public static bool TryDecideCombat(RunManager rm, int seat, out LegalAction chosen, out List<LegalAction> rankedFallback)
