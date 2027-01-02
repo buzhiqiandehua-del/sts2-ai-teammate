@@ -1,0 +1,136 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>AiTeammate</AssemblyName>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <Deterministic>true</Deterministic>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <NoWarn>$(NoWarn);1685;1701;1702</NoWarn>
+    <Sts2Root Condition="'$(Sts2Root)' == ''">F:\SteamLibrary\steamapps\common\Slay the Spire 2</Sts2Root>
+    <Sts2DataDir Condition="'$(Sts2DataDir)' == ''">$(Sts2Root)\data_sts2_windows_x86_64</Sts2DataDir>
+    <Sts2Ref Condition="'$(Sts2Ref)' == ''">$(MSBuildProjectDirectory)\scratch\refs\sts2.publicized.dll</Sts2Ref>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(Sts2Ref)</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(Sts2DataDir)\GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(Sts2DataDir)\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.ML.OnnxRuntime">
+      <HintPath>$(MSBuildProjectDirectory)\lib\onnxruntime\Microsoft.ML.OnnxRuntime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="src\AiTeammateMod.cs" />
+    <Compile Include="src\TurnCoordinator.cs" />
+    <Compile Include="src\FlowAndRoomPatches.cs" />
+    <Compile Include="src\AiTeammateUiOverlays.cs" />
+    <Compile Include="src\RewardBackendFlow.cs" />
+    <Compile Include="src\BattleTraceRecorder.cs" />
+    <Compile Include="src\P2DecisionEngine.cs" />
+    <Compile Include="src\DualSimKernelProbe.cs" />
+    <Compile Include="src\DualCombatEnv.cs" />
+    <Compile Include="src\TraceReplayValidator.cs" />
+    <Compile Include="src\SimWorkerServer.cs" />
+    <Compile Include="src\LocalDuoHost.cs" />
+    <Compile Include="src\HybridMultiplayerHostBridge.cs" />
+    <Compile Include="src\BotCustomNameStore.cs" />
+    <Compile Include="src\CombatSolver2PAdapter.cs" />
+    <Compile Include="src\RelicSemantics.cs" />
+    <Compile Include="src\RelicSemanticsData.cs" />
+    <Compile Include="src\StatusCardSemantics.cs" />
+    <Compile Include="src\PowerImpactRegistry.cs" />
+    <Compile Include="src\PowerFullRegistry.cs" />
+    <Compile Include="src\PotionFullRegistry.cs" />
+    <Compile Include="src\Card717AuditSemantics.cs" />
+    <Compile Include="src\QuestSemantics.cs" />
+    <Compile Include="src\RestSiteOptionPatches.cs" />
+    <Compile Include="src\AfflictionSemantics.cs" />
+    <Compile Include="src\SpecialCardSemantics.cs" />
+    <Compile Include="src\EventSemantics.cs" />
+    <Compile Include="src\EventSemanticsEvaluator.cs" />
+    <Compile Include="src\EventRuntimeExtractor.cs" />
+    <Compile Include="src\CardUpgradeDiffEvaluator.cs" />
+    <Compile Include="src\ObserverMode.cs" />
+    <Compile Include="src\Act2HiveSemantics.cs" />
+    <Compile Include="src\Act3GlorySemantics.cs" />
+    <Compile Include="src\Act1Semantics.cs" />
+    <Compile Include="src\DreadAndModifierSemantics.cs" />
+    <Compile Include="src\MetaScalingCardPolicy.cs" />
+    <Compile Include="src\HeadlessClimbRuntime.cs" />
+    <Compile Include="src\ReloadGenerationWatchdog5_262.cs" />
+    <Compile Include="src\HumanFirstTurnGate.cs" />
+    <Compile Include="src\CombatCardBlacklistAndWatchdog.cs" />
+    <Compile Include="src\ModCompatModalAndVoteGuard.cs" />
+    <Compile Include="src\HextechCompatBridge.cs" />
+    <Compile Include="src\ModAdaptive\ModTextSemanticScorer.cs" />
+    <Compile Include="src\ModAdaptive\CombatModCardProbe.cs" />
+    <Compile Include="src\ModAdaptive\ModAdaptiveLedger.cs" />
+    <Compile Include="src\P1EmergencyPotionRescue.cs" />
+    <Compile Include="src\ManualBotPotionCommand5_330.cs" />
+    <Compile Include="src\LocalRoomRestartSlController.cs" />
+    <Compile Include="src\BugReportBundler.cs" />
+    <Compile Include="src\WorkerIsolation5_231.cs" />
+    <Compile Include="src\StabilityPolicies5_188.cs" />
+    <Compile Include="src\Act1Strategy5_189.cs" />
+    <Compile Include="src\PotionRoomPolicy5_190.cs" />
+    <Compile Include="src\NecrobinderSemantics5_190.cs" />
+    <Compile Include="src\PostCombatStallPolicy5_190.cs" />
+    <Compile Include="src\HeadlessAutoFlags5_191.cs" />
+    <Compile Include="src\OstySequencePolicy5_191.cs" />
+    <Compile Include="src\PotionLogDedup5_191.cs" />
+    <Compile Include="src\Act2Tactics5_192.cs" />
+    <Compile Include="src\DeckDietPolicy5_192.cs" />
+    <Compile Include="src\CombatNnueEvaluator5_193.cs" />
+    <Compile Include="src\DeckDeepSetsEvaluator5_195.cs" />
+    <Compile Include="src\MacroDeepSets5_198.cs" />
+    <Compile Include="src\FoolDraftPolicy5_199.cs" />
+    <Compile Include="src\Act2BossTactics5_200.cs" />
+    <Compile Include="src\Act2Snapshot5_200.cs" />
+    <Compile Include="src\Act1BossSnapshot5_228.cs" />
+    <Compile Include="src\Act2BossSnapshot5_233.cs" />
+    <Compile Include="src\Act3Snapshot5_233.cs" />
+    <Compile Include="src\Act2EliteTactics5_204.cs" />
+    <Compile Include="src\CoopTurnSynergy5_205.cs" />
+    <Compile Include="src\CoopPhaseScheduler5_232.cs" />
+    <Compile Include="src\CoopIntentBlackboard5_320.cs" />
+    <Compile Include="src\CrossTurnBossPredictor5_325.cs" />
+    <Compile Include="src\ScalingHorizonPolicy5_205.cs" />
+    <Compile Include="src\ObserverMacroRecorder5_207.cs" />
+    <Compile Include="src\CrossAttnDraftEvaluator5_208.cs" />
+    <Compile Include="src\CombatCrossAttnReranker5_226.cs" />
+    <Compile Include="src\PostSimCandidateFeatures5_313.cs" />
+    <Compile Include="src\PairwiseReranker5_315.cs" />
+    <Compile Include="src\LocalSquadManager5_209.cs" />
+    <Compile Include="src\FoolSemantics5_196.cs" />
+    <Compile Include="src\SilentDraftPolicy5_197.cs" />
+    <Compile Include="src\AlphaDefect\OrtNativeBootstrap.cs" />
+    <Compile Include="src\AlphaDefect\AlphaDefectSessionManager.cs" />
+    <Compile Include="src\AlphaDefect\AlphaDefectContentExtractor.cs" />
+    <Compile Include="src\AlphaDefect\AlphaDefectMacroObs.cs" />
+    <Compile Include="src\AlphaDefect\AlphaDefectMacroEngine.cs" />
+    <Compile Include="src\PerfDiagTracker.cs" />
+    <Compile Include="src\CoopValueSampleExporter6_0.cs" />
+    <Compile Include="src\SpireNetBrainAdapter.cs" />
+    <Compile Include="src\SpireNetCore\**\*.cs" />
+  </ItemGroup>
+</Project>

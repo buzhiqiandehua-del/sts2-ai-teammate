@@ -200,13 +200,15 @@ namespace AiTeammate
             return isMobile;
         }
 
+        public static bool ConfigTraceEnabled = false;
+
         public static bool ShouldRecordTraces()
         {
             if (HeadlessClimbRuntime.IsHeadlessActive)
             {
                 return true;
             }
-            if (!IsMobilePlatform())
+            if (ConfigTraceEnabled)
             {
                 return true;
             }
@@ -1452,7 +1454,7 @@ namespace AiTeammate
                 var rm = MegaCrit.Sts2.Core.Runs.RunManager.Instance;
                 if (rm != null)
                 {
-                    if (rm.WinTime > 0 || (rm.History != null && rm.History.get_Win()))
+                    if (rm.WinTime > 0 || (rm.History != null && rm.History.Win))
                     {
                         runWon = true;
                     }

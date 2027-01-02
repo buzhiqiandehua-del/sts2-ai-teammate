@@ -869,6 +869,11 @@ def build_env(args, max_runs, summary_path):
         env["AITEAMMATE_MACRO_BACKEND"] = macro_backend
     else:
         env["AITEAMMATE_MACRO_BACKEND"] = "alphadefect"
+    brain = getattr(args, "brain", None)
+    if brain:
+        env["AITEAMMATE_BRAIN"] = str(brain)
+    elif os.environ.get("AITEAMMATE_BRAIN"):
+        env["AITEAMMATE_BRAIN"] = os.environ["AITEAMMATE_BRAIN"]
     seed_base = getattr(args, "seed_base", None)
     if seed_base is not None:
         env["AITEAMMATE_SEED_BASE"] = str(int(seed_base))
@@ -1996,6 +2001,7 @@ def parse_args(argv):
     p.add_argument("--roster-manifest", default=None, help="path to JSONL or JSON array manifest of (seed, lineup) pairs (mutually exclusive with --paired-roster)")
     p.add_argument("--draft-mode", choices=["legacy", "neural"], default="neural", help="macro draft scoring mode: neural (default) or legacy")
     p.add_argument("--macro-backend", choices=["alphadefect", "neural", "legacy"], default="alphadefect", help="macro decision backend: alphadefect (default, ONNX with neural fallback), neural, or legacy")
+    p.add_argument("--brain", choices=["legacy", "spirenet"], default=None, help="override AITEAMMATE_BRAIN (legacy or spirenet; default inherits environment)")
     p.add_argument("--fail-fast", action="store_true", default=True, help=argparse.SUPPRESS)
     p.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", help=argparse.SUPPRESS)
     args = p.parse_args(argv)

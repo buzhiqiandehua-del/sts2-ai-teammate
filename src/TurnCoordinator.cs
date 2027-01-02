@@ -664,6 +664,10 @@ namespace AiTeammate
 
 		public static int P2PendingChoiceCount = 0;
 
+		private static readonly System.Collections.Generic.Dictionary<ulong, int> _p2PendingChoiceByPlayer = new System.Collections.Generic.Dictionary<ulong, int>();
+
+		private static readonly object _p2PendingChoiceCountLock = new object();
+
 		public static int P1PendingChoiceCount = 0;
 
 		public static bool IsP1GatheringChoice = false;
@@ -3459,7 +3463,7 @@ namespace AiTeammate
 		public static void ResetState(string source)
 		{
 			ResetTurnState(source);
-			bool flag = source == "RunStart" || source == "ReturnToMainMenu" || source == "AutoClimbReset";
+			bool flag = source == "RunStart" || source == "ReturnToMainMenu" || source == "AutoClimbReset" || source == "LocalDuoRoomRestartSL";
 			int num;
 			switch (source)
 			{
@@ -3499,6 +3503,7 @@ namespace AiTeammate
 					LocalDuoHost.ClearP2PendingChoices(source);
 				}
 				P1InputLockDepth = 0;
+				P2CardPileOpInFlightCount = 0;
 				IsDeploying = false;
 			}
 			bool flag3 = !IsPlayer2ActionInFlight(false);
@@ -3561,6 +3566,96 @@ namespace AiTeammate
 			}
 		}
 
+		public static void ReserveP2PendingChoice(ulong playerNetId)
+		{
+			try
+			{
+				lock (_p2PendingChoiceCountLock)
+				{
+					P2PendingChoiceCount++;
+					if (playerNetId != 0UL)
+					{
+						int cur;
+						_p2PendingChoiceByPlayer.TryGetValue(playerNetId, out cur);
+						_p2PendingChoiceByPlayer[playerNetId] = cur + 1;
+					}
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static void ConsumeP2PendingChoiceForPlayer(ulong playerNetId, string reason)
+		{
+			try
+			{
+				int remaining;
+				lock (_p2PendingChoiceCountLock)
+				{
+					if (playerNetId != 0UL)
+					{
+						int cur;
+						if (_p2PendingChoiceByPlayer.TryGetValue(playerNetId, out cur) && cur > 0)
+						{
+							if (cur == 1) _p2PendingChoiceByPlayer.Remove(playerNetId);
+							else _p2PendingChoiceByPlayer[playerNetId] = cur - 1;
+						}
+					}
+					if (P2PendingChoiceCount > 0)
+					{
+						P2PendingChoiceCount--;
+						remaining = P2PendingChoiceCount;
+					}
+					else
+					{
+						P2PendingChoiceCount = 0;
+						remaining = -1;
+					}
+				}
+				if (remaining >= 0)
+				{
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-pending-choice-consumed owner=P{0} reason={1} remaining={2}", playerNetId, reason ?? "unknown", remaining));
+				}
+			}
+			catch
+			{
+			}
+		}
+
+		public static void ResetP2PendingChoiceCountForPlayer(ulong playerNetId, string reason)
+		{
+			if (playerNetId == 0UL)
+			{
+				ResetP2PendingChoiceCount(reason);
+				return;
+			}
+			try
+			{
+				int cleared = 0;
+				int remaining = 0;
+				lock (_p2PendingChoiceCountLock)
+				{
+					if (_p2PendingChoiceByPlayer.TryGetValue(playerNetId, out cleared))
+					{
+						_p2PendingChoiceByPlayer.Remove(playerNetId);
+						if (cleared > 0)
+						{
+							P2PendingChoiceCount = Math.Max(0, P2PendingChoiceCount - cleared);
+						}
+					}
+					remaining = P2PendingChoiceCount;
+				}
+				if (cleared > 0)
+				{
+					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-pending-choice-reset-player owner=P{0} reason={1} cleared={2} remaining={3}", playerNetId, reason ?? "unknown", cleared, remaining));
+				}
+			}
+			catch
+			{
+			}
+		}
+
 		public static void ConsumeP2PendingChoice(string reason)
 		{
 			try
@@ -3584,8 +3679,13 @@ namespace AiTeammate
 		{
 			try
 			{
-				int p2PendingChoiceCount = P2PendingChoiceCount;
-				P2PendingChoiceCount = 0;
+				int p2PendingChoiceCount;
+				lock (_p2PendingChoiceCountLock)
+				{
+					p2PendingChoiceCount = P2PendingChoiceCount;
+					P2PendingChoiceCount = 0;
+					_p2PendingChoiceByPlayer.Clear();
+				}
 				if (p2PendingChoiceCount > 0)
 				{
 					BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] p2-pending-choice-reset reason={0} cleared={1}", reason ?? "unknown", p2PendingChoiceCount));

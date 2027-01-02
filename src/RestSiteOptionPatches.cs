@@ -98,9 +98,8 @@ namespace AiTeammate
             if (ObserverMode.IsObserverOnlyActive()) return false;
             try
             {
-                // P2 is always driven by this mod.
-                Player p2 = FlowCoordinator.GetPlayer2();
-                if (p2 != null && p2.NetId == owner.NetId) return true;
+                // All managed AI bots (P2/P3/P4) are driven by this mod.
+                if (TurnCoordinator.IsManagedBotNetId(owner.NetId)) return true;
 
                 // P1 only while the AutoClimb harness is the one playing (no human at the keyboard).
                 if (LocalDuoHost.IsAutoClimbP1Active) return true;
@@ -187,6 +186,20 @@ namespace AiTeammate
             IRunState run = null;
             try { run = owner.RunState; } catch { }
             if (run == null || run.Players == null) return null;
+
+            if (SpireNetBrainAdapter.IsEnabled)
+            {
+                int mendSeat = SpireNetBrainAdapter.ConsumeMendTargetSeat(owner);
+                if (mendSeat >= 0 && mendSeat < run.Players.Count)
+                {
+                    Player preferred = run.Players[mendSeat];
+                    if (preferred != null && preferred.NetId != owner.NetId
+                        && preferred.Creature != null && preferred.Creature.IsAlive)
+                    {
+                        return preferred;
+                    }
+                }
+            }
 
             Player best = null;
             double bestRatio = double.MaxValue;

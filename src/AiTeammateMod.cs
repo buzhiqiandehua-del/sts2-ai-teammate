@@ -309,6 +309,24 @@ namespace AiTeammate
             return list.ToArray();
         }
 
+        public static string ParseStringSetting(string content, string key, string defaultValue)
+        {
+            if (string.IsNullOrEmpty(content) || string.IsNullOrEmpty(key)) return defaultValue;
+            try
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(
+                    content,
+                    "\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"\\s*:\\s*\"([^\"]*)\"",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    return m.Groups[1].Value;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+
         public static string GetDefaultSettingsJson()
         {
             bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
@@ -316,7 +334,7 @@ namespace AiTeammate
             string hiPerfVal = isMobileNonHeadless ? "false" : "true";
             string seqTurnVal = isMobileNonHeadless ? "true" : "false";
             string migratedVal = isMobileNonHeadless ? "true" : "false";
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"deferTreasureRelicToHumans\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + ",\n  \"botCustomNames\": [\"\", \"\", \"\"]\n}";
+            return "{\n  \"brain\": \"spirenet\",\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"deferTreasureRelicToHumans\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + ",\n  \"botCustomNames\": [\"\", \"\", \"\"]\n}";
         }
 
         public static void LoadSettings()
@@ -503,6 +521,9 @@ namespace AiTeammate
                      FlowCoordinator.DeferTreasureRelicToHumans = ParseBoolSetting(content, "deferTreasureRelicToHumans", true);
                      BotCustomNameStore.SetAllCustomNames(BotCustomNameStore.ParseCustomNamesFromSettingsJson(content));
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
+                     BattleTraceRecorder.ConfigTraceEnabled = ParseBoolSetting(content, "battleTraceEnabled", false);
+                     string brainSetting = ParseStringSetting(content, "brain", "spirenet");
+                     SpireNetBrainAdapter.ConfigureFromSettings(brainSetting);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
                      if (parsedReviewMode >= 0 && parsedReviewMode <= 2)
                      {
@@ -1852,7 +1873,7 @@ private static void PatchFlowCoordinator(Harmony harmony)
 
             GD.Print("[AiTeammate] ==========================================");
 
-            GD.Print("[AiTeammate] Build Fingerprint: v1.6.1 — 2026-12-26 Hybrid SyncPlayerData Exactly-Once Hotfix & AI Custom Names");
+            GD.Print("[AiTeammate] Build Fingerprint: v2.0.0 — 2027-01-02 SpireNet 18.7M Pure-C# Brain, 2P-4P Live Co-op & Third-Party Mod Auto-Delegation");
             GD.Print("[AiTeammate] Initializing CombatSolver 2P Background AI v3.1 (Directive #5.58-C; button-lineage=#5.22-R2)");
             GD.Print("[AiTeammate][Coord] lifeline-armed mode=independent-timer timeout=20s heartbeat=5s");
 
@@ -1907,6 +1928,17 @@ private static void PatchFlowCoordinator(Harmony harmony)
             catch (Exception adBootEx)
             {
                 HeadlessClimbRuntime.Log("[AiTeammate][AlphaDefect] startup resolver error: " + adBootEx.GetType().Name + ": " + adBootEx.Message);
+            }
+            try
+            {
+                if (SpireNetBrainAdapter.IsEnabled)
+                {
+                    SpireNetBrainAdapter.TryInitialize(harmony);
+                }
+            }
+            catch (Exception snBootEx)
+            {
+                HeadlessClimbRuntime.Log("[AiTeammate][SpireNet] startup init error: " + snBootEx.GetType().Name + ": " + snBootEx.Message);
             }
             bool headlessBatch = HeadlessClimbRuntime.IsHeadlessActive;
             if (headlessBatch)
@@ -2445,10 +2477,31 @@ private static void PatchFlowCoordinator(Harmony harmony)
                         {
                             harmony.Patch(m, new HarmonyMethod(typeof(CoordinatorPatches), "NPlayerHandAddPrefix"));
                         }
+                        else if (m.Name == "RefreshLayout")
+                        {
+                            harmony.Patch(m, null, null, null, new HarmonyMethod(typeof(CoordinatorPatches), "NPlayerHandRefreshLayoutFinalizer"));
+                        }
                     }
-                    GD.Print("[AiTeammate][Coord] Hooked NPlayerHand.Add & AddCardHolder (P2 card hand hard gate #5.36).");
+                    GD.Print("[AiTeammate][Coord] Hooked NPlayerHand.Add, AddCardHolder & RefreshLayout finalizer.");
                 }
                 catch (Exception exHand) { GD.PrintErr("[AiTeammate] INIT-FAIL: NPlayerHand.Add hooks: " + exHand.Message); }
+
+                // v2.0-phase2d: Guard HandPosHelper.GetPosition against handSize > 10 ArgumentOutOfRangeException
+                // during dead-player hand removal (e.g. Wither.OnTurnEndInHand -> RemoveDeadPlayerCardsFromCombat).
+                try
+                {
+                    var handPosType = AccessTools.TypeByName("MegaCrit.Sts2.Core.Helpers.HandPosHelper");
+                    if (handPosType != null)
+                    {
+                        var getPosMethod = AccessTools.Method(handPosType, "GetPosition", new Type[] { typeof(int), typeof(int) });
+                        if (getPosMethod != null)
+                        {
+                            harmony.Patch(getPosMethod, new HarmonyMethod(typeof(CoordinatorPatches), "HandPosHelperGetPositionPrefix"));
+                            GD.Print("[AiTeammate][Coord] Hooked HandPosHelper.GetPosition clamp guard (v2.0-phase2d).");
+                        }
+                    }
+                }
+                catch (Exception exHandPos) { GD.PrintErr("[AiTeammate] INIT-FAIL: HandPosHelper.GetPosition hook: " + exHandPos.Message); }
 
                 // Directive #5.42 Task 3: Hook NCardPlayQueue.RemoveCardFromQueueForCancellation
                 try
@@ -2647,17 +2700,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
             }
             catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: CardCmd.Upgrade: " + ex.Message); }
 
-            // Directive #5.69: Hook LocalContext.IsMine(CardModel) to enforce native remote branch for P2 transforms
-            try
-            {
-                var isMineCard = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Context.LocalContext), "IsMine", new Type[] { typeof(CardModel) });
-                if (isMineCard != null)
-                {
-                    harmony.Patch(isMineCard, new HarmonyMethod(typeof(CoordinatorPatches), "LocalContextCardIsMinePrefix"));
-                    GD.Print("[AiTeammate][Coord] Hooked LocalContext.IsMine(CardModel) (P2 transform remote branch guard #5.69).");
-                }
-            }
-            catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: LocalContext.IsMine: " + ex.Message); }
+            // Directive v2.0-phase3c: LocalContextCardIsMinePrefix removed (replaced by #5.86 transpiler below;
+            // the deprecated prefix captured new StackTrace(1, false) on every LocalContext.IsMine call).
 
             // Directive #5.86 (Task 1A): the #5.69 prefix above is dead (IsMine is 25 bytes and gets
             // inlined), so rewrite the call site inside CardCmd.<Transform>d__13.MoveNext instead.
@@ -4485,7 +4529,13 @@ private static void PatchFlowCoordinator(Harmony harmony)
         public static bool ShouldSwallowCardPileTweenException(bool isExempt, bool isManagedContext, Exception ex)
         {
             if (isExempt || !isManagedContext || ex == null) return false;
-            return (ex is NullReferenceException) || (ex is ObjectDisposedException);
+            if ((ex is NullReferenceException) || (ex is ObjectDisposedException)) return true;
+            if (ex is ArgumentOutOfRangeException && ex.Message != null
+                && ex.Message.IndexOf("Hand size", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return false;
         }
 
         public static bool CreateCardNodeAndUpdateVisualsPrefix(
@@ -4610,6 +4660,47 @@ private static void PatchFlowCoordinator(Harmony harmony)
                     {
                         _lastTweenFinalizerLogTicks = nowTicks;
                         BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] GetTweenForCardsChangingPilesFinalizer swallowed " + __exception.GetType().Name + ": " + __exception.Message);
+                    }
+                    return null;
+                }
+            }
+            return __exception;
+        }
+
+        public static void HandPosHelperGetPositionPrefix(ref int handSize, ref int cardIndex)
+        {
+            if (IsCardPileVisualGuardExempt() || !IsCardPileManagedContext()) return;
+            if (handSize > 10)
+            {
+                handSize = 10;
+            }
+            else if (handSize < 1)
+            {
+                handSize = 1;
+            }
+            if (cardIndex >= handSize)
+            {
+                cardIndex = handSize - 1;
+            }
+            else if (cardIndex < 0)
+            {
+                cardIndex = 0;
+            }
+        }
+
+        public static Exception NPlayerHandRefreshLayoutFinalizer(Exception __exception)
+        {
+            if (__exception != null)
+            {
+                bool isExempt = IsCardPileVisualGuardExempt();
+                bool isManaged = IsCardPileManagedContext();
+                if (ShouldSwallowCardPileTweenException(isExempt, isManaged, __exception))
+                {
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    if (nowTicks - _lastTweenFinalizerLogTicks >= TimeSpan.TicksPerSecond * 2)
+                    {
+                        _lastTweenFinalizerLogTicks = nowTicks;
+                        BattleTraceRecorder.SafePrintErr("[AiTeammate][Coord] NPlayerHandRefreshLayoutFinalizer swallowed " + __exception.GetType().Name + ": " + __exception.Message);
                     }
                     return null;
                 }
@@ -6380,7 +6471,7 @@ try{EndTurnR1Telemetry.InputLayerPrefix(__instance, __args, null);}catch(Excepti
                     if (HybridRoomRoster.HasHybridRealMultiplayerBots()) return;
                     if ((props & MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered) != 0) return;
                     if (cardPlay == null) return;
-                    MegaCrit.Sts2.Core.Models.CardModel card = cardPlay.get_Card();
+                    MegaCrit.Sts2.Core.Models.CardModel card = cardPlay.Card;
                     if (card == null) return;
                     if (!TurnCoordinator.IsInCombat()) return;
 

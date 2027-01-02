@@ -896,11 +896,11 @@ namespace AiTeammate
             {
                 RunManager rm = RunManager.Instance;
                 RunState rs = rm != null ? rm.DebugOnlyGetState() : null;
-                if (rs != null && rs.get_Rng() != null)
+                if (rs != null && rs.Rng != null)
                 {
-                    string s = rs.get_Rng().StringSeed;
+                    string s = rs.Rng.StringSeed;
                     if (!string.IsNullOrEmpty(s)) return s;
-                    return rs.get_Rng().Seed.ToString(CultureInfo.InvariantCulture);
+                    return rs.Rng.Seed.ToString(CultureInfo.InvariantCulture);
                 }
             }
             catch (Exception ex)

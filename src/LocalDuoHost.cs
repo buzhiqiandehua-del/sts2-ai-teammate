@@ -1913,7 +1913,7 @@ namespace AiTeammate
                 if (rm != null)
                 {
                     if (rm.WinTime > 0) return true;
-                    if (rm.History != null && rm.History.get_Win()) return true;
+                    if (rm.History != null && rm.History.Win) return true;
                 }
             }
             catch { }
@@ -3984,7 +3984,29 @@ namespace AiTeammate
                             candCards.Add(h.CardModel);
                             candHolders.Add(h);
                         }
-                        CardModel chosenCard = SelectBestHandCardForPurpose(csHand, p1, candCards, handPurpose, remEnergy);
+                        CardModel chosenCard = null;
+                        if (SpireNetBrainAdapter.IsEnabled && candCards.Count > 0)
+                        {
+                            RunState rsHand = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
+                            int seatHand = SpireNetBrainAdapter.SeatOf(rsHand, p1);
+                            SpireHost.Driver.CardSelectKind hKind = (handPurpose != null && handPurpose.IndexOf("discard", StringComparison.OrdinalIgnoreCase) >= 0)
+                                ? SpireHost.Driver.CardSelectKind.HandDiscard
+                                : ((handPurpose != null && handPurpose.IndexOf("upgrade", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    ? SpireHost.Driver.CardSelectKind.HandUpgrade
+                                    : SpireHost.Driver.CardSelectKind.Hand);
+                            SpireHost.Driver.LegalAction snHandChosen;
+                            List<SpireHost.Driver.LegalAction> snHandRanked;
+                            if (SpireNetBrainAdapter.TryDecideCardSelect(rsHand, seatHand, p1, hKind, candCards, false, true, out snHandChosen, out snHandRanked)
+                                && snHandChosen.Verb == SpireHost.Driver.Verb.SelectCard
+                                && snHandChosen.Source.Index >= 0 && snHandChosen.Source.Index < candCards.Count)
+                            {
+                                chosenCard = candCards[snHandChosen.Source.Index];
+                            }
+                        }
+                        if (chosenCard == null)
+                        {
+                            chosenCard = SelectBestHandCardForPurpose(csHand, p1, candCards, handPurpose, remEnergy);
+                        }
                         MegaCrit.Sts2.Core.Nodes.Cards.Holders.NCardHolder bestPick = null;
                         for (int ci = 0; ci < candHolders.Count; ci++)
                         {
@@ -4168,6 +4190,16 @@ namespace AiTeammate
             MegaCrit.Sts2.Core.Entities.Creatures.Creature bestTarget = null;
             double bestScore = double.MinValue;
             int playableCount = 0;
+
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snP1Run = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snP1Run, cs, p1)
+                    && TryExecuteSpireNetCombatStep(now, cm, cs, p1, true))
+                {
+                    return true;
+                }
+            }
 
             // Multi-step stateful beam search planner for P1 (same engine as P2)
             var p1Plan = new NativeTacticalRlEngine().DecideLiveDetailed(cs, p1);
@@ -6964,6 +6996,20 @@ namespace AiTeammate
             }
 
             long nowTicks = (long)Time.GetTicksMsec();
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snIdleRun = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snIdleRun, cs, idleBot))
+                {
+                    RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+                    if (TryExecuteSpireNetCombatStep(now, cm, cs, idleBot, false))
+                    {
+                        _playPhaseIdleSinceSec = now;
+                        return true;
+                    }
+                }
+            }
+
             var engine = P2DecisionEngineRegistry.GetNativeFallback();
             var replan = (engine != null) ? engine.DecideLiveDetailed(cs, idleBot) : null;
             int replanIdx;
@@ -7319,6 +7365,22 @@ namespace AiTeammate
             if (TryAutoUndoEndTurnForBots(now, cm, cs)) return true;
 
             if (TrySoloSurvivorIdleRecovery(now, cm, cs)) return true;
+
+            if (SpireNetBrainAdapter.IsEnabled
+                && !HeadlessClimbRuntime.IsHeadlessActive
+                && !ObserverMode.IsObserverOnlyActive())
+            {
+                bool heldForHumanVuln;
+                if (TryExecuteSpireNetLiveBotsJointStep(now, cm, cs, livingHumansGate, out heldForHumanVuln))
+                {
+                    return true;
+                }
+                if (heldForHumanVuln)
+                {
+                    _p2NativeNextActionAt = now + ActionDelay(0.18);
+                    return false;
+                }
+            }
 
             Player p2 = LocalSquadManager5_209.PickNextActiveCombatBot(cs, cm);
             if (p2 != null && (ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(p2.NetId) || IsBotInEndTurnBackoff(p2.NetId, now)))
@@ -7706,6 +7768,19 @@ namespace AiTeammate
             if (!EndTurnReplanGuard5_236.TryConsume(p2.NetId, cs.RoundNumber)) return false;
 
             _cachedBotCombatPlans.Remove(p2.NetId);
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snReplanRun = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snReplanRun, cs, p2))
+                {
+                    RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+                    if (CombatManager.Instance != null && TryExecuteSpireNetCombatStep(now, CombatManager.Instance, cs, p2, false))
+                    {
+                        _playPhaseIdleSinceSec = now;
+                        return true;
+                    }
+                }
+            }
             var replanEngine = P2DecisionEngineRegistry.GetNativeFallback();
             var replan = (replanEngine != null) ? replanEngine.DecideLiveDetailed(cs, p2) : null;
             int replanIdx;
@@ -7965,6 +8040,445 @@ namespace AiTeammate
             return true;
         }
 
+        private static bool TryDispatchSpireNetCombatAction(double now, CombatManager cm, CombatState cs, Player actor, bool isP1, SpireHost.Driver.LegalAction act, int combatGen)
+        {
+            RunManager rm = RunManager.Instance;
+            if (rm == null || cs == null || actor == null) return false;
+            if (act.Verb == SpireHost.Driver.Verb.UsePotion && act.Source.Kind == SpireHost.Driver.RefKind.PotionSlot)
+            {
+                int slotIdx = act.Source.Index;
+                if (actor.PotionSlots == null || slotIdx < 0 || slotIdx >= actor.PotionSlots.Count) return false;
+                PotionModel pot = actor.PotionSlots[slotIdx];
+                if (pot == null || IsPotionBlacklistedForTurn(actor.NetId, pot, cs.RoundNumber)) return false;
+                MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
+                if (!ValidatePotionTargetForBot(actor, pot, target))
+                {
+                    MarkPotionFailedForTurn(actor.NetId, pot, cs.RoundNumber);
+                    return false;
+                }
+                _lastDispatchedPotionBotId = actor.NetId;
+                _lastDispatchedPotion = pot;
+                _lastDispatchedPotionRound = cs.RoundNumber;
+                bool allowPotSwap = isP1 || CanSwapLocalContextForBot(actor);
+                ulong? prevNetId = allowPotSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedPotCtx = false;
+                try
+                {
+                    if (allowPotSwap && !ObserverMode.IsObserverOnlyActive())
+                    {
+                        LocalContext.NetId = actor.NetId;
+                        swappedPotCtx = true;
+                    }
+                    var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(pot, target, true);
+                    rm.ActionQueueSynchronizer.RequestEnqueue(potAct);
+                }
+                catch (Exception exPot)
+                {
+                    MarkPotionFailedForTurn(actor.NetId, pot, cs.RoundNumber);
+                    LogInfo(string.Format("[AiTeammate][SpireNet] P{0} potion-ex={1}: {2}", actor.NetId, exPot.GetType().Name, exPot.Message));
+                    return false;
+                }
+                finally
+                {
+                    if (swappedPotCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevNetId;
+                    }
+                }
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                if (!isP1)
+                {
+                    _p2LastPotionRound = cs.RoundNumber;
+                    _p2LastPotionTicks = (long)Time.GetTicksMsec();
+                    _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.25 : 0.45);
+                }
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, null, target);
+                InvalidateBotCombatPlans("spirenet-potion");
+                try { HeadlessClimbRuntime.NotifyProgress("sn-potion:" + (pot.Id != null ? pot.Id.Entry : "unknown")); } catch { }
+                return true;
+            }
+            else if (act.Verb == SpireHost.Driver.Verb.PlayCard && act.Source.Kind == SpireHost.Driver.RefKind.Card)
+            {
+                CardModel card = act.Source.Card;
+                if (card == null) return false;
+                if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(actor.NetId, card, cs.RoundNumber, combatGen)) return false;
+                MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
+                CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, actor);
+                bool allowCardSwap = isP1 || CanSwapLocalContextForBot(actor);
+                ulong? prevNetId = allowCardSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedCardCtx = false;
+                try
+                {
+                    if (allowCardSwap && !ObserverMode.IsObserverOnlyActive())
+                    {
+                        LocalContext.NetId = actor.NetId;
+                        swappedCardCtx = true;
+                    }
+                    var playAct = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(card, target);
+                    rm.ActionQueueSynchronizer.RequestEnqueue(playAct);
+                }
+                catch (Exception exPlay)
+                {
+                    CombatCardBlacklistAndWatchdog.RecordDispatchException(actor.NetId, card, cs.RoundNumber, combatGen);
+                    LogInfo(string.Format("[AiTeammate][SpireNet] P{0} card-ex={1}: {2}", actor.NetId, exPlay.GetType().Name, exPlay.Message));
+                    return false;
+                }
+                finally
+                {
+                    if (swappedCardCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevNetId;
+                    }
+                }
+                CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(actor.NetId, card, cs.RoundNumber, combatGen, beforeFp);
+                _autoTestNextActionAt = now + ActionDelay(0.25);
+                if (!isP1)
+                {
+                    _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.25 : 0.45);
+                }
+                CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, card, target);
+                InvalidateBotCombatPlans("spirenet-card");
+                try { HeadlessClimbRuntime.NotifyProgress("sn-card:" + (card.Id != null ? card.Id.Entry : "unknown")); } catch { }
+                return true;
+            }
+            else if (act.Verb == SpireHost.Driver.Verb.EndTurn)
+            {
+                if (isP1)
+                {
+                    ulong? prevEndId = LocalContext.NetId;
+                    try
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
+                        if (EndTurnHandlerFallbackPatch.IsP1TurnActive())
+                        {
+                            CoopIntentBlackboard5_320.NotifyActorEndTurn(cs, actor.NetId);
+                            InvalidateBotCombatPlans("spirenet-p1-endturn");
+                            EndTurnHandlerFallbackPatch.Submit("spirenet-p1-endturn");
+                            _autoTestNextActionAt = now + ActionDelay(0.25);
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevEndId; }
+                    }
+                }
+                else
+                {
+                    if (TryExecuteBotEndTurnStep(now, cm, cs, actor, "SpireNet"))
+                    {
+                        _autoTestNextActionAt = now + ActionDelay(0.25);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsBotWithinHumanVulnYieldCap(ulong botNetId, int roundNumber, long nowTicks, long capMs)
+        {
+            int yieldedRound = -1;
+            _p2YieldedRoundByBot.TryGetValue(botNetId, out yieldedRound);
+            long yieldStartTicks = 0L;
+            _p2YieldStartTicksByBot.TryGetValue(botNetId, out yieldStartTicks);
+            if (yieldedRound != roundNumber)
+            {
+                _p2YieldedRoundByBot[botNetId] = roundNumber;
+                _p2YieldStartTicksByBot[botNetId] = nowTicks;
+                yieldStartTicks = nowTicks;
+            }
+            return (nowTicks - yieldStartTicks) < capMs;
+        }
+
+        private static bool BotHasPlayablePureAttackCard(Player bot, CombatState cs, int combatGen)
+        {
+            if (bot == null || bot.PlayerCombatState == null || bot.PlayerCombatState.Hand == null || bot.PlayerCombatState.Hand.Cards == null)
+            {
+                return false;
+            }
+            var cards = bot.PlayerCombatState.Hand.Cards;
+            for (int i = 0; i < cards.Count; i++)
+            {
+                CardModel c = cards[i];
+                if (c == null) continue;
+                if (c.Type != MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack || IsDebuffOrSetupCard(c)) continue;
+                if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(bot.NetId, c, cs.RoundNumber, combatGen)) continue;
+                if (TurnCoordinator.CheckIsPlayable(c) && TurnCoordinator.IsAffordable(c, bot))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int _lastVulnYieldHoldRound = -1;
+        private static long _lastVulnYieldHoldFp = 0L;
+        private static long _lastVulnYieldHoldStartedTicks = 0L;
+
+        private static long ComputeHumanVulnYieldFingerprint(CombatState cs, List<Player> livingHumansGate)
+        {
+            long fp = 17L;
+            fp = fp * 31L + (cs != null ? cs.RoundNumber : -1);
+            int enemyVulnTotal = 0;
+            if (cs != null && cs.HittableEnemies != null)
+            {
+                for (int i = 0; i < cs.HittableEnemies.Count; i++)
+                {
+                    var e = cs.HittableEnemies[i];
+                    if (e == null || !e.IsAlive) continue;
+                    enemyVulnTotal += e.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.VulnerablePower>();
+                }
+            }
+            fp = fp * 31L + enemyVulnTotal;
+            if (cs != null && cs.Players != null)
+            {
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player p = cs.Players[i];
+                    if (p == null || p.Creature == null || !p.Creature.IsAlive) continue;
+                    int hc = (p.PlayerCombatState != null && p.PlayerCombatState.Hand != null && p.PlayerCombatState.Hand.Cards != null)
+                        ? p.PlayerCombatState.Hand.Cards.Count : 0;
+                    int en = p.PlayerCombatState != null ? p.PlayerCombatState.Energy : 0;
+                    fp = fp * 31L + ((long)p.NetId << 16) + (hc << 6) + en;
+                }
+            }
+            return fp;
+        }
+
+        private static bool TryExecuteSpireNetLiveBotsJointStep(
+            double now,
+            CombatManager cm,
+            CombatState cs,
+            List<Player> livingHumansGate,
+            out bool heldForHumanVuln)
+        {
+            heldForHumanVuln = false;
+            RunManager rm = RunManager.Instance;
+            if (rm == null || rm.State == null || rm.State.Players == null || cs == null || cm == null)
+            {
+                return false;
+            }
+
+            long nowTicks = (long)Time.GetTicksMsec();
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            bool sequentialBotTurn = FlowCoordinator.IsSequentialBotTurnEffective();
+
+            // Task 2: Check if any living, still-acting human has a playable Vulnerable card
+            // while at least one alive enemy is not Vulnerable yet (concurrent play mode only).
+            bool anyActingHumanHasVuln = false;
+            if (!IsAutoClimbP1Active && !sequentialBotTurn)
+            {
+                if (livingHumansGate != null && livingHumansGate.Count > 0)
+                {
+                    for (int hi = 0; hi < livingHumansGate.Count; hi++)
+                    {
+                        Player h = livingHumansGate[hi];
+                        if (h == null || h.Creature == null || !h.Creature.IsAlive) continue;
+                        if (cm.IsPlayerReadyToEndTurn(h)) continue;
+                        if (HasPlayableVulnerableCard(cs, h))
+                        {
+                            anyActingHumanHasVuln = true;
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    Player p1 = cs.Players != null && cs.Players.Count > 0 ? cs.Players[0] : null;
+                    if (p1 != null && !LocalSquadManager5_209.IsAiBot(p1) && p1.Creature != null && p1.Creature.IsAlive && !cm.IsPlayerReadyToEndTurn(p1))
+                    {
+                        anyActingHumanHasVuln = HasPlayableVulnerableCard(cs, p1);
+                    }
+                }
+            }
+
+            Func<Player, bool> isEligibleBot = delegate(Player p)
+            {
+                if (p == null || !LocalSquadManager5_209.IsAiBot(p)) return false;
+                if (p.Creature == null || !p.Creature.IsAlive) return false;
+                if (cm.IsPlayerReadyToEndTurn(p)) return false;
+                if (ManualBotPotionCommand5_330.IsBotBusyWithManualPotion(p.NetId)) return false;
+                if (IsBotInEndTurnBackoff(p.NetId, now)) return false;
+                return true;
+            };
+
+            bool anyEligibleBot = false;
+            for (int i = 0; i < rm.State.Players.Count; i++)
+            {
+                Player p = rm.State.Players[i];
+                if (isEligibleBot(p))
+                {
+                    anyEligibleBot = true;
+                    UpdateP2BlockedCardTracking(cs, p);
+                }
+            }
+            if (!anyEligibleBot) return false;
+            RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+
+            const long HumanVulnYieldCapMs = 5000L;
+            long vulnYieldFp = anyActingHumanHasVuln ? ComputeHumanVulnYieldFingerprint(cs, livingHumansGate) : 0L;
+            if (anyActingHumanHasVuln
+                && _lastVulnYieldHoldRound == cs.RoundNumber
+                && _lastVulnYieldHoldFp == vulnYieldFp
+                && (nowTicks - _lastVulnYieldHoldStartedTicks) < HumanVulnYieldCapMs)
+            {
+                heldForHumanVuln = true;
+                return false;
+            }
+            bool localHeldForVuln = false;
+            Func<Player, SpireHost.Driver.LegalAction, bool> isActionAllowed = delegate(Player actor, SpireHost.Driver.LegalAction act)
+            {
+                if (actor == null) return false;
+                if (act.Verb == SpireHost.Driver.Verb.PlayCard && act.Source.Kind == SpireHost.Driver.RefKind.Card)
+                {
+                    CardModel card = act.Source.Card;
+                    if (card == null) return false;
+                    if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(actor.NetId, card, cs.RoundNumber, combatGen)) return false;
+                    if (anyActingHumanHasVuln
+                        && card.Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Attack
+                        && !IsDebuffOrSetupCard(card))
+                    {
+                        if (IsBotWithinHumanVulnYieldCap(actor.NetId, cs.RoundNumber, nowTicks, HumanVulnYieldCapMs))
+                        {
+                            localHeldForVuln = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (act.Verb == SpireHost.Driver.Verb.UsePotion && act.Source.Kind == SpireHost.Driver.RefKind.PotionSlot)
+                {
+                    int slotIdx = act.Source.Index;
+                    if (actor.PotionSlots == null || slotIdx < 0 || slotIdx >= actor.PotionSlots.Count) return false;
+                    PotionModel pot = actor.PotionSlots[slotIdx];
+                    if (pot == null || IsPotionBlacklistedForTurn(actor.NetId, pot, cs.RoundNumber)) return false;
+                    return true;
+                }
+                if (act.Verb == SpireHost.Driver.Verb.EndTurn)
+                {
+                    if (anyActingHumanHasVuln
+                        && BotHasPlayablePureAttackCard(actor, cs, combatGen)
+                        && IsBotWithinHumanVulnYieldCap(actor.NetId, cs.RoundNumber, nowTicks, HumanVulnYieldCapMs))
+                    {
+                        localHeldForVuln = true;
+                        return false;
+                    }
+                    return true;
+                }
+                return true;
+            };
+
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!SpireNetBrainAdapter.TryDecideCombatJointForBotsOnly(rm, isEligibleBot, isActionAllowed, out chosen, out ranked)
+                || ranked == null || ranked.Count == 0)
+            {
+                heldForHumanVuln = localHeldForVuln;
+                if (localHeldForVuln)
+                {
+                    _lastVulnYieldHoldRound = cs.RoundNumber;
+                    _lastVulnYieldHoldFp = vulnYieldFp;
+                    _lastVulnYieldHoldStartedTicks = nowTicks;
+                    int loggedRound = -1;
+                    _p2YieldLoggedRoundByBot.TryGetValue(0UL, out loggedRound);
+                    if (loggedRound != cs.RoundNumber)
+                    {
+                        _p2YieldLoggedRoundByBot[0UL] = cs.RoundNumber;
+                        LogInfo(string.Format("[AiTeammate][Coop] spirenet-yield-for-human-vuln round={0} capMs={1}", cs.RoundNumber, HumanVulnYieldCapMs));
+                    }
+                }
+                else
+                {
+                    _lastVulnYieldHoldRound = -1;
+                }
+                return false;
+            }
+
+            _lastVulnYieldHoldRound = -1;
+
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var act = ranked[i];
+                if (act.Seat < 0 || act.Seat >= rm.State.Players.Count) continue;
+                Player actor = rm.State.Players[act.Seat];
+                if (!isEligibleBot(actor)) continue;
+                if (TryDispatchSpireNetCombatAction(now, cm, cs, actor, false, act, combatGen))
+                {
+                    SpireNetBrainAdapter.RecordJointSeatStep(cs.RoundNumber, combatGen, act.Seat);
+                    _playPhaseIdleSinceSec = now;
+                    return true;
+                }
+            }
+            heldForHumanVuln = localHeldForVuln;
+            return false;
+        }
+
+        private static bool TryExecuteSpireNetJointCombatStep(double now, CombatManager cm, CombatState cs)
+        {
+            RunManager rm = RunManager.Instance;
+            if (rm == null || rm.State == null || rm.State.Players == null || cs == null) return false;
+
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!SpireNetBrainAdapter.TryDecideCombatJoint(rm, out chosen, out ranked) || ranked == null || ranked.Count == 0)
+            {
+                return false;
+            }
+
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var act = ranked[i];
+                if (act.Seat < 0 || act.Seat >= rm.State.Players.Count) continue;
+                Player actor = rm.State.Players[act.Seat];
+                if (actor == null || actor.Creature == null || !actor.Creature.IsAlive) continue;
+                bool readyToEnd = true;
+                try { readyToEnd = cm.IsPlayerReadyToEndTurn(actor); } catch { readyToEnd = true; }
+                if (readyToEnd) continue;
+
+                UpdateP2BlockedCardTracking(cs, actor);
+                RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+
+                bool isP1 = (act.Seat == 0);
+                if (TryDispatchSpireNetCombatAction(now, cm, cs, actor, isP1, act, combatGen))
+                {
+                    _headlessLastSlotRound = cs.RoundNumber;
+                    _headlessLastSlotGen = combatGen;
+                    _headlessLastSlotNetId = actor.NetId;
+                    SpireNetBrainAdapter.RecordJointSeatStep(cs.RoundNumber, combatGen, act.Seat);
+                    return true;
+                }
+            }
+            SpireNetBrainAdapter.RecordFallback("CombatJoint", "all-ranked-dispatch-failed");
+            return false;
+        }
+
+        private static bool TryExecuteSpireNetCombatStep(double now, CombatManager cm, CombatState cs, Player actor, bool isP1)
+        {
+            RunManager rm = RunManager.Instance;
+            if (rm == null || rm.State == null || cs == null || actor == null) return false;
+            int seat = SpireNetBrainAdapter.SeatOf(rm.State, actor);
+            if (seat < 0) return false;
+
+            SpireHost.Driver.LegalAction chosen;
+            List<SpireHost.Driver.LegalAction> ranked;
+            if (!SpireNetBrainAdapter.TryDecideCombat(rm, seat, out chosen, out ranked) || ranked == null || ranked.Count == 0)
+            {
+                return false;
+            }
+
+            int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                if (TryDispatchSpireNetCombatAction(now, cm, cs, actor, isP1, ranked[i], combatGen))
+                {
+                    return true;
+                }
+            }
+            SpireNetBrainAdapter.RecordFallback("Combat", "all-ranked-dispatch-failed");
+            return false;
+        }
+
         private static bool ExecuteHeadlessP1CombatStep(double now, CombatManager cm, CombatState cs, Player p1)
         {
             if (cs == null || p1 == null || p1.PlayerCombatState == null || p1.PlayerCombatState.Hand == null || p1.PlayerCombatState.Hand.Cards == null)
@@ -7974,6 +8488,14 @@ namespace AiTeammate
             int combatGen = ReloadGenerationWatchdog5_262.CombatGen;
             UpdateP2BlockedCardTracking(cs, p1);
             RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+
+            if (SpireNetBrainAdapter.IsEnabled)
+            {
+                if (TryExecuteSpireNetCombatStep(now, cm, cs, p1, true))
+                {
+                    return true;
+                }
+            }
 
             IReadOnlyList<CardModel> hand = p1.PlayerCombatState.Hand.Cards;
             CardModel bestCard = null;
@@ -8260,6 +8782,14 @@ namespace AiTeammate
             UpdateP2BlockedCardTracking(cs, bot);
             RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
 
+            if (SpireNetBrainAdapter.IsEnabled)
+            {
+                if (TryExecuteSpireNetCombatStep(now, cm, cs, bot, false))
+                {
+                    return true;
+                }
+            }
+
             long nowTicks = (long)Time.GetTicksMsec();
             var engine = P2DecisionEngineRegistry.GetNativeFallback();
             List<NativePlannedAction> plan = engine != null ? engine.DecideLiveDetailed(cs, bot) : null;
@@ -8336,19 +8866,29 @@ namespace AiTeammate
             }
             _lastObservedEnemyWeakStacks = enemyWeakStacksNow;
 
-            if (TryP1EmergencyPotionRescueForBots(now, cm, cs))
+            if (!SpireNetBrainAdapter.IsEnabled)
             {
-                _autoTestNextActionAt = now + ActionDelay(0.25);
-                return true;
+                if (TryP1EmergencyPotionRescueForBots(now, cm, cs))
+                {
+                    _autoTestNextActionAt = now + ActionDelay(0.25);
+                    return true;
+                }
+                if (TryAutoUndoEndTurnForBots(now, cm, cs))
+                {
+                    _autoTestNextActionAt = now + ActionDelay(0.25);
+                    return true;
+                }
+                if (TryAutoUndoEndTurnForHeadlessP1(now, cm, cs, p1))
+                {
+                    return true;
+                }
             }
-            if (TryAutoUndoEndTurnForBots(now, cm, cs))
+            else if (!ObserverMode.IsObserverOnlyActive() && cs.Players != null && cs.Players.Count >= 2)
             {
-                _autoTestNextActionAt = now + ActionDelay(0.25);
-                return true;
-            }
-            if (TryAutoUndoEndTurnForHeadlessP1(now, cm, cs, p1))
-            {
-                return true;
+                if (TryExecuteSpireNetJointCombatStep(now, cm, cs))
+                {
+                    return true;
+                }
             }
 
             ulong nextSlotId = 0UL;
@@ -11382,6 +11922,9 @@ namespace AiTeammate
                 _restAttemptFloor = -1;
                 _p1PendingShopTask = null;
                 _handledRewardsSetIds.Clear();
+                _resolvedChoiceKeys.Clear();
+                _resolvedChoiceIds.Clear();
+                _lastVulnYieldHoldRound = -1;
                 _cachedEnemyTurnAction = null;
                 _cachedEnemyTurnRound = -1;
                 _p2BlockedCardInstance = null;
@@ -12248,13 +12791,20 @@ namespace AiTeammate
                 }
                 catch { }
 
-                if (selectedCount >= minSelect && (selectedCount > 0 || minSelect == 0))
+                if (selectedCount >= minSelect && (selectedCount > 0 || (minSelect == 0 && t.Name != "NDeckTransformSelectScreen")))
                 {
                     MethodInfo mConfirm0 = AccessTools.Method(t, "CompleteSelection", Type.EmptyTypes)
                         ?? AccessTools.Method(t, "ConfirmSelection", Type.EmptyTypes);
                     if (mConfirm0 != null)
                     {
                         mConfirm0.Invoke(screen, null);
+                        return true;
+                    }
+                    MethodInfo mConfirm1 = AccessTools.Method(t, "CompleteSelection", new Type[] { typeof(NButton) })
+                        ?? AccessTools.Method(t, "ConfirmSelection", new Type[] { typeof(NButton) });
+                    if (mConfirm1 != null)
+                    {
+                        mConfirm1.Invoke(screen, new object[] { confirmBtn });
                         return true;
                     }
                     MethodInfo mRelease = AccessTools.Method(confirmBtn.GetType(), "OnRelease", Type.EmptyTypes);
@@ -13585,6 +14135,24 @@ namespace AiTeammate
                 }
             });
 
+            TryInstallPatch("RunManager.AbandonInternal", delegate
+            {
+                MethodInfo mAbandon = AccessTools.Method(typeof(RunManager), "AbandonInternal");
+                if (mAbandon != null)
+                {
+                    harmony.Patch(mAbandon, null, new HarmonyMethod(typeof(LocalDuoHost), "RunAbandonInternalPostfix"));
+                }
+            });
+
+            TryInstallPatch("NGameOverScreen.ReturnToMainMenu", delegate
+            {
+                MethodInfo mGameOverRet = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen.NGameOverScreen), "ReturnToMainMenu", Type.EmptyTypes);
+                if (mGameOverRet != null)
+                {
+                    harmony.Patch(mGameOverRet, new HarmonyMethod(typeof(LocalDuoHost), "GameOverReturnToMainMenuPrefix"), null);
+                }
+            });
+
             TryInstallPatch("CombatManager.SetReadyToBeginEnemyTurn", delegate
             {
                 MethodInfo mReadyEnemyTurn = AccessTools.Method(typeof(CombatManager), "SetReadyToBeginEnemyTurn", new Type[] { typeof(Player), typeof(Func<Task>) });
@@ -13764,6 +14332,9 @@ namespace AiTeammate
                 _resolvedChoiceIds.Clear();
                 _resolvedChoiceKeys.Clear();
                 _handledRewardsSetIds.Clear();
+                _resolvedChoiceKeys.Clear();
+                _resolvedChoiceIds.Clear();
+                _lastVulnYieldHoldRound = -1;
                 _cachedEnemyTurnAction = null;
                 _cachedEnemyTurnRound = -1;
             }
@@ -15538,7 +16109,7 @@ namespace AiTeammate
                         // PlayerChoiceReservePatch has no matching decrement and would leak
                         // forever, blocking every later reward/door gate. Consume it here, floored
                         // at zero so a stale count can never go negative.
-                        TurnCoordinator.ConsumeP2PendingChoice("wait-for-remote-choice:" + choiceId);
+                        TurnCoordinator.ConsumeP2PendingChoiceForPlayer(player.NetId, "wait-for-remote-choice:" + choiceId);
                     }
                 }).CallDeferred();
             }
@@ -15782,8 +16353,9 @@ namespace AiTeammate
                 {
                     if (sync != null && set != null && sync.IsRewardsSetCompleted(set))
                     {
-                        TurnCoordinator.ResetP2PendingChoiceCount("rewards-set-completed");
-                        ClearP2PendingChoices("rewards-set-completed");
+                        ulong completedNetId = set.Player != null ? set.Player.NetId : 0UL;
+                        TurnCoordinator.ResetP2PendingChoiceCountForPlayer(completedNetId, "rewards-set-completed");
+                        ClearP2PendingChoicesForPlayer(completedNetId, "rewards-set-completed");
                     }
                 }
                 catch { }
@@ -16032,6 +16604,39 @@ namespace AiTeammate
                     if (n > 0)
                     {
                         BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][LocalDuo] p2-pending-choices-cleared count={0} reason={1}", n, reason ?? "unknown"));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void ClearP2PendingChoicesForPlayer(ulong playerNetId, string reason)
+        {
+            if (playerNetId == 0UL)
+            {
+                ClearP2PendingChoices(reason);
+                return;
+            }
+            try
+            {
+                FlowPatches.HybridCardSelectBridge.ClearTokensForPlayer(playerNetId);
+                lock (_p2PendingChoiceLock)
+                {
+                    int removed = 0;
+                    for (int i = _p2PendingChoices.Count - 1; i >= 0; i--)
+                    {
+                        P2PendingChoice c = _p2PendingChoices[i];
+                        if (c != null && c.OwnerNetId == playerNetId)
+                        {
+                            _p2PendingChoices.RemoveAt(i);
+                            removed++;
+                        }
+                    }
+                    if (removed > 0)
+                    {
+                        BattleTraceRecorder.SafePrint(string.Format(
+                            "[AiTeammate][LocalDuo] p2-pending-choices-cleared-player owner=P{0} count={1} remaining={2} reason={3}",
+                            playerNetId, removed, _p2PendingChoices.Count, reason ?? "unknown"));
                     }
                 }
             }
@@ -16441,6 +17046,30 @@ namespace AiTeammate
                 FlowCoordinator.EvaluateCardReward(p2, cards, out chosenId, out chosenCard, out source, out chosenIdx, out coreErr, out scoresStr);
                 if (chosenIdx < 0 || chosenCard == null)
                 {
+                    if (set == null)
+                    {
+                        // OnSelect is already executing (non-RewardsSet or deferred CardReward):
+                        // register the explicit SKIP alternative index so WaitForRemoteChoice submits
+                        // Skip instead of falling back to card index 0 (fallback-zero).
+                        int skipIdx = cards.Count;
+                        try
+                        {
+                            var alts = MegaCrit.Sts2.Core.Entities.CardRewardAlternatives.CardRewardAlternative.Generate(cardReward);
+                            if (alts != null && alts.Count > 0)
+                            {
+                                for (int ai = 0; ai < alts.Count; ai++)
+                                {
+                                    if (alts[ai] != null && string.Equals(alts[ai].OptionId, "SKIP", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        skipIdx = cards.Count + ai;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                        RegisterP2PendingChoice(skipIdx, "SKIP", scoresStr, "card-reward:skip:" + (source ?? "unknown"), p2.NetId);
+                    }
                     GD.Print(string.Format("[AiTeammate][LocalDuo] P2 skipped CardReward via EvaluateCardReward scores={0} source={1}",
                         scoresStr ?? "none", source ?? "unknown"));
                     return false;
@@ -16593,9 +17222,58 @@ namespace AiTeammate
             catch { }
         }
 
+        private static bool _pendingAbandonOrGameOverSaveCleanup = false;
+
+        private static void TryDeleteLocalDuoMultiplayerSave(string reason)
+        {
+            try
+            {
+                if (SaveManager.Instance != null && SaveManager.Instance.HasMultiplayerRunSave)
+                {
+                    SaveManager.Instance.DeleteCurrentMultiplayerRun();
+                    LogInfo(string.Format("[AiTeammate][LocalDuo] Deleted current_run_mp.save reason={0}", reason ?? "unknown"));
+                }
+            }
+            catch (Exception ex)
+            {
+                LogInfo("[AiTeammate][LocalDuo] DeleteCurrentMultiplayerRun warning (" + (reason ?? "unknown") + "): " + ex.Message);
+            }
+        }
+
+        public static void RunAbandonInternalPostfix()
+        {
+            try
+            {
+                if (!IsActive || ObserverMode.IsObserverOnlyActive()) return;
+                _pendingAbandonOrGameOverSaveCleanup = true;
+                TryDeleteLocalDuoMultiplayerSave("RunManager.AbandonInternal");
+            }
+            catch { }
+        }
+
+        public static void GameOverReturnToMainMenuPrefix()
+        {
+            try
+            {
+                if (!IsActive || ObserverMode.IsObserverOnlyActive()) return;
+                _pendingAbandonOrGameOverSaveCleanup = true;
+                TryDeleteLocalDuoMultiplayerSave("NGameOverScreen.ReturnToMainMenu");
+            }
+            catch { }
+        }
+
         public static void RunCleanUpPostfix()
         {
             ObserverMode.InvalidateCache();
+            SpireNetBrainAdapter.ResetForNewRun();
+            bool shouldCleanAbandonedSave = _pendingAbandonOrGameOverSaveCleanup
+                && !ObserverMode.IsObserverOnlyActive()
+                && (_activeHost != null || IsActive);
+            _pendingAbandonOrGameOverSaveCleanup = false;
+            if (shouldCleanAbandonedSave)
+            {
+                TryDeleteLocalDuoMultiplayerSave("RunManager.CleanUp:abandoned-or-gameover");
+            }
             if (_activeHost != null && (RunManager.Instance == null || RunManager.Instance.NetService == null || object.ReferenceEquals(RunManager.Instance.NetService, _activeService)))
             {
                 DeactivateForRealMultiplayerOrMenu("RunManager.CleanUp");

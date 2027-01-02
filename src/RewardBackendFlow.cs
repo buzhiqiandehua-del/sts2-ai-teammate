@@ -498,8 +498,7 @@ namespace AiTeammate
                     LogScreen("await-visible-native", screen, screen.IsVisibleInTree());
                     await AwaitCurrent(FlowCoordinator.WaitForRewardScreen(screen), generation, cancellation);
 
-                    ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-                    bool isP2 = p2Id != 0 && player.NetId == p2Id;
+                    bool isP2 = TurnCoordinator.IsManagedBotNetId(player.NetId);
                     if (isP2)
                     {
                         await AwaitCurrent(registration.Backend, generation, cancellation);
@@ -514,11 +513,10 @@ namespace AiTeammate
                 }
                 foreach (SetRegistration entry in Sets.Values)
                 {
-                    ulong p2Id = TurnCoordinator.GetPlayer2NetId();
-                    if (entry.Set.Player != null && p2Id != 0 && entry.Set.Player.NetId == p2Id)
+                    if (entry.Set.Player != null && TurnCoordinator.IsManagedBotNetId(entry.Set.Player.NetId))
                     {
                         if (!entry.Backend.IsCompleted || !RunManager.Instance.RewardsSetSynchronizer.IsRewardsSetCompleted(entry.Set))
-                            throw new InvalidOperationException("P2 owner backend set not confirmed");
+                            throw new InvalidOperationException("Managed bot owner backend set not confirmed");
                     }
                 }
                 FlowCoordinator.CompleteRewardBatch();
@@ -1664,10 +1662,13 @@ namespace AiTeammate
                     if (ownerKnownGuard) rewardOwnerGuard = reward.Player.NetId;
                 }
                 catch { ownerKnownGuard = false; }
+                ulong effectiveBotGuard = (ownerKnownGuard && TurnCoordinator.IsManagedBotNetId(rewardOwnerGuard))
+                    ? rewardOwnerGuard
+                    : p2NetGuard;
                 int screenOverlapGuard = 0;
                 bool screenVerifiedGuard = screen == null || !GodotObject.IsInstanceValid(screen)
                     || ScreenBelongsToReward(screen, reward, out screenOverlapGuard);
-                if (CardSkipPolicy.ShouldRefuseSkip(p2NetGuard, rewardOwnerGuard, ownerKnownGuard, screenVerifiedGuard))
+                if (CardSkipPolicy.ShouldRefuseSkip(effectiveBotGuard, rewardOwnerGuard, ownerKnownGuard, screenVerifiedGuard))
                 {
                     string why = (p2NetGuard == 0 || !ownerKnownGuard || rewardOwnerGuard != p2NetGuard)
                         ? "owner-mismatch" : "screen-mismatch";
