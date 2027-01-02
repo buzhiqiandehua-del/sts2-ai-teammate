@@ -1,4 +1,4 @@
-# AiTeammate v1.6.2 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
+# AiTeammate v2.0.0 — 《杀戮尖塔 2》本地与联机 2P/4P AI 队友系统
 
 [English](#english) | [中文](#中文)
 
@@ -8,6 +8,38 @@
 ## 中文简介
 
 **AiTeammate** 是面向《杀戮尖塔 2》（Slay the Spire 2）的 **2P / 4P 多人协同 AI 队友系统**，支持本地单机双人/四人同屏以及线上多人联机辅助。
+
+## v2.0.0 更新说明（SpireNet 18.7M 纯 C# .NET 9 大脑核心换装 + 4P A10 实测 86.7% 胜率）
+
+1. **核心大脑换装（SpireNet 18.7M 纯 C# `.NET 9 SIMD` 推理引擎）**
+   - 引入基于 MIT 协议开源项目 [`zhangandy43/spire-coach`](https://github.com/zhangandy43/spire-coach)（及上游 `YuuLuo/spirenet`、`YuuLuo/spire-advisor`）的 **18.7M 参数纯 C# 神经网络大脑**，全面覆盖战斗出牌/药水、选牌奖励、商店买卖、火堆休息/锻造、路线规划、事件/遗物与手牌/卡组选择；
+   - 完整保留 **仅房主安装 Mod（2–3 真人 + AI 混排客机零安装）** 特性，所有 SIMD 推理在房主本地完成并通过原版同步协议广播。
+
+2. **4P 进阶 10（A10）全自动盲测成绩（Clean60，60 局同种子 4P 实测，对比旧版 `v1.7.0-alpha5a.1`）**
+
+| 指标 | 旧版 `v1.7.0-alpha5a.1` | `v2.0.0` (SpireNet) | 变化 |
+|---|---:|---:|---:|
+| 总胜率（60 局 4P A10） | `0.0% (0/60)` | **`86.7% (52/60)`** | **`+86.7 pp`** |
+| 非愚者（Ex-FOOL）阵容 | `0.0% (0/20)` | **`100.0% (20/20)`** | **`+100.0 pp`** |
+| 含愚者（FOOL）阵容 | `0.0% (0/40)` | **`80.0% (32/40)`** | **`+80.0 pp`** |
+| 卡死次数（Stalls） | `0` | **`0`** | 稳定 0 卡死 |
+| 平均抵达楼层 | `31.15` | **`45.55`** | **`+14.40`** |
+| 平均战损 | `62.43 HP` | **`35.8 HP`** | **`-26.6 HP`** |
+
+   - 修复 4P 跨座位选牌清理串扰、商店空手离开回退及 12 张手牌布局异常，SpireNet 有效命中率 **`100%`**。
+
+3. **真人联机体验与协同升级**
+   - 实机支持真人与 AI 并行出牌，多 AI 间按置信度跨座联合协同决策；新增 **5 秒真人易伤让先机制**（等待真人先上易伤期间 AI 先出非攻击/启动牌，暂缓纯攻击牌直至易伤落地、真人结束回合或超时）；
+   - 修复局内点击「放弃（Abandon）」后返回主菜单仍残留「继续游戏」的问题（保留正常「保存并退出」读档能力）；
+   - 修复全局安全审计中的 12 项 P0 问题（含卡组转换/删牌/附魔/升级提示位对齐、3P/4P 托管 Bot 覆盖、重开/读档状态清理及 PC 端默认关闭高频 Trace 写盘减负）。
+
+4. **第三方 Mod 自适应热降级与引擎切换**
+   - 检测到第三方 Mod 卡牌/遗物/事件、5P+ 人数或缺失 SpireNet 权重时，自动无感热降级至 `legacy` 启发式 + `ModAdaptiveLedger` 自适应引擎；
+   - 支持通过 `aiteammate_settings.json` 的 `"brain": "spirenet" | "legacy"` 或环境变量 `AITEAMMATE_BRAIN` 手动切换。
+
+> ⚠️ **安装与致谢说明**：
+> - 本版本统一提供完整包 **`AiTeammate-v2.0.0.zip`**（内置 `spirenet/` 权重、旧版兜底权重与运行库、以及 `THIRD_PARTY_NOTICES.md`），**PC 与安卓/移动端均请直接完整安装/覆盖，切勿只替换单个 DLL**。
+> - 诚挚致谢并遵循 MIT 开源协议归属：[`zhangandy43/spire-coach`](https://github.com/zhangandy43/spire-coach)、`YuuLuo/spirenet`、`YuuLuo/spire-advisor`（详见压缩包与仓库内的 `THIRD_PARTY_NOTICES.md`）。
 
 ## v1.6.2 更新说明（4P 战术修复 + 附魔/火堆/海克斯联机屏障 + postsim_v2 底层设施）
 
@@ -409,6 +441,33 @@
 ## English Overview
 
 **AiTeammate** is a **2P / 4P co-op AI teammate mod for Slay the Spire 2**, supporting local single-host multi-character co-op and multiplayer assistance.
+
+### What's New in v2.0.0 (SpireNet 18.7M Pure-C# .NET 9 Brain + 86.7% 4P A10 Clean60 Win Rate)
+1. **Core Brain Upgrade (SpireNet 18.7M Pure-C# `.NET 9 SIMD` Inference Engine)**:
+   - Integrated the 18.7M-parameter pure-C# neural brain based on the MIT-licensed open-source project [`zhangandy43/spire-coach`](https://github.com/zhangandy43/spire-coach) (and upstream `YuuLuo/spirenet`, `YuuLuo/spire-advisor`), covering combat card/potion play, card rewards, shop purchases, campfire rest/smithing, map routing, events/relics, and hand/deck card selection.
+   - Fully preserves **host-only Mod installation** (zero client mod required for 2–3 human + AI co-op); all SIMD inference runs locally on the host and broadcasts through vanilla sync protocols.
+2. **4P Ascension 10 (A10) Autonomous Benchmark (Clean60, 60 paired 4P seeds vs. legacy `v1.7.0-alpha5a.1`)**:
+
+| Metric | Legacy `v1.7.0-alpha5a.1` | `v2.0.0` (SpireNet) | Delta |
+|---|---:|---:|---:|
+| Overall Win Rate (60 4P A10 runs) | `0.0% (0/60)` | **`86.7% (52/60)`** | **`+86.7 pp`** |
+| Ex-FOOL Lineups | `0.0% (0/20)` | **`100.0% (20/20)`** | **`+100.0 pp`** |
+| FOOL Lineups | `0.0% (0/40)` | **`80.0% (32/40)`** | **`+80.0 pp`** |
+| Stalls | `0` | **`0`** | Zero stalls |
+| Avg Floor Reached | `31.15` | **`45.55`** | **`+14.40`** |
+| Avg HP Loss / Battle | `62.43 HP` | **`35.8 HP`** | **`-26.6 HP`** |
+
+   - Fixed 4P cross-seat reward-cache clearing, shop empty-leave fallback spending, and 12-card hand layout OOR exceptions; achieved **`100%`** SpireNet effective hit rate.
+3. **Live Co-op Experience & Coordination Upgrades**:
+   - Real-time human + AI parallel play with multi-AI confidence-arbitrated cross-seat coordination; added a **5-second human Vulnerable yield gate** (AI plays non-attack/setup cards first and holds pure attacks until Vulnerable lands, human ends turn, or timeout).
+   - Fixed stale "Continue" button on main menu after clicking **Abandon** in local co-op (while preserving normal Save & Quit).
+   - Resolved 12 audit P0 issues (deck transform/remove/enchant/upgrade prompt alignment, 3P/4P managed bot coverage, cross-run/reload state cleanup, and disabling high-frequency Trace disk writes by default on PC live play).
+4. **Third-Party Mod Hot-Fallback & Brain Switching**:
+   - Automatically falls back to the `legacy` heuristic + `ModAdaptiveLedger` adaptive engine when third-party Mod cards/relics/events, 5P+ lobbies, or missing SpireNet weights are detected.
+   - Configurable via `"brain": "spirenet" | "legacy"` in `aiteammate_settings.json` or the `AITEAMMATE_BRAIN` environment variable.
+- **Install & Attribution**:
+  - This release ships as a single unified full package **`AiTeammate-v2.0.0.zip`** (including `spirenet/` weights, legacy fallback weights/runtime, and `THIRD_PARTY_NOTICES.md`). **Both PC and Android/Mobile users must perform a full install/overwrite — do NOT replace only the DLL.**
+  - Acknowledgments & MIT attribution: [`zhangandy43/spire-coach`](https://github.com/zhangandy43/spire-coach), `YuuLuo/spirenet`, and `YuuLuo/spire-advisor` (see `THIRD_PARTY_NOTICES.md`).
 
 ### What's New in v1.6.2 (4P Tactical Fixes + Enchantment/Rest-Site/Hextech Barriers + postsim_v2 Infrastructure)
 Stability and 4-player co-op tactical update (game version `0.113.0+`); all 5 frozen `mod/*.json` weight/score files remain **100% bit-identical** to `v1.6.1`.
