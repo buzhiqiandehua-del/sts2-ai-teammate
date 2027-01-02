@@ -3463,7 +3463,7 @@ namespace AiTeammate
 		public static void ResetState(string source)
 		{
 			ResetTurnState(source);
-			bool flag = source == "RunStart" || source == "ReturnToMainMenu" || source == "AutoClimbReset";
+			bool flag = source == "RunStart" || source == "ReturnToMainMenu" || source == "AutoClimbReset" || source == "LocalDuoRoomRestartSL";
 			int num;
 			switch (source)
 			{
@@ -3503,6 +3503,7 @@ namespace AiTeammate
 					LocalDuoHost.ClearP2PendingChoices(source);
 				}
 				P1InputLockDepth = 0;
+				P2CardPileOpInFlightCount = 0;
 				IsDeploying = false;
 			}
 			bool flag3 = !IsPlayer2ActionInFlight(false);

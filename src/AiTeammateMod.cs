@@ -521,6 +521,7 @@ namespace AiTeammate
                      FlowCoordinator.DeferTreasureRelicToHumans = ParseBoolSetting(content, "deferTreasureRelicToHumans", true);
                      BotCustomNameStore.SetAllCustomNames(BotCustomNameStore.ParseCustomNamesFromSettingsJson(content));
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
+                     BattleTraceRecorder.ConfigTraceEnabled = ParseBoolSetting(content, "battleTraceEnabled", false);
                      string brainSetting = ParseStringSetting(content, "brain", "spirenet");
                      SpireNetBrainAdapter.ConfigureFromSettings(brainSetting);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
@@ -2699,17 +2700,8 @@ private static void PatchFlowCoordinator(Harmony harmony)
             }
             catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: CardCmd.Upgrade: " + ex.Message); }
 
-            // Directive #5.69: Hook LocalContext.IsMine(CardModel) to enforce native remote branch for P2 transforms
-            try
-            {
-                var isMineCard = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Context.LocalContext), "IsMine", new Type[] { typeof(CardModel) });
-                if (isMineCard != null)
-                {
-                    harmony.Patch(isMineCard, new HarmonyMethod(typeof(CoordinatorPatches), "LocalContextCardIsMinePrefix"));
-                    GD.Print("[AiTeammate][Coord] Hooked LocalContext.IsMine(CardModel) (P2 transform remote branch guard #5.69).");
-                }
-            }
-            catch (Exception ex) { GD.PrintErr("[AiTeammate] INIT-FAIL: LocalContext.IsMine: " + ex.Message); }
+            // Directive v2.0-phase3c: LocalContextCardIsMinePrefix removed (replaced by #5.86 transpiler below;
+            // the deprecated prefix captured new StackTrace(1, false) on every LocalContext.IsMine call).
 
             // Directive #5.86 (Task 1A): the #5.69 prefix above is dead (IsMine is 25 bytes and gets
             // inlined), so rewrite the call site inside CardCmd.<Transform>d__13.MoveNext instead.

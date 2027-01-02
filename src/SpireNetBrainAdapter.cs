@@ -118,6 +118,30 @@ namespace AiTeammate
             }
         }
 
+        public static void ResetForNewRun()
+        {
+            lock (_inferLock)
+            {
+                _ctx = null;
+                RunContext.Current = null;
+                _lastMendTargetSeatByPlayer.Clear();
+                _jointLastRound = -1;
+                _jointLastCombatGen = -1;
+                _jointLastSeat = -1;
+            }
+        }
+
+        private static bool HasUnsupportedSeatCount(RunState run, string kind)
+        {
+            if (run == null || run.Players == null || run.Players.Count == 0) return true;
+            if (run.Players.Count > 4)
+            {
+                LogThirdPartyDelegation(kind, "seats=" + run.Players.Count + ">4");
+                return true;
+            }
+            return false;
+        }
+
         private static void LogThirdPartyDelegation(string kind, string detail)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
@@ -509,6 +533,7 @@ namespace AiTeammate
             {
                 return RecordFallback("CombatJoint", "invalid-run");
             }
+            if (HasUnsupportedSeatCount(rm.State, "CombatJoint")) return false;
             try
             {
                 lock (_inferLock)
@@ -610,6 +635,7 @@ namespace AiTeammate
             {
                 return RecordFallback("CombatJointBots", "invalid-run");
             }
+            if (HasUnsupportedSeatCount(rm.State, "CombatJointBots")) return false;
             try
             {
                 lock (_inferLock)
@@ -700,6 +726,7 @@ namespace AiTeammate
             {
                 return RecordFallback("Combat", "invalid-seat");
             }
+            if (HasUnsupportedSeatCount(rm.State, "Combat")) return false;
             try
             {
                 lock (_inferLock)
@@ -761,6 +788,7 @@ namespace AiTeammate
             {
                 return RecordFallback("CardReward", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(run, "CardReward")) return false;
             if (HasThirdPartyCards(options)
                 || (run.Players != null && seat < run.Players.Count && run.Players[seat] != null
                     && run.Players[seat].Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(run.Players[seat].Character)))
@@ -827,6 +855,7 @@ namespace AiTeammate
             {
                 return RecordFallback("CardReward", "invalid-models");
             }
+            if (HasUnsupportedSeatCount(run, "CardReward")) return false;
             if (HasThirdPartyCards(cards)
                 || (run.Players != null && seat < run.Players.Count && run.Players[seat] != null
                     && run.Players[seat].Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(run.Players[seat].Character)))
@@ -899,6 +928,14 @@ namespace AiTeammate
             {
                 return RecordFallback("Map", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(rm.State, "Map")) return false;
+            int mapCheckSeat = (seat >= 0 && seat < rm.State.Players.Count) ? seat : 0;
+            if (rm.State.Players[mapCheckSeat] != null && rm.State.Players[mapCheckSeat].Character != null
+                && ModTextSemanticScorer.IsThirdPartyModEntity(rm.State.Players[mapCheckSeat].Character))
+            {
+                LogThirdPartyDelegation("Map", "character:" + rm.State.Players[mapCheckSeat].Character.GetType().Name);
+                return false;
+            }
             if (travelable.Count == 1)
             {
                 chosen = new LegalAction(Verb.Travel, Math.Max(0, seat), GameRef.OfMapPoint(travelable[0]));
@@ -958,6 +995,12 @@ namespace AiTeammate
             {
                 return RecordFallback("Rest", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(rm.State, "Rest")) return false;
+            if (me.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(me.Character))
+            {
+                LogThirdPartyDelegation("Rest", "character:" + me.Character.GetType().Name);
+                return false;
+            }
             try
             {
                 lock (_inferLock)
@@ -967,6 +1010,14 @@ namespace AiTeammate
                     if (safeSeat < 0) return RecordFallback("Rest", "seat-not-found");
                     var rs = rm.RestSiteSynchronizer;
                     IReadOnlyList<RestSiteOption> options = optionsOverride ?? (rs != null ? rs.GetOptionsForPlayer(me) : null) ?? Array.Empty<RestSiteOption>();
+                    for (int oi = 0; oi < options.Count; oi++)
+                    {
+                        if (options[oi] != null && options[oi].GetType().Assembly != typeof(CardModel).Assembly)
+                        {
+                            LogThirdPartyDelegation("Rest", "option:" + options[oi].GetType().Name);
+                            return false;
+                        }
+                    }
                     RunContext ctx = GetRunContext(run);
                     int done = run.CurrentMapPointHistoryEntry?.PlayerStats?.FirstOrDefault(e => e.PlayerId == me.NetId)?.RestSiteChoices?.Count ?? 0;
                     var context = new RestContext { Options = options, Successes = done };
@@ -1033,6 +1084,7 @@ namespace AiTeammate
             {
                 return RecordFallback("Shop", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(rm.State, "Shop")) return false;
             try
             {
                 lock (_inferLock)
@@ -1107,6 +1159,7 @@ namespace AiTeammate
             {
                 return RecordFallback("Event", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(rm.State, "Event")) return false;
             try
             {
                 lock (_inferLock)
@@ -1195,6 +1248,7 @@ namespace AiTeammate
             {
                 return RecordFallback("Treasure", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(rm.State, "Treasure")) return false;
             try
             {
                 lock (_inferLock)
@@ -1303,6 +1357,7 @@ namespace AiTeammate
             {
                 return RecordFallback("CardSelect", "invalid-args");
             }
+            if (HasUnsupportedSeatCount(run, "CardSelect")) return false;
             if ((me.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(me.Character))
                 || HasThirdPartyCards(candidates))
             {

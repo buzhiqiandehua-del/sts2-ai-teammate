@@ -200,13 +200,15 @@ namespace AiTeammate
             return isMobile;
         }
 
+        public static bool ConfigTraceEnabled = false;
+
         public static bool ShouldRecordTraces()
         {
             if (HeadlessClimbRuntime.IsHeadlessActive)
             {
                 return true;
             }
-            if (!IsMobilePlatform())
+            if (ConfigTraceEnabled)
             {
                 return true;
             }

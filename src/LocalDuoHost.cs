@@ -8211,6 +8211,40 @@ namespace AiTeammate
             return false;
         }
 
+        private static int _lastVulnYieldHoldRound = -1;
+        private static long _lastVulnYieldHoldFp = 0L;
+        private static long _lastVulnYieldHoldStartedTicks = 0L;
+
+        private static long ComputeHumanVulnYieldFingerprint(CombatState cs, List<Player> livingHumansGate)
+        {
+            long fp = 17L;
+            fp = fp * 31L + (cs != null ? cs.RoundNumber : -1);
+            int enemyVulnTotal = 0;
+            if (cs != null && cs.HittableEnemies != null)
+            {
+                for (int i = 0; i < cs.HittableEnemies.Count; i++)
+                {
+                    var e = cs.HittableEnemies[i];
+                    if (e == null || !e.IsAlive) continue;
+                    enemyVulnTotal += e.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.VulnerablePower>();
+                }
+            }
+            fp = fp * 31L + enemyVulnTotal;
+            if (cs != null && cs.Players != null)
+            {
+                for (int i = 0; i < cs.Players.Count; i++)
+                {
+                    Player p = cs.Players[i];
+                    if (p == null || p.Creature == null || !p.Creature.IsAlive) continue;
+                    int hc = (p.PlayerCombatState != null && p.PlayerCombatState.Hand != null && p.PlayerCombatState.Hand.Cards != null)
+                        ? p.PlayerCombatState.Hand.Cards.Count : 0;
+                    int en = p.PlayerCombatState != null ? p.PlayerCombatState.Energy : 0;
+                    fp = fp * 31L + ((long)p.NetId << 16) + (hc << 6) + en;
+                }
+            }
+            return fp;
+        }
+
         private static bool TryExecuteSpireNetLiveBotsJointStep(
             double now,
             CombatManager cm,
@@ -8282,6 +8316,15 @@ namespace AiTeammate
             RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
 
             const long HumanVulnYieldCapMs = 5000L;
+            long vulnYieldFp = anyActingHumanHasVuln ? ComputeHumanVulnYieldFingerprint(cs, livingHumansGate) : 0L;
+            if (anyActingHumanHasVuln
+                && _lastVulnYieldHoldRound == cs.RoundNumber
+                && _lastVulnYieldHoldFp == vulnYieldFp
+                && (nowTicks - _lastVulnYieldHoldStartedTicks) < HumanVulnYieldCapMs)
+            {
+                heldForHumanVuln = true;
+                return false;
+            }
             bool localHeldForVuln = false;
             Func<Player, SpireHost.Driver.LegalAction, bool> isActionAllowed = delegate(Player actor, SpireHost.Driver.LegalAction act)
             {
@@ -8333,6 +8376,9 @@ namespace AiTeammate
                 heldForHumanVuln = localHeldForVuln;
                 if (localHeldForVuln)
                 {
+                    _lastVulnYieldHoldRound = cs.RoundNumber;
+                    _lastVulnYieldHoldFp = vulnYieldFp;
+                    _lastVulnYieldHoldStartedTicks = nowTicks;
                     int loggedRound = -1;
                     _p2YieldLoggedRoundByBot.TryGetValue(0UL, out loggedRound);
                     if (loggedRound != cs.RoundNumber)
@@ -8341,8 +8387,14 @@ namespace AiTeammate
                         LogInfo(string.Format("[AiTeammate][Coop] spirenet-yield-for-human-vuln round={0} capMs={1}", cs.RoundNumber, HumanVulnYieldCapMs));
                     }
                 }
+                else
+                {
+                    _lastVulnYieldHoldRound = -1;
+                }
                 return false;
             }
+
+            _lastVulnYieldHoldRound = -1;
 
             for (int i = 0; i < ranked.Count; i++)
             {
@@ -11870,6 +11922,9 @@ namespace AiTeammate
                 _restAttemptFloor = -1;
                 _p1PendingShopTask = null;
                 _handledRewardsSetIds.Clear();
+                _resolvedChoiceKeys.Clear();
+                _resolvedChoiceIds.Clear();
+                _lastVulnYieldHoldRound = -1;
                 _cachedEnemyTurnAction = null;
                 _cachedEnemyTurnRound = -1;
                 _p2BlockedCardInstance = null;
@@ -14277,6 +14332,9 @@ namespace AiTeammate
                 _resolvedChoiceIds.Clear();
                 _resolvedChoiceKeys.Clear();
                 _handledRewardsSetIds.Clear();
+                _resolvedChoiceKeys.Clear();
+                _resolvedChoiceIds.Clear();
+                _lastVulnYieldHoldRound = -1;
                 _cachedEnemyTurnAction = null;
                 _cachedEnemyTurnRound = -1;
             }
@@ -17207,6 +17265,7 @@ namespace AiTeammate
         public static void RunCleanUpPostfix()
         {
             ObserverMode.InvalidateCache();
+            SpireNetBrainAdapter.ResetForNewRun();
             bool shouldCleanAbandonedSave = _pendingAbandonOrGameOverSaveCleanup
                 && !ObserverMode.IsObserverOnlyActive()
                 && (_activeHost != null || IsActive);

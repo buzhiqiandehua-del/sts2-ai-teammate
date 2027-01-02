@@ -71,6 +71,8 @@ namespace AiTeammate
         /// state replacement was detected and generations were bumped. When <paramref name="purgeLiveRuntime"/>
         /// is true, also resets live runtime caches and rebinds bot proxies.
         /// </summary>
+        private static bool _hadActiveRunBeforeNull = false;
+
         public static bool ObserveState(
             object runState,
             object currentRoom,
@@ -95,6 +97,18 @@ namespace AiTeammate
                 if (prevRun != null && runState != null && !object.ReferenceEquals(prevRun, runState))
                 {
                     runChanged = true;
+                }
+                else if (prevRun == null && runState != null && _hadActiveRunBeforeNull)
+                {
+                    runChanged = true;
+                }
+                if (runState != null)
+                {
+                    _hadActiveRunBeforeNull = false;
+                }
+                else if (prevRun != null)
+                {
+                    _hadActiveRunBeforeNull = true;
                 }
                 if (prevRoom != null && currentRoom != null && !object.ReferenceEquals(prevRoom, currentRoom))
                 {
@@ -241,6 +255,10 @@ namespace AiTeammate
             try { P1EmergencyPotionRescue.ResetAll(); } catch { }
             if (runChanged || combatChanged)
             {
+                if (runChanged)
+                {
+                    try { SpireNetBrainAdapter.ResetForNewRun(); } catch { }
+                }
                 try { ShadowCoordinator.ResetForBattle(); } catch { }
                 try { NativeTacticalRlEngine.ResetForNewBattle(); } catch { }
                 try { TurnCoordinator.ResetHoldKillForCombatEnd(reason ?? "fast-sl-reload"); } catch { }

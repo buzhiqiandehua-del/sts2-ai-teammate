@@ -54,15 +54,40 @@ namespace AiTeammate.AlphaDefect
             return AlphaDefectSessionManager.IsSupportedCharacter(player);
         }
 
-        private static MacroDecisionResult MapSpireNetCardRewardResult(SpireHost.Driver.LegalAction chosen, int optionCount, bool allowSkip)
+        private static MacroDecisionResult MapSpireNetCardRewardResult(
+            SpireHost.Driver.LegalAction chosen,
+            int optionCount,
+            bool allowSkip,
+            List<SpireHost.Driver.LegalAction> ranked = null)
         {
+            int logitLen = optionCount + (allowSkip ? 1 : 0);
+            float[] logits = new float[logitLen];
+            for (int i = 0; i < logitLen; i++) logits[i] = -5.0f;
+            if (ranked != null && ranked.Count > 0)
+            {
+                for (int ri = 0; ri < ranked.Count; ri++)
+                {
+                    var a = ranked[ri];
+                    float score = 10.0f - ri * 1.0f;
+                    if (a.Verb == SpireHost.Driver.Verb.PickOfferCard && a.Source.Index >= 0 && a.Source.Index < optionCount)
+                    {
+                        if (score > logits[a.Source.Index]) logits[a.Source.Index] = score;
+                    }
+                    else if ((a.Verb == SpireHost.Driver.Verb.Skip || a.Verb == SpireHost.Driver.Verb.ChooseOption) && allowSkip && optionCount < logitLen)
+                    {
+                        if (score > logits[optionCount]) logits[optionCount] = score;
+                    }
+                }
+            }
             if (chosen.Verb == SpireHost.Driver.Verb.PickOfferCard && chosen.Source.Index >= 0 && chosen.Source.Index < optionCount)
             {
-                return new MacroDecisionResult { Success = true, ChosenIndex = chosen.Source.Index, IsSkip = false, ChosenLabel = "spirenet:card" };
+                if (logits[chosen.Source.Index] < 10.0f) logits[chosen.Source.Index] = 10.0f;
+                return new MacroDecisionResult { Success = true, ChosenIndex = chosen.Source.Index, IsSkip = false, ChosenLabel = "spirenet:card", AllLogits = logits, ChosenLogit = logits[chosen.Source.Index] };
             }
             if ((chosen.Verb == SpireHost.Driver.Verb.Skip || chosen.Verb == SpireHost.Driver.Verb.ChooseOption) && allowSkip)
             {
-                return new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:skip" };
+                if (optionCount < logitLen && logits[optionCount] < 10.0f) logits[optionCount] = 10.0f;
+                return new MacroDecisionResult { Success = true, ChosenIndex = -1, IsSkip = true, ChosenLabel = "spirenet:skip", AllLogits = logits, ChosenLogit = optionCount < logitLen ? logits[optionCount] : 10.0f };
             }
             return null;
         }
@@ -95,7 +120,7 @@ namespace AiTeammate.AlphaDefect
                 ok = AiTeammate.SpireNetBrainAdapter.TryDecideCardRewardFromModels(runState, seat, models, allowSkip, out chosen, out ranked);
             }
             if (!ok) return null;
-            MacroDecisionResult res = MapSpireNetCardRewardResult(chosen, options.Count, allowSkip);
+            MacroDecisionResult res = MapSpireNetCardRewardResult(chosen, options.Count, allowSkip, ranked);
             if (res != null && res.Success) SetLastAttribution(player, res);
             return res;
         }
@@ -424,6 +449,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snCard = TrySpireNetCardRewardOptions(player, runState, options, allowSkip, activeReward);
                     if (snCard != null && snCard.Success) return snCard;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
                 List<CardModel> cards = new List<CardModel>(options.Count);
                 List<int> origIdx = new List<int>(options.Count);
@@ -646,6 +672,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snCardAsync = TrySpireNetCardRewardOptions(player, runState, options, allowSkip, activeReward);
                     if (snCardAsync != null && snCardAsync.Success) return snCardAsync;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
                 List<CardModel> cards = new List<CardModel>(options.Count);
                 List<int> origIdx = new List<int>(options.Count);
@@ -731,13 +758,14 @@ namespace AiTeammate.AlphaDefect
                     List<SpireHost.Driver.LegalAction> ranked;
                     if (AiTeammate.SpireNetBrainAdapter.TryDecideCardRewardFromModels(runState, seat, cards, allowSkip, out chosen, out ranked))
                     {
-                        MacroDecisionResult snRes = MapSpireNetCardRewardResult(chosen, cards.Count, allowSkip);
+                        MacroDecisionResult snRes = MapSpireNetCardRewardResult(chosen, cards.Count, allowSkip, ranked);
                         if (snRes != null && snRes.Success)
                         {
                             SetLastAttribution(player, snRes);
                             return snRes;
                         }
                     }
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
@@ -851,6 +879,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snRel = TrySpireNetRelicChoice(player, runState, relics, takenIndices, allowSkip);
                     if (snRel != null && snRel.Success) return snRel;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 lease = AcquireLeaseForPlayer(player);
@@ -927,6 +956,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snRel = TrySpireNetRelicChoice(player, runState, relics, takenIndices, allowSkip);
                     if (snRel != null && snRel.Success) return snRel;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
@@ -981,6 +1011,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snEv = TrySpireNetEvent(player, runState, ev, options, validIndices);
                     if (snEv != null && snEv.Success) return snEv;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 // Check that at least 2 unlocked options have a Relic (or an ancient relic offer)
@@ -1109,6 +1140,7 @@ namespace AiTeammate.AlphaDefect
                             }
                         }
                     }
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
@@ -1395,6 +1427,7 @@ namespace AiTeammate.AlphaDefect
                             return rUpg;
                         }
                     }
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
@@ -1536,10 +1569,10 @@ namespace AiTeammate.AlphaDefect
                     }
                     if (candCardsSn.Count > 0)
                     {
-                        SpireHost.Driver.CardSelectKind snKind = promptIndex == 1 ? SpireHost.Driver.CardSelectKind.DeckRemoval
-                            : (promptIndex == 2 ? SpireHost.Driver.CardSelectKind.DeckTransform
+                        SpireHost.Driver.CardSelectKind snKind = promptIndex == 0 ? SpireHost.Driver.CardSelectKind.DeckTransform
+                            : (promptIndex == 2 ? SpireHost.Driver.CardSelectKind.DeckRemoval
                             : (promptIndex == 3 ? SpireHost.Driver.CardSelectKind.DeckEnchant
-                            : (promptIndex == 0 ? SpireHost.Driver.CardSelectKind.DeckUpgrade : SpireHost.Driver.CardSelectKind.DeckGeneric)));
+                            : (promptIndex == 5 ? SpireHost.Driver.CardSelectKind.DeckUpgrade : SpireHost.Driver.CardSelectKind.DeckGeneric)));
                         bool canSkipSn = minSelect <= 0;
                         SpireHost.Driver.LegalAction chosen;
                         List<SpireHost.Driver.LegalAction> ranked;
@@ -1559,6 +1592,7 @@ namespace AiTeammate.AlphaDefect
                             }
                         }
                     }
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);
@@ -1848,6 +1882,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snShopAsync = TrySpireNetShop(player, runState, offers);
                     if (snShopAsync != null && snShopAsync.Success) return snShopAsync;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 lease = AcquireLeaseForPlayer(player);
@@ -1905,6 +1940,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snShop = TrySpireNetShop(player, runState, offers);
                     if (snShop != null && snShop.Success) return snShop;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 using (AlphaDefectSessionManager.SessionLease lease = AcquireLeaseForPlayer(player))
@@ -2144,6 +2180,7 @@ namespace AiTeammate.AlphaDefect
                         }
                     }
                 }
+                return Fail("spirenet-delegated-to-legacy");
             }
 
             int n = travelableNodes.Count;
@@ -2281,6 +2318,7 @@ namespace AiTeammate.AlphaDefect
                 {
                     MacroDecisionResult snEv2 = TrySpireNetEvent(player, runState, ev, options, null);
                     if (snEv2 != null && snEv2.Success) return snEv2;
+                    return Fail("spirenet-delegated-to-legacy");
                 }
 
                 AlphaDefectSessionManager.LoadedSession loaded = GetSessionForPlayer(player);

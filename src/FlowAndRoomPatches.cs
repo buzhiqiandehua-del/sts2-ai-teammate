@@ -1790,10 +1790,9 @@ namespace AiTeammate
 				{
 					return false;
 				}
-				ulong p2NetId = TurnCoordinator.GetPlayer2NetId();
-				if (p2.NetId != p2NetId)
+				if (!TurnCoordinator.IsManagedBotNetId(p2.NetId))
 				{
-					GD.PrintErr(string.Format("[AiTeammate][Flow] potion-reward-owner-mismatch-blocked rewardOwner={0} expected={1}", p2.NetId, p2NetId));
+					GD.PrintErr(string.Format("[AiTeammate][Flow] potion-reward-owner-mismatch-blocked rewardOwner={0}", p2.NetId));
 					return false;
 				}
 				EnsureP1PotionUiBound("p2-potion-replacement-start");
@@ -5554,14 +5553,14 @@ namespace AiTeammate
 					int waitMs = timeoutMs > 0 ? timeoutMs : EventExitFuseMilliseconds;
 					Task all = Task.WhenAll(snapshot);
 					Task delay = Task.Delay(waitMs);
-					Task finished = await Task.WhenAny(all, delay).ConfigureAwait(false);
+					Task finished = await Task.WhenAny(all, delay);
 					if (!object.ReferenceEquals(finished, all))
 					{
 						int remaining = CountIncompleteTasks(snapshot);
 						ResolveAllPendingManagedBotChoices("event-exit-fuse-timeout");
 						BattleTraceRecorder.SafePrint(string.Format(
 							"[AiTeammate][Event] event-pending-task-force-cleared count={0}", remaining));
-						await Task.WhenAny(all, Task.Delay(EventForceResolveGraceMilliseconds)).ConfigureAwait(false);
+						await Task.WhenAny(all, Task.Delay(EventForceResolveGraceMilliseconds));
 						ObserveEventTaskFaults(all);
 					}
 					else
@@ -9754,7 +9753,7 @@ namespace AiTeammate
 			}
 			try
 			{
-				await task.ConfigureAwait(false);
+				await task;
 			}
 			catch (Exception ex)
 			{
@@ -9774,7 +9773,7 @@ namespace AiTeammate
 			}
 			try
 			{
-				if (!object.ReferenceEquals(await Task.WhenAny(task, Task.Delay(timeoutMs)).ConfigureAwait(false), task))
+				if (!object.ReferenceEquals(await Task.WhenAny(task, Task.Delay(timeoutMs)), task))
 				{
 					GD.PrintErr("[AiTeammate][Flow] rest-choice-task-timeout siteKey=" + siteKey + " ms=" + timeoutMs);
 					if (RestSiteCompletionSafety.ShouldForceComplete(RestSiteCompletionDone(ReadRestSiteCompletionSource(restSite)), aiDriven, false, true))
@@ -16740,6 +16739,7 @@ namespace AiTeammate
 					}
 					Player player = null;
 					Func<CardModel, bool> func = null;
+					object prefsObj = null;
 					for (int i = 0; i < __args.Length; i++)
 					{
 						if (__args[i] is Player)
@@ -16750,6 +16750,10 @@ namespace AiTeammate
 						if (func2 != null)
 						{
 							func = func2;
+						}
+						if (__args[i] != null && __args[i].GetType().Name.IndexOf("CardSelectorPrefs", StringComparison.OrdinalIgnoreCase) >= 0)
+						{
+							prefsObj = __args[i];
 						}
 					}
 					if (player == null || !TurnCoordinator.IsManagedBotNetId(player.NetId))
@@ -16780,58 +16784,70 @@ namespace AiTeammate
 						BattleTraceRecorder.SafePrint(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card=empty candidates=0", player.NetId));
 						return false;
 					}
-					int index = 0;
+					int minSelect;
+					int maxSelect;
+					ResolveSelectBounds(prefsObj, 1, out minSelect, out maxSelect);
+					if (minSelect > list.Count) minSelect = list.Count;
+					if (maxSelect > list.Count) maxSelect = list.Count;
+					if (maxSelect < minSelect) maxSelect = minSelect;
+
 					string text = System.Environment.StackTrace ?? "";
 					bool isDiscardHand = text.IndexOf("FromHandForDiscard", StringComparison.OrdinalIgnoreCase) >= 0;
 					bool isUpgradeHand = text.IndexOf("FromHandForUpgrade", StringComparison.OrdinalIgnoreCase) >= 0;
+					List<CardModel> list2 = null;
 					bool snHandUsed = false;
 					if (SpireNetBrainAdapter.IsEnabled && list.Count > 0)
 					{
 						RunState rsHand = RunManager.Instance != null ? RunManager.Instance.DebugOnlyGetState() : null;
-						int seatHand = SpireNetBrainAdapter.SeatOf(rsHand, player);
 						SpireHost.Driver.CardSelectKind hKind = isDiscardHand ? SpireHost.Driver.CardSelectKind.HandDiscard
 							: (isUpgradeHand ? SpireHost.Driver.CardSelectKind.HandUpgrade : SpireHost.Driver.CardSelectKind.Hand);
-						SpireHost.Driver.LegalAction snHandChosen;
-						List<SpireHost.Driver.LegalAction> snHandRanked;
-						if (SpireNetBrainAdapter.TryDecideCardSelect(rsHand, seatHand, player, hKind, list, 1, 1, null, true, out snHandChosen, out snHandRanked)
-							&& snHandChosen.Verb == SpireHost.Driver.Verb.SelectCard
-							&& snHandChosen.Source.Index >= 0 && snHandChosen.Source.Index < list.Count)
+						List<CardModel> snHandPicked;
+						if (SpireNetBrainAdapter.TryDecideCardSelectMulti(rsHand, player, hKind, list, minSelect, maxSelect, true, out snHandPicked)
+							&& snHandPicked != null)
 						{
-							index = snHandChosen.Source.Index;
+							list2 = snHandPicked;
 							snHandUsed = true;
 						}
 					}
-					if (!snHandUsed && isDiscardHand)
+					if (!snHandUsed)
 					{
-						double num = double.MaxValue;
-						object runState = FlowCoordinator.GetRunState();
-						for (int i = 0; i < list.Count; i++)
+						int targetCount = Math.Min(Math.Max(minSelect, 1), list.Count);
+						if (minSelect == 0 && maxSelect == 0) targetCount = 0;
+						list2 = new List<CardModel>(targetCount);
+						if (targetCount > 0)
 						{
-							double num2;
-							try
+							object runState = FlowCoordinator.GetRunState();
+							var scored = new List<KeyValuePair<int, double>>(list.Count);
+							for (int i = 0; i < list.Count; i++)
 							{
-								num2 = DeckSynergyEvaluator.ScoreCardDraft(list[i], player, runState as RunState);
+								double sVal = 0.0;
+								try { sVal = DeckSynergyEvaluator.ScoreCardDraft(list[i], player, runState as RunState); }
+								catch { sVal = 0.0; }
+								scored.Add(new KeyValuePair<int, double>(i, sVal));
 							}
-							catch
+							if (isDiscardHand)
 							{
-								num2 = 0.0;
+								scored.Sort((a, b) => a.Value.CompareTo(b.Value));
 							}
-							if (num2 < num)
+							else
 							{
-								num = num2;
-								index = i;
+								scored.Sort((a, b) => b.Value.CompareTo(a.Value));
+							}
+							for (int k = 0; k < targetCount && k < scored.Count; k++)
+							{
+								list2.Add(list[scored[k].Key]);
 							}
 						}
 					}
-					List<CardModel> list2 = new List<CardModel>();
-					list2.Add(list[index]);
-					string pickedHandCard = (list[index].Id != null) ? list[index].Id.Entry : "unknown";
+					string pickedHandCard = (list2.Count > 0 && list2[0] != null && list2[0].Id != null)
+						? (list2.Count == 1 ? list2[0].Id.Entry : string.Join(",", list2.ConvertAll(c => c != null && c.Id != null ? c.Id.Entry : "unknown").ToArray()))
+						: "empty";
 					if (HybridCardSelectBridge.TryPassThrough(player, delegate() { return PlayerChoiceResult.FromMutableCombatCards(list2).ToNetData(); }, "FromHand", pickedHandCard))
 					{
 						return true;
 					}
 					__result = Task.FromResult((IEnumerable<CardModel>)list2);
-					GD.Print(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card={1} candidates={2}", player.NetId, pickedHandCard, list.Count));
+					GD.Print(string.Format("[AiTeammate][Coord] bot-fromhand-choice-resolved owner=P{0} card={1} picked={2} range={3}..{4} candidates={5}", player.NetId, pickedHandCard, list2.Count, minSelect, maxSelect, list.Count));
 					return false;
 				}
 				catch (Exception ex)
@@ -17268,8 +17284,9 @@ namespace AiTeammate
 										chosenDetail.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1:F3}", entry, adRes.AllLogits[idx]));
 									}
 								}
-								decisionSource = "alphadefect_onnx";
-								decisionReason = (selected.Count == 0) ? "alphadefect-skip" : "alphadefect-grid-rewards";
+								bool isSpireNetGrid = adRes.ChosenLabel != null && adRes.ChosenLabel.StartsWith("spirenet:", StringComparison.Ordinal);
+								decisionSource = isSpireNetGrid ? "spirenet:grid_rewards" : "alphadefect_onnx";
+								decisionReason = (selected.Count == 0) ? (isSpireNetGrid ? "spirenet-skip" : "alphadefect-skip") : (isSpireNetGrid ? "spirenet-grid-rewards" : "alphadefect-grid-rewards");
 								string skipLogitStr = (allowSkip && adRes.AllLogits.Length > list.Count)
 									? string.Format(CultureInfo.InvariantCulture, "{0:F4}", adRes.AllLogits[list.Count])
 									: "na";
