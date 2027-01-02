@@ -155,7 +155,7 @@ foreach ($ModInstallDir in $ModSyncTargets) {
             }
         }
     }
-    foreach ($licFile in @("LICENSE", "THIRD_PARTY_LICENSES.txt")) {
+    foreach ($licFile in @("LICENSE", "THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_NOTICES.md")) {
         $licSrc = Join-Path $RepoRoot $licFile
         if (Test-Path -LiteralPath $licSrc) {
             Copy-Item -Path $licSrc -Destination (Join-Path $ModInstallDir $licFile) -Force

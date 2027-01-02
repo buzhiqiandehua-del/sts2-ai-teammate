@@ -1,4 +1,5 @@
 {
+  "brain": "spirenet",
   "coordinationEnabled": false,
   "waitEnabled": false,
   "holdEnabled": false,

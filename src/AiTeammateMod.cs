@@ -309,6 +309,24 @@ namespace AiTeammate
             return list.ToArray();
         }
 
+        public static string ParseStringSetting(string content, string key, string defaultValue)
+        {
+            if (string.IsNullOrEmpty(content) || string.IsNullOrEmpty(key)) return defaultValue;
+            try
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(
+                    content,
+                    "\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"\\s*:\\s*\"([^\"]*)\"",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    return m.Groups[1].Value;
+                }
+            }
+            catch { }
+            return defaultValue;
+        }
+
         public static string GetDefaultSettingsJson()
         {
             bool isMobileNonHeadless = BattleTraceRecorder.IsMobilePlatform() && !HeadlessClimbRuntime.IsHeadlessActive;
@@ -316,7 +334,7 @@ namespace AiTeammate
             string hiPerfVal = isMobileNonHeadless ? "false" : "true";
             string seqTurnVal = isMobileNonHeadless ? "true" : "false";
             string migratedVal = isMobileNonHeadless ? "true" : "false";
-            return "{\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"deferTreasureRelicToHumans\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + ",\n  \"botCustomNames\": [\"\", \"\", \"\"]\n}";
+            return "{\n  \"brain\": \"spirenet\",\n  \"coordinationEnabled\": false,\n  \"waitEnabled\": false,\n  \"holdEnabled\": false,\n  \"midturnEnabled\": false,\n  \"autoRouteFollowEnabled\": true,\n  \"autoCardRewardEnabled\": true,\n  \"autoEventEnabled\": true,\n  \"autoRestSiteEnabled\": true,\n  \"autoNeowEnabled\": true,\n  \"autoShopEnabled\": true,\n  \"shopCardRemovalEnabled\": true,\n  \"floatingEndTurnEnabled\": false,\n  \"fixedP1CombatControl\": true,\n  \"showCombatSolverUi\": false,\n  \"showLocalMultiControlUi\": false,\n  \"simWorkerEnabled\": " + simWorkerVal + ",\n  \"simWorkerPort\": 18765,\n  \"useNativeCombatEngine\": true,\n  \"observerOnlyMode\": false,\n  \"autoObserverInRemoteMultiplayer\": true,\n  \"highPerformanceCombatAi\": " + hiPerfVal + ",\n  \"waitForHumanFirst\": " + seqTurnVal + ",\n  \"sequentialBotTurn\": " + seqTurnVal + ",\n  \"autoAdvanceUnknownModModal\": false,\n  \"unknownModEventSafeFallback\": true,\n  \"deferTreasureRelicToHumans\": true,\n  \"enableModAdaptiveLearning\": true,\n  \"decisionXrayLog\": false,\n  \"mobilePerfMigrated\": " + migratedVal + ",\n  \"mobileSequentialTurnMigrated\": " + migratedVal + ",\n  \"botCustomNames\": [\"\", \"\", \"\"]\n}";
         }
 
         public static void LoadSettings()
@@ -503,6 +521,8 @@ namespace AiTeammate
                      FlowCoordinator.DeferTreasureRelicToHumans = ParseBoolSetting(content, "deferTreasureRelicToHumans", true);
                      BotCustomNameStore.SetAllCustomNames(BotCustomNameStore.ParseCustomNamesFromSettingsJson(content));
                      ModAdaptiveLedger.Enabled = ParseBoolSetting(content, "enableModAdaptiveLearning", true);
+                     string brainSetting = ParseStringSetting(content, "brain", "spirenet");
+                     SpireNetBrainAdapter.ConfigureFromSettings(brainSetting);
                      int parsedReviewMode = ParseIntSetting(content, "combatReviewMode", -1);
                      if (parsedReviewMode >= 0 && parsedReviewMode <= 2)
                      {

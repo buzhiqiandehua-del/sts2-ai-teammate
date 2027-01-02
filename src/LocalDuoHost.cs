@@ -4191,6 +4191,16 @@ namespace AiTeammate
             double bestScore = double.MinValue;
             int playableCount = 0;
 
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snP1Run = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snP1Run, cs, p1)
+                    && TryExecuteSpireNetCombatStep(now, cm, cs, p1, true))
+                {
+                    return true;
+                }
+            }
+
             // Multi-step stateful beam search planner for P1 (same engine as P2)
             var p1Plan = new NativeTacticalRlEngine().DecideLiveDetailed(cs, p1);
             if (p1Plan != null)
@@ -6986,6 +6996,20 @@ namespace AiTeammate
             }
 
             long nowTicks = (long)Time.GetTicksMsec();
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snIdleRun = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snIdleRun, cs, idleBot))
+                {
+                    RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+                    if (TryExecuteSpireNetCombatStep(now, cm, cs, idleBot, false))
+                    {
+                        _playPhaseIdleSinceSec = now;
+                        return true;
+                    }
+                }
+            }
+
             var engine = P2DecisionEngineRegistry.GetNativeFallback();
             var replan = (engine != null) ? engine.DecideLiveDetailed(cs, idleBot) : null;
             int replanIdx;
@@ -7422,6 +7446,20 @@ namespace AiTeammate
             }
 
             long nowTicks = (long)Time.GetTicksMsec();
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snLiveRun = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snLiveRun, cs, p2))
+                {
+                    RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+                    if (CombatManager.Instance != null && TryExecuteSpireNetCombatStep(now, CombatManager.Instance, cs, p2, false))
+                    {
+                        _playPhaseIdleSinceSec = now;
+                        return true;
+                    }
+                }
+            }
+
             int enemyHpSum = SumAliveEnemyHp(cs);
             long boardSig = ComputeCoopBoardSignature(cs, p2);
             string bbSig = CoopIntentBlackboard5_320.GetTeammateIntentVersionSignature(cs, p2.NetId);
@@ -7728,6 +7766,19 @@ namespace AiTeammate
             if (!EndTurnReplanGuard5_236.TryConsume(p2.NetId, cs.RoundNumber)) return false;
 
             _cachedBotCombatPlans.Remove(p2.NetId);
+            if (SpireNetBrainAdapter.IsEnabled && !ObserverMode.IsObserverOnlyActive())
+            {
+                RunState snReplanRun = RunManager.Instance != null ? RunManager.Instance.State : null;
+                if (!SpireNetBrainAdapter.HasThirdPartyCombatEntities(snReplanRun, cs, p2))
+                {
+                    RefreshFailedPotionBlacklistForRound(cs, cs.RoundNumber);
+                    if (CombatManager.Instance != null && TryExecuteSpireNetCombatStep(now, CombatManager.Instance, cs, p2, false))
+                    {
+                        _playPhaseIdleSinceSec = now;
+                        return true;
+                    }
+                }
+            }
             var replanEngine = P2DecisionEngineRegistry.GetNativeFallback();
             var replan = (replanEngine != null) ? replanEngine.DecideLiveDetailed(cs, p2) : null;
             int replanIdx;
@@ -8006,10 +8057,16 @@ namespace AiTeammate
                 _lastDispatchedPotionBotId = actor.NetId;
                 _lastDispatchedPotion = pot;
                 _lastDispatchedPotionRound = cs.RoundNumber;
-                ulong? prevNetId = LocalContext.NetId;
+                bool allowPotSwap = isP1 || CanSwapLocalContextForBot(actor);
+                ulong? prevNetId = allowPotSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedPotCtx = false;
                 try
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
+                    if (allowPotSwap && !ObserverMode.IsObserverOnlyActive())
+                    {
+                        LocalContext.NetId = actor.NetId;
+                        swappedPotCtx = true;
+                    }
                     var potAct = new MegaCrit.Sts2.Core.GameActions.UsePotionAction(pot, target, true);
                     rm.ActionQueueSynchronizer.RequestEnqueue(potAct);
                 }
@@ -8021,9 +8078,18 @@ namespace AiTeammate
                 }
                 finally
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    if (swappedPotCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevNetId;
+                    }
                 }
                 _autoTestNextActionAt = now + ActionDelay(0.25);
+                if (!isP1)
+                {
+                    _p2LastPotionRound = cs.RoundNumber;
+                    _p2LastPotionTicks = (long)Time.GetTicksMsec();
+                    _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.25 : 0.45);
+                }
                 CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, null, target);
                 InvalidateBotCombatPlans("spirenet-potion");
                 try { HeadlessClimbRuntime.NotifyProgress("sn-potion:" + (pot.Id != null ? pot.Id.Entry : "unknown")); } catch { }
@@ -8036,10 +8102,16 @@ namespace AiTeammate
                 if (CombatCardBlacklistAndWatchdog.IsCardBlacklisted(actor.NetId, card, cs.RoundNumber, combatGen)) return false;
                 MegaCrit.Sts2.Core.Entities.Creatures.Creature target = act.Target.IsNone ? null : act.Target.Creature;
                 CombatBotStateFingerprint beforeFp = BuildCombatBotStateFingerprint(cs, actor);
-                ulong? prevNetId = LocalContext.NetId;
+                bool allowCardSwap = isP1 || CanSwapLocalContextForBot(actor);
+                ulong? prevNetId = allowCardSwap ? LocalContext.NetId : (ulong?)null;
+                bool swappedCardCtx = false;
                 try
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = actor.NetId; }
+                    if (allowCardSwap && !ObserverMode.IsObserverOnlyActive())
+                    {
+                        LocalContext.NetId = actor.NetId;
+                        swappedCardCtx = true;
+                    }
                     var playAct = new MegaCrit.Sts2.Core.GameActions.PlayCardAction(card, target);
                     rm.ActionQueueSynchronizer.RequestEnqueue(playAct);
                 }
@@ -8051,10 +8123,17 @@ namespace AiTeammate
                 }
                 finally
                 {
-                    if (!ObserverMode.IsObserverOnlyActive()) { LocalContext.NetId = prevNetId; }
+                    if (swappedCardCtx && !ObserverMode.IsObserverOnlyActive() && !HybridRoomRoster.HasHybridRealMultiplayerBots())
+                    {
+                        LocalContext.NetId = prevNetId;
+                    }
                 }
                 CombatCardBlacklistAndWatchdog.RecordDispatchAttempt(actor.NetId, card, cs.RoundNumber, combatGen, beforeFp);
                 _autoTestNextActionAt = now + ActionDelay(0.25);
+                if (!isP1)
+                {
+                    _p2NativeNextActionAt = now + ActionDelay(HeadlessClimbRuntime.IsHeadlessActive ? 0.25 : 0.45);
+                }
                 CoopIntentBlackboard5_320.NotifyActionDispatched(cs, actor.NetId, card, target);
                 InvalidateBotCombatPlans("spirenet-card");
                 try { HeadlessClimbRuntime.NotifyProgress("sn-card:" + (card.Id != null ? card.Id.Entry : "unknown")); } catch { }

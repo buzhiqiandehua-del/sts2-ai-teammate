@@ -45,9 +45,12 @@ namespace AiTeammate
 
         private static readonly object _inferLock = new object();
         private static int _enabledChecked = -1;
+        private static string _configuredBrain = "spirenet";
         private static bool _initialized;
         private static bool _initFailed;
+        private static bool _loggedInitFallback;
         private static bool _hooksInstalled;
+        private static long _lastThirdPartyLogTicks;
 
         private static VocabSet _vocab;
         private static ObsEncoder _enc;
@@ -87,14 +90,25 @@ namespace AiTeammate
             }
         }
 
+        public static string ConfiguredBrain => _configuredBrain;
+
+        public static void ConfigureFromSettings(string brainSetting)
+        {
+            string norm = string.IsNullOrWhiteSpace(brainSetting) ? "spirenet" : brainSetting.Trim().ToLowerInvariant();
+            _configuredBrain = (norm == "legacy") ? "legacy" : "spirenet";
+            _enabledChecked = -1;
+        }
+
         public static bool IsEnabled
         {
             get
             {
+                if (_initFailed) return false;
                 if (_enabledChecked < 0)
                 {
-                    string v = System.Environment.GetEnvironmentVariable("AITEAMMATE_BRAIN");
-                    _enabledChecked = string.Equals(v != null ? v.Trim() : "", "spirenet", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+                    string env = System.Environment.GetEnvironmentVariable("AITEAMMATE_BRAIN");
+                    string effective = !string.IsNullOrWhiteSpace(env) ? env.Trim() : _configuredBrain;
+                    _enabledChecked = string.Equals(effective, "spirenet", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
                     if (_enabledChecked == 1)
                     {
                         SpireCoach.Settings.Enabled = true;
@@ -102,6 +116,174 @@ namespace AiTeammate
                 }
                 return _enabledChecked == 1;
             }
+        }
+
+        private static void LogThirdPartyDelegation(string kind, string detail)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (nowTicks - _lastThirdPartyLogTicks >= TimeSpan.TicksPerSecond * 5)
+            {
+                _lastThirdPartyLogTicks = nowTicks;
+                LogLine(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "[AiTeammate][SpireNet] third-party mod entity detected (kind={0}, detail={1}) -> delegating to C# ModAdaptiveLedger/legacy",
+                    kind ?? "unknown",
+                    detail ?? "mod"));
+            }
+        }
+
+        public static bool HasThirdPartyCombatEntities(RunState run, CombatState cs, Player actor)
+        {
+            if (actor == null) return false;
+            try
+            {
+                if (actor.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(actor.Character))
+                {
+                    LogThirdPartyDelegation("Combat", "character:" + actor.Character.GetType().Name);
+                    return true;
+                }
+                var hand = actor.PlayerCombatState != null ? actor.PlayerCombatState.Hand : null;
+                var cards = hand != null ? hand.Cards : null;
+                if (cards != null)
+                {
+                    for (int i = 0; i < cards.Count; i++)
+                    {
+                        if (cards[i] != null && ModTextSemanticScorer.IsThirdPartyModEntity(cards[i]))
+                        {
+                            LogThirdPartyDelegation("Combat", "hand-card:" + cards[i].GetType().Name);
+                            return true;
+                        }
+                    }
+                }
+                var potions = actor.PotionSlots;
+                if (potions != null)
+                {
+                    for (int i = 0; i < potions.Count; i++)
+                    {
+                        if (potions[i] != null && ModTextSemanticScorer.IsThirdPartyModEntity(potions[i]))
+                        {
+                            LogThirdPartyDelegation("Combat", "potion:" + potions[i].GetType().Name);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasThirdPartyCards(IReadOnlyList<CardModel> cards)
+        {
+            if (cards == null) return false;
+            try
+            {
+                for (int i = 0; i < cards.Count; i++)
+                {
+                    if (cards[i] != null && ModTextSemanticScorer.IsThirdPartyModEntity(cards[i]))
+                    {
+                        LogThirdPartyDelegation("Cards", cards[i].GetType().Name);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasThirdPartyCards(IReadOnlyList<CardCreationResult> options)
+        {
+            if (options == null) return false;
+            try
+            {
+                for (int i = 0; i < options.Count; i++)
+                {
+                    var card = options[i] != null ? options[i].Card : null;
+                    if (card != null && ModTextSemanticScorer.IsThirdPartyModEntity(card))
+                    {
+                        LogThirdPartyDelegation("CardReward", card.GetType().Name);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasThirdPartyRelics(IReadOnlyList<RelicModel> relics)
+        {
+            if (relics == null) return false;
+            try
+            {
+                for (int i = 0; i < relics.Count; i++)
+                {
+                    if (relics[i] != null && ModTextSemanticScorer.IsThirdPartyModEntity(relics[i]))
+                    {
+                        LogThirdPartyDelegation("Treasure", relics[i].GetType().Name);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasThirdPartyEvent(EventModel ev)
+        {
+            if (ev == null) return false;
+            try
+            {
+                if (ModTextSemanticScorer.IsThirdPartyModEntity(ev))
+                {
+                    LogThirdPartyDelegation("Event", ev.GetType().Name);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasThirdPartyShopItems(MerchantInventory inv)
+        {
+            if (inv == null) return false;
+            try
+            {
+                if (inv.CardEntries != null)
+                {
+                    foreach (var ce in inv.CardEntries)
+                    {
+                        var c = ce != null && ce.CreationResult != null ? ce.CreationResult.Card : null;
+                        if (c != null && ModTextSemanticScorer.IsThirdPartyModEntity(c))
+                        {
+                            LogThirdPartyDelegation("Shop", "card:" + c.GetType().Name);
+                            return true;
+                        }
+                    }
+                }
+                if (inv.RelicEntries != null)
+                {
+                    foreach (var re in inv.RelicEntries)
+                    {
+                        if (re != null && re.Model != null && ModTextSemanticScorer.IsThirdPartyModEntity(re.Model))
+                        {
+                            LogThirdPartyDelegation("Shop", "relic:" + re.Model.GetType().Name);
+                            return true;
+                        }
+                    }
+                }
+                if (inv.PotionEntries != null)
+                {
+                    foreach (var pe in inv.PotionEntries)
+                    {
+                        if (pe != null && pe.Model != null && ModTextSemanticScorer.IsThirdPartyModEntity(pe.Model))
+                        {
+                            LogThirdPartyDelegation("Shop", "potion:" + pe.Model.GetType().Name);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static bool IsReady => IsEnabled && _initialized && !_initFailed && _enc != null && _scorer != null;
@@ -199,7 +381,11 @@ namespace AiTeammate
                 catch (Exception ex)
                 {
                     _initFailed = true;
-                    LogLine("[AiTeammate][SpireNet] init failed: " + ex.GetType().Name + ": " + ex.Message);
+                    if (!_loggedInitFallback)
+                    {
+                        _loggedInitFallback = true;
+                        LogLine("[AiTeammate][SpireNet] weights missing/init failed, falling back to legacy brain: " + ex.GetType().Name + ": " + ex.Message);
+                    }
                     return false;
                 }
             }
@@ -333,6 +519,16 @@ namespace AiTeammate
                     {
                         return RecordFallback("CombatJoint", "no-combat");
                     }
+                    CombatState csCheck = cm.DebugOnlyGetState();
+                    for (int sCheck = 0; sCheck < run.Players.Count; sCheck++)
+                    {
+                        Player pCheck = run.Players[sCheck];
+                        if (pCheck == null || pCheck.Creature == null || !pCheck.Creature.IsAlive) continue;
+                        if (HasThirdPartyCombatEntities(run, csCheck, pCheck))
+                        {
+                            return false;
+                        }
+                    }
                     RunContext ctx = GetRunContext(run);
                     var seatCandidates = new List<(int Seat, LegalAction TopAction, float TopProb, List<LegalAction> Ranked)>(run.Players.Count);
 
@@ -414,6 +610,12 @@ namespace AiTeammate
                 lock (_inferLock)
                 {
                     RunState run = rm.State;
+                    Player seatPlayer = run.Players[seat];
+                    CombatState csSingle = CombatManager.Instance != null ? CombatManager.Instance.DebugOnlyGetState() : null;
+                    if (HasThirdPartyCombatEntities(run, csSingle, seatPlayer))
+                    {
+                        return false;
+                    }
                     RunContext ctx = GetRunContext(run);
                     var info = new CombatContext();
                     Decision d = new Decision().Reset(DecisionKind.Combat, actingSeat: seat, context: info);
@@ -463,6 +665,13 @@ namespace AiTeammate
             if (run == null || seat < 0 || options == null || options.Count == 0)
             {
                 return RecordFallback("CardReward", "invalid-args");
+            }
+            if (HasThirdPartyCards(options)
+                || (run.Players != null && seat < run.Players.Count && run.Players[seat] != null
+                    && run.Players[seat].Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(run.Players[seat].Character)))
+            {
+                LogThirdPartyDelegation("CardReward", "mod-entity");
+                return false;
             }
             try
             {
@@ -522,6 +731,13 @@ namespace AiTeammate
             if (run == null || seat < 0 || cards == null || cards.Count == 0)
             {
                 return RecordFallback("CardReward", "invalid-models");
+            }
+            if (HasThirdPartyCards(cards)
+                || (run.Players != null && seat < run.Players.Count && run.Players[seat] != null
+                    && run.Players[seat].Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(run.Players[seat].Character)))
+            {
+                LogThirdPartyDelegation("CardReward", "mod-entity");
+                return false;
             }
             try
             {
@@ -731,6 +947,12 @@ namespace AiTeammate
                     if (safeSeat < 0) return RecordFallback("Shop", "seat-not-found");
                     MerchantInventory inventory = inventoryOverride ?? Versions.ShopOf(rm, me);
                     if (inventory == null) return RecordFallback("Shop", "no-inventory");
+                    if ((me.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(me.Character))
+                        || HasThirdPartyShopItems(inventory))
+                    {
+                        LogThirdPartyDelegation("Shop", "mod-entity");
+                        return false;
+                    }
                     RunContext ctx = GetRunContext(run);
                     var context = new ShopContext { Inventory = inventory, FakeMerchant = false };
                     Decision d = new Decision().Reset(DecisionKind.Shop, actingSeat: safeSeat, context: context);
@@ -802,6 +1024,12 @@ namespace AiTeammate
                     if (ev == null || ev.IsFinished || ev.CurrentOptions == null || ev.CurrentOptions.Count == 0)
                     {
                         return RecordFallback("Event", "no-active-event");
+                    }
+                    if ((me.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(me.Character))
+                        || HasThirdPartyEvent(ev))
+                    {
+                        LogThirdPartyDelegation("Event", "mod-entity");
+                        return false;
                     }
                     bool shared = es != null && es.IsShared;
                     RunContext ctx = GetRunContext(run);
@@ -884,6 +1112,12 @@ namespace AiTeammate
                     if (relics == null || relics.Count == 0)
                     {
                         return RecordFallback("Treasure", "no-relics");
+                    }
+                    if ((me.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(me.Character))
+                        || HasThirdPartyRelics(relics))
+                    {
+                        LogThirdPartyDelegation("Treasure", "mod-entity");
+                        return false;
                     }
                     if (relics.Count == 1 && run.Players.Count > 1)
                     {
@@ -973,6 +1207,12 @@ namespace AiTeammate
             if (run == null || me == null || candidates == null || candidates.Count == 0)
             {
                 return RecordFallback("CardSelect", "invalid-args");
+            }
+            if ((me.Character != null && ModTextSemanticScorer.IsThirdPartyModEntity(me.Character))
+                || HasThirdPartyCards(candidates))
+            {
+                LogThirdPartyDelegation("CardSelect", "mod-entity");
+                return false;
             }
             try
             {
